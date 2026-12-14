@@ -537,7 +537,7 @@ fn sqlite_timestamp(row: &SqliteRow, column: &str) -> Result<Option<Timestamp>, 
                     // Chrono's SQLite format uses four digits for negative
                     // years; Jiff's default parser requires six.
                     .or_else(|_| jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S%.f", text))
-                    .and_then(|datetime| datetime.to_zoned(jiff::tz::TimeZone::UTC))
+                    .and_then(|datetime| datetime.to_zoned_datetime(jiff::tz::TimeZone::UTC))
                     .map(|zoned| zoned.timestamp())
             })
         }

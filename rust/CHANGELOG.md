@@ -10,6 +10,10 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** River now uses Jiff 1. Use `riverqueue::jiff` or update direct Jiff dependencies to 1.x. For `CronSchedule::next_after`, replace `Zoned` and `to_zoned` with `ZonedDateTime` and `to_zoned_datetime`. Timestamp subtraction now returns `SignedDuration`, and conversion to `SystemTime` is fallible. River's database timestamp formats are unchanged. [PR #1611](https://github.com/riverqueue/river/pull/1611).
+
 ### Fixed
 
 - Accept `sqlite:` URL hints in offline migration SQL export, matching migration commands and preserving the existing `sqlite://` forms. [PR #1588](https://github.com/riverqueue/river/pull/1588).

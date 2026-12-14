@@ -28,10 +28,10 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn next_run(schedule: PostgresReindexSchedule, after: Timestamp) -> Timestamp {
     match schedule {
         PostgresReindexSchedule::DailyUtc(time) => {
-            let date = after.to_zoned(jiff::tz::TimeZone::UTC).date();
+            let date = after.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
             let today = date
                 .to_datetime(time)
-                .to_zoned(jiff::tz::TimeZone::UTC)
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                 .expect("valid UTC date")
                 .timestamp();
             if today > after {
@@ -40,7 +40,7 @@ pub(crate) fn next_run(schedule: PostgresReindexSchedule, after: Timestamp) -> T
                 date.tomorrow()
                     .expect("UTC date has a following day")
                     .to_datetime(time)
-                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                     .expect("valid UTC date")
                     .timestamp()
             }
