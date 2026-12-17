@@ -2,7 +2,7 @@ module github.com/riverqueue/river/riverdriver/riversqlite
 
 go 1.26.0
 
-toolchain go1.26.6
+toolchain go1.26.12
 
 require (
 	github.com/riverqueue/river/riverdriver v0.51.2
