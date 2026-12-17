@@ -5382,7 +5382,7 @@ func Test_Client_JobGet(t *testing.T) {
 
 	type testBundle struct{}
 
-	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) {
+	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) { //nolint:unparam
 		t.Helper()
 
 		var (
@@ -5955,7 +5955,7 @@ func Test_Client_JobUpdate(t *testing.T) {
 		dbPool *pgxpool.Pool
 	}
 
-	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) {
+	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) { //nolint:unparam
 		t.Helper()
 
 		var (
@@ -10389,7 +10389,7 @@ func TestUniqueOpts(t *testing.T) {
 
 	type testBundle struct{}
 
-	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) {
+	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) { //nolint:unparam
 		t.Helper()
 
 		workers := NewWorkers()

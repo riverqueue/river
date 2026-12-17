@@ -55,7 +55,7 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           args: --help
-          version: v2.14.0
+          version: v2.16.0
 
       - name: Compile, check formatting, and lint maintenance tools
         run: make lint/java

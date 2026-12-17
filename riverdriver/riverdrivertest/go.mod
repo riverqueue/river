@@ -2,7 +2,7 @@ module github.com/riverqueue/river/riverdriver/riverdrivertest
 
 go 1.26.0
 
-toolchain go1.26.6
+toolchain go1.26.12
 
 require (
 	github.com/davecgh/go-spew v1.1.1

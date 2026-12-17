@@ -22,7 +22,7 @@ func exerciseJobDelete[TTx any](ctx context.Context, t *testing.T, executorWithT
 		driver riverdriver.Driver[TTx]
 	}
 
-	setup := func(ctx context.Context, t *testing.T) (riverdriver.Executor, *testBundle) {
+	setup := func(ctx context.Context, t *testing.T) (riverdriver.Executor, *testBundle) { //nolint:unparam
 		t.Helper()
 
 		exec, driver := executorWithTx(ctx, t)

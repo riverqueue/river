@@ -56,7 +56,7 @@ func testService(t *testing.T, newService func(t *testing.T) serviceWithStopped)
 
 	type testBundle struct{}
 
-	setup := func(t *testing.T) (serviceWithStopped, *testBundle) {
+	setup := func(t *testing.T) (serviceWithStopped, *testBundle) { //nolint:unparam
 		t.Helper()
 
 		return newService(t), &testBundle{}
