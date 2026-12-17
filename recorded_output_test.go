@@ -33,7 +33,7 @@ func Test_RecordedOutput(t *testing.T) {
 		schema string
 	}
 
-	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) {
+	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) { //nolint:unparam
 		t.Helper()
 
 		var (

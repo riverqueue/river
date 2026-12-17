@@ -555,7 +555,7 @@ func BenchmarkDriverRiverPgxV5Insert(b *testing.B) {
 		tx   pgx.Tx
 	}
 
-	setup := func(b *testing.B) (*riverpgxv5.Driver, *testBundle) {
+	setup := func(b *testing.B) (*riverpgxv5.Driver, *testBundle) { //nolint:unparam
 		b.Helper()
 
 		var (
