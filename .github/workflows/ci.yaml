@@ -382,7 +382,7 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     env:
-      GOLANGCI_LINT_VERSION: v2.14.0
+      GOLANGCI_LINT_VERSION: v2.16.0
     permissions:
       contents: read
       # allow read access to pull request. Use with `only-new-issues` option.
