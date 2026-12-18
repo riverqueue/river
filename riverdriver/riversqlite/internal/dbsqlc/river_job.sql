@@ -707,6 +707,9 @@ SET metadata = CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata)
                     ELSE metadata END
 WHERE id = @id
     AND state != 'running'
+    -- Fence a stale attempt the same way as JobSetStateIfRunning. A metadata
+    -- merge for the same attempted_at still applies.
+    AND (NOT cast(@attempted_at_do_match AS boolean) OR attempted_at = cast(@attempted_at AS text))
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,
@@ -770,6 +773,8 @@ SET
                         ELSE @state END
 WHERE id = @id
     AND state = 'running'
+    -- Reject a completion whose attempted_at belongs to an older fetch.
+    AND (NOT cast(@attempted_at_do_match AS boolean) OR attempted_at = cast(@attempted_at AS text))
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,

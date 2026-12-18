@@ -727,6 +727,8 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 		IDs:                 params.ID,
 		Attempt:             make([]int32, len(params.ID)),
 		AttemptDoUpdate:     make([]bool, len(params.ID)),
+		AttemptedAt:         make([]time.Time, len(params.ID)),
+		AttemptedAtDoMatch:  make([]bool, len(params.ID)),
 		Errors:              make([]string, len(params.ID)),
 		ErrorsDoUpdate:      make([]bool, len(params.ID)),
 		FinalizedAt:         make([]time.Time, len(params.ID)),
@@ -742,6 +744,12 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 
 	for i := range len(params.ID) {
 		setStateParams.Errors[i] = cmp.Or(string(params.ErrData[i]), defaultObject)
+		if i < len(params.AttemptedAtDoMatch) {
+			setStateParams.AttemptedAtDoMatch[i] = params.AttemptedAtDoMatch[i]
+		}
+		if i < len(params.AttemptedAt) && params.AttemptedAt[i] != nil {
+			setStateParams.AttemptedAt[i] = *params.AttemptedAt[i]
+		}
 		if params.Attempt[i] != nil {
 			attempt, err := intToInt32(*params.Attempt[i])
 			if err != nil {
