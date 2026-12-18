@@ -538,6 +538,31 @@ func TestUniqueKey(t *testing.T) {
 			expectedJSON: `&kind=worker_7&args={"Recursive":{"Recursive":{"NotUnique":"","Recursive":null,"String":"level2"},"String":"level1"}}`,
 		},
 		{
+			name: "ByArgsRepeatedNestedStructType",
+			argsFunc: func() rivertype.JobArgs {
+				type Address struct {
+					City   string `json:"city"   river:"unique"`
+					Street string `json:"street"`
+				}
+				type ShipmentJobArgs struct {
+					JobArgsStaticKind
+
+					From Address `json:"from"`
+					To   Address `json:"to"`
+				}
+				return ShipmentJobArgs{
+					JobArgsStaticKind: JobArgsStaticKind{kind: "worker_1"},
+					From:              Address{City: "Berlin", Street: "Unter den Linden"},
+					To:                Address{City: "Paris", Street: "Rue de Rivoli"},
+				}
+			},
+			uniqueOpts: UniqueOpts{ByArgs: true},
+
+			// Each field of the shared Address type contributes its own unique
+			// sub-field, so shipments to different cities get different keys.
+			expectedJSON: `&kind=worker_1&args={"from":{"city":"Berlin"},"to":{"city":"Paris"}}`,
+		},
+		{
 			name: "CustomByStateWithPeriod",
 			argsFunc: func() rivertype.JobArgs {
 				type TaskJobArgs struct {
