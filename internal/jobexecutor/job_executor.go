@@ -454,7 +454,7 @@ func (e *JobExecutor) reportResult(ctx context.Context, jobRow *rivertype.JobRow
 		} else {
 			params = riverdriver.JobSetStateSnoozed(jobRow.ID, nextAttemptScheduledAt, jobRow.Attempt-1, metadataUpdatesBytes)
 		}
-		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params); err != nil {
+		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, withAttemptedAtFence(params, jobRow)); err != nil {
 			e.Logger.ErrorContext(ctx, e.Name+": Error snoozing job",
 				slog.Int64("job_id", jobRow.ID),
 			)
@@ -473,7 +473,7 @@ func (e *JobExecutor) reportResult(ctx context.Context, jobRow *rivertype.JobRow
 		return
 	}
 
-	if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateCompleted(jobRow.ID, e.Time.Now(), metadataUpdatesBytes)); err != nil {
+	if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, withAttemptedAtFence(riverdriver.JobSetStateCompleted(jobRow.ID, e.Time.Now(), metadataUpdatesBytes), jobRow)); err != nil {
 		e.Logger.ErrorContext(ctx, e.Name+": Error completing job",
 			slog.String("err", err.Error()),
 			slog.Int64("job_id", jobRow.ID),
@@ -519,7 +519,7 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 	now := e.Time.Now()
 
 	if softStopped {
-		params := riverdriver.JobSetStateInterrupted(jobRow.ID, now, max(jobRow.Attempt-1, 0), metadataUpdates)
+		params := withAttemptedAtFence(riverdriver.JobSetStateInterrupted(jobRow.ID, now, max(jobRow.Attempt-1, 0), metadataUpdates), jobRow)
 		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params); err != nil {
 			e.Logger.ErrorContext(ctx, e.Name+": Failed to make soft-stopped job available", logAttrs...)
 		}
@@ -540,14 +540,14 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 	}
 
 	if cancelJob {
-		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateCancelled(jobRow.ID, now, errData, metadataUpdates)); err != nil {
+		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, withAttemptedAtFence(riverdriver.JobSetStateCancelled(jobRow.ID, now, errData, metadataUpdates), jobRow)); err != nil {
 			e.Logger.ErrorContext(ctx, e.Name+": Failed to cancel job and report error", logAttrs...)
 		}
 		return
 	}
 
 	if jobRow.Attempt >= jobRow.MaxAttempts {
-		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateDiscarded(jobRow.ID, now, errData, metadataUpdates)); err != nil {
+		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, withAttemptedAtFence(riverdriver.JobSetStateDiscarded(jobRow.ID, now, errData, metadataUpdates), jobRow)); err != nil {
 			e.Logger.ErrorContext(ctx, e.Name+": Failed to discard job and report error", logAttrs...)
 		}
 		return
@@ -582,7 +582,7 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 	} else {
 		params = riverdriver.JobSetStateErrorRetryable(jobRow.ID, nextRetryScheduledAt, errData, metadataUpdates)
 	}
-	if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params); err != nil {
+	if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, withAttemptedAtFence(params, jobRow)); err != nil {
 		e.Logger.ErrorContext(ctx, e.Name+": Failed to report error for job", logAttrs...)
 	}
 }
@@ -590,6 +590,15 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 // isSoftStopCancelError reports whether a worker returned because the client
 // was stopping and cancelled its job context. The context cause distinguishes
 // client stop cancellation from ordinary worker cancellation or timeouts.
+// withAttemptedAtFence stamps the attempt that fetched jobRow onto a
+// completion. A nil AttemptedAt leaves the fence off so synthetic rows keep
+// the historical unfenced update.
+func withAttemptedAtFence(params *riverdriver.JobSetStateIfRunningParams, jobRow *rivertype.JobRow) *riverdriver.JobSetStateIfRunningParams {
+	params.AttemptedAt = jobRow.AttemptedAt
+	params.AttemptedAtDoMatch = jobRow.AttemptedAt != nil
+	return params
+}
+
 func isSoftStopCancelError(ctx context.Context, err error) bool {
 	return err != nil &&
 		errors.Is(context.Cause(ctx), rivercommon.ErrStop) &&

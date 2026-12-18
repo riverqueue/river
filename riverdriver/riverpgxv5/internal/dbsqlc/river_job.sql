@@ -646,6 +646,8 @@ WITH job_input AS (
         unnest(@ids::bigint[])                     AS id,
         unnest(@attempt_do_update::boolean[])      AS attempt_do_update,
         unnest(@attempt::int[])                    AS attempt,
+        unnest(@attempted_at_do_match::boolean[])  AS attempted_at_do_match,
+        unnest(@attempted_at::timestamptz[])       AS attempted_at,
         unnest(@errors_do_update::boolean[])       AS errors_do_update,
         unnest(@errors::jsonb[])                   AS errors,
         unnest(@finalized_at_do_update::boolean[]) AS finalized_at_do_update,
@@ -706,6 +708,11 @@ updated AS (
     FROM job_input
     WHERE river_job.id = job_input.id
       AND (river_job.state = 'running' OR job_input.metadata_do_merge)
+      -- Same-attempt metadata merges stay allowed. A stale attempt whose
+      -- attempted_at no longer matches (a newer fetch or a finalized attempt)
+      -- cannot overwrite state or metadata. Rows that miss this predicate are
+      -- still returned unchanged by the SELECT below.
+      AND (NOT job_input.attempted_at_do_match OR river_job.attempted_at = job_input.attempted_at)
     RETURNING river_job.*
 )
 SELECT river_job.*

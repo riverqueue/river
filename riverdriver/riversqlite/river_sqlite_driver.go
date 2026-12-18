@@ -1007,14 +1007,54 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 				setStateParams.ScheduledAtDoUpdate = true
 				setStateParams.ScheduledAt = timeString(*params.ScheduledAt[i])
 			}
+			// Encode with timeStringNullable so the text matches
+			// datetime('now', 'subsec') byte-for-byte. sqlc's non-null text
+			// parameter cannot take a raw *time.Time. A nil attempted_at leaves
+			// the compared text empty, which only matches when the fence is off.
+			var attemptedAt *time.Time
+			if i < len(params.AttemptedAt) {
+				attemptedAt = params.AttemptedAt[i]
+			}
+			if attemptedAtText := timeStringNullable(attemptedAt); attemptedAtText != nil {
+				setStateParams.AttemptedAt = *attemptedAtText
+			}
+			if i < len(params.AttemptedAtDoMatch) {
+				setStateParams.AttemptedAtDoMatch = params.AttemptedAtDoMatch[i]
+			}
 
 			row, err := dbsqlc.New().JobSetStateIfRunning(ctx, dbtx, setStateParams)
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					var metadataRow *dbsqlc.JobSetMetadataIfNotRunningRow
-					metadataRow, err = dbsqlc.New().JobSetMetadataIfNotRunning(ctx, dbtx, params.ID[i])
+					metadataRow, err = dbsqlc.New().JobSetMetadataIfNotRunning(ctx, dbtx, &dbsqlc.JobSetMetadataIfNotRunningParams{
+						AttemptedAt:        setStateParams.AttemptedAt,
+						AttemptedAtDoMatch: setStateParams.AttemptedAtDoMatch,
+						ID:                 params.ID[i],
+					})
 					if err != nil {
 						if errors.Is(err, sql.ErrNoRows) {
+							// Postgres returns an existing row unchanged when the
+							// fence or state predicate skips the update. Load it
+							// on this same transaction so callers see that row
+							// instead of a missing id. A deleted id stays omitted.
+							// The loop context carries the metadata-merge template, which
+							// JobGetByID's SQL does not. Start from a clean context so
+							// the lookup only binds the schema template.
+							lookupCtx, lookupCancel := context.WithCancel(context.Background())
+							stopLookup := context.AfterFunc(ctx, lookupCancel)
+							existing, getErr := execTx.JobGetByID(lookupCtx, &riverdriver.JobGetByIDParams{
+								ID:     params.ID[i],
+								Schema: params.Schema,
+							})
+							stopLookup()
+							lookupCancel()
+							if getErr != nil {
+								if errors.Is(getErr, rivertype.ErrNotFound) {
+									continue
+								}
+								return fmt.Errorf("error loading unchanged job: %w", getErr)
+							}
+							setRes = append(setRes, existing)
 							continue
 						}
 

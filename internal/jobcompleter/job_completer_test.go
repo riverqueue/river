@@ -574,6 +574,114 @@ func TestBatchCompleter(t *testing.T) {
 		for range jobUpdateChan {
 		}
 	})
+
+	// #1599: a stale BatchCompleter flush (snooze, error, or RecordOutput
+	// completion) must not overwrite a newer running or finalized attempt, and
+	// the fenced update must finish as a no-op instead of a retry loop.
+	t.Run("StaleAttemptedAtDoesNotOverwriteOrRetry", func(t *testing.T) {
+		t.Parallel()
+
+		completer, bundle := setup(t)
+		completer.disableSleep = true
+
+		var calls atomic.Int32
+		execMock := NewPartialExecutorMock(bundle.exec)
+		execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+			calls.Add(1)
+			return bundle.exec.JobSetStateIfRunningMany(ctx, params)
+		}
+		completer.exec = execMock
+		startCompleter(ctx, t, completer)
+
+		now := time.Now().UTC()
+		insertRunning := func(t *testing.T) *rivertype.JobRow {
+			t.Helper()
+
+			scheduledAt := now.Add(-time.Minute)
+			job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+				Errors:      [][]byte{[]byte(`{"at":"2026-01-01T00:00:00Z","error":"original","attempt":1}`)},
+				Metadata:    []byte(`{"keep":true,"output":{"token":"tok-v1","worker":"worker_0"}}`),
+				ScheduledAt: &scheduledAt,
+				Schema:      bundle.schema,
+				State:       new(rivertype.JobStateRunning),
+			})
+			require.NotNil(t, job.AttemptedAt)
+
+			newerAttemptedAt := job.AttemptedAt.Add(time.Minute)
+			_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+				ID:                  job.ID,
+				AttemptedAt:         &newerAttemptedAt,
+				AttemptedAtDoUpdate: true,
+				Metadata:            []byte(`{"keep":true,"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`),
+				MetadataDoUpdate:    true,
+				Schema:              bundle.schema,
+			})
+			require.NoError(t, err)
+			return job
+		}
+
+		runningSnooze := insertRunning(t)
+		runningError := insertRunning(t)
+		runningComplete := insertRunning(t)
+
+		finalized := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			AttemptedAt: new(now.Add(-time.Minute)),
+			Metadata:    []byte(`{"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`),
+			Schema:      bundle.schema,
+			State:       new(rivertype.JobStateCompleted),
+		})
+		require.NotNil(t, finalized.AttemptedAt)
+		staleFinalizedAt := finalized.AttemptedAt.Add(-time.Hour)
+
+		fence := func(params *riverdriver.JobSetStateIfRunningParams, attemptedAt *time.Time) *riverdriver.JobSetStateIfRunningParams {
+			params.AttemptedAt = attemptedAt
+			params.AttemptedAtDoMatch = true
+			return params
+		}
+		staleOutput := []byte(`{"output":{"checkpoint":"step1","token":"stale","worker":"worker_0"},"snoozes":9}`)
+
+		require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, fence(
+			riverdriver.JobSetStateSnoozed(runningSnooze.ID, now.Add(time.Minute), runningSnooze.Attempt-1, staleOutput),
+			runningSnooze.AttemptedAt,
+		)))
+		require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, fence(
+			riverdriver.JobSetStateErrorRetryable(runningError.ID, now.Add(time.Minute), []byte(`{"at":"2026-01-02T00:00:00Z","error":"stale","attempt":1}`), staleOutput),
+			runningError.AttemptedAt,
+		)))
+		require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, fence(
+			riverdriver.JobSetStateCompleted(runningComplete.ID, now, staleOutput),
+			runningComplete.AttemptedAt,
+		)))
+		require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, fence(
+			riverdriver.JobSetStateCompleted(finalized.ID, now, staleOutput),
+			&staleFinalizedAt,
+		)))
+
+		completer.Stop()
+
+		require.LessOrEqual(t, calls.Load(), int32(2))
+		require.Positive(t, calls.Load())
+
+		load := func(t *testing.T, id int64) *rivertype.JobRow {
+			t.Helper()
+
+			job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: id, Schema: bundle.schema})
+			require.NoError(t, err)
+			return job
+		}
+
+		for _, job := range []*rivertype.JobRow{runningSnooze, runningError, runningComplete} {
+			updated := load(t, job.ID)
+			require.Equal(t, rivertype.JobStateRunning, updated.State)
+			require.JSONEq(t, `{"keep":true,"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`, string(updated.Metadata))
+			require.Len(t, updated.Errors, 1)
+			require.Equal(t, "original", updated.Errors[0].Error)
+		}
+
+		updatedFinalized := load(t, finalized.ID)
+		require.Equal(t, rivertype.JobStateCompleted, updatedFinalized.State)
+		require.JSONEq(t, `{"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`, string(updatedFinalized.Metadata))
+	})
 }
 
 func TestBatchCompleter_BackpressureBeforeMaxBacklog(t *testing.T) {
@@ -1175,6 +1283,97 @@ func testCompleter[TCompleter JobCompleter](
 
 		requireState(t, bundle, job1.ID, rivertype.JobStateCompleted)
 		requireState(t, bundle, job2.ID, rivertype.JobStatePending)
+	})
+
+	// A same-attempt metadata merge against an already finalized row still
+	// updates that attempt and still emits. The fence only suppresses a row
+	// whose attempted_at belongs to a different attempt.
+	t.Run("SameAttemptMetadataMergeStillEmits", func(t *testing.T) {
+		t.Parallel()
+
+		completer, bundle := setup(t)
+
+		now := time.Now().UTC()
+		attemptedAt := now.Add(-time.Minute)
+		job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			AttemptedAt: &attemptedAt,
+			Metadata:    []byte(`{"baz":"qux","output":{"token":"old"}}`),
+			Schema:      bundle.schema,
+			State:       new(rivertype.JobStateCompleted),
+		})
+		require.NotNil(t, job.AttemptedAt)
+
+		params := riverdriver.JobSetStateCompleted(job.ID, now, []byte(`{"output":{"token":"same-attempt"}}`))
+		params.AttemptedAt = job.AttemptedAt
+		params.AttemptedAtDoMatch = true
+		require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, params))
+
+		completer.Stop()
+
+		var jobUpdates []CompleterJobUpdated
+		for updates := range bundle.subscribeCh {
+			jobUpdates = append(jobUpdates, updates...)
+		}
+		require.Len(t, jobUpdates, 1)
+		require.Equal(t, job.ID, jobUpdates[0].Job.ID)
+		require.Equal(t, riverdriver.JobSetStateReasonCompleted, jobUpdates[0].Reason)
+
+		updated := requireJob(t, bundle, job.ID)
+		require.Equal(t, rivertype.JobStateCompleted, updated.State)
+		require.JSONEq(t, `{"baz":"qux","output":{"token":"same-attempt"}}`, string(updated.Metadata))
+	})
+
+	// A stale flush against an already finalized row must leave the database
+	// untouched and must not publish a second completion event.
+	t.Run("StaleAttemptedAtSkipsFinalizedEvent", func(t *testing.T) {
+		t.Parallel()
+
+		completer, bundle := setup(t)
+
+		type finalizedJob struct {
+			id       int64
+			metadata string
+			state    rivertype.JobState
+		}
+		var jobs []finalizedJob
+		for _, state := range []rivertype.JobState{
+			rivertype.JobStateCancelled,
+			rivertype.JobStateCompleted,
+			rivertype.JobStateDiscarded,
+		} {
+			now := time.Now().UTC()
+			attemptedAt := now.Add(-time.Minute)
+			metadata := []byte(`{"output":{"token":"tok-v2"},"river:rescue_count":1}`)
+			job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+				AttemptedAt: &attemptedAt,
+				Metadata:    metadata,
+				Schema:      bundle.schema,
+				State:       &state,
+			})
+			require.NotNil(t, job.AttemptedAt)
+
+			staleAttemptedAt := job.AttemptedAt.Add(-time.Hour)
+			params := riverdriver.JobSetStateCompleted(job.ID, now, []byte(`{"output":{"token":"stale"},"snoozes":1}`))
+			params.AttemptedAt = &staleAttemptedAt
+			params.AttemptedAtDoMatch = true
+			require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, params))
+
+			jobs = append(jobs, finalizedJob{id: job.ID, metadata: string(metadata), state: state})
+		}
+
+		completer.Stop()
+
+		var jobUpdates []CompleterJobUpdated
+		for updates := range bundle.subscribeCh {
+			jobUpdates = append(jobUpdates, updates...)
+		}
+		require.Empty(t, jobUpdates)
+
+		for _, job := range jobs {
+			updated := requireJob(t, bundle, job.id)
+			require.Equal(t, job.state, updated.State)
+			require.JSONEq(t, job.metadata, string(updated.Metadata))
+		}
 	})
 
 	t.Run("MultipleCycles", func(t *testing.T) {
