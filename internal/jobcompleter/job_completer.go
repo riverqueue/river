@@ -48,6 +48,33 @@ type CompleterJobUpdated struct {
 	Reason   riverdriver.JobSetStateReason
 }
 
+func attemptedAtFenceIndex(params *riverdriver.JobSetStateIfRunningManyParams, id int64) int {
+	if params == nil {
+		return -1
+	}
+	for i, jobID := range params.ID {
+		if jobID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// jobMatchesAttemptedAtFence reports whether a returned row is the attempt
+// this completion asked to finish. A false AttemptedAtDoMatch keeps the
+// historical unfenced update. A true flag that does not match the returned
+// attempted_at means the write was rejected and the driver handed back a
+// newer attempt's row, which must not emit an event or add stats.
+func jobMatchesAttemptedAtFence(params *riverdriver.JobSetStateIfRunningManyParams, idx int, returned *rivertype.JobRow) bool {
+	if params == nil || returned == nil || idx < 0 || idx >= len(params.AttemptedAtDoMatch) || !params.AttemptedAtDoMatch[idx] {
+		return true
+	}
+	if idx >= len(params.AttemptedAt) || params.AttemptedAt[idx] == nil || returned.AttemptedAt == nil {
+		return false
+	}
+	return returned.AttemptedAt.Equal(*params.AttemptedAt[idx])
+}
+
 // completerJobUpdated maps a job row returned from JobSetStateIfRunningMany to
 // an update event, logging and returning false if the row isn't in a state
 // that an event should be emitted for (see
@@ -149,8 +176,9 @@ func (c *InlineCompleter) JobSetStateIfRunning(ctx context.Context, stats *jobst
 
 	start := c.Time.Now()
 
+	manyParams := setStateParamsToMany(c.Time.NowOrNil(), c.schema, params)
 	jobs, err := withRetries(ctx, &c.BaseService, c.disableSleep, func(ctx context.Context) ([]*rivertype.JobRow, error) {
-		jobs, err := c.pilot.JobSetStateIfRunningMany(ctx, c.exec, setStateParamsToMany(c.Time.NowOrNil(), c.schema, params))
+		jobs, err := c.pilot.JobSetStateIfRunningMany(ctx, c.exec, manyParams)
 		if err != nil {
 			return nil, err
 		}
@@ -165,6 +193,12 @@ func (c *InlineCompleter) JobSetStateIfRunning(ctx context.Context, stats *jobst
 	// completer is finalizing it (see UnknownJobIgnored shared driver test).
 	// Guard against an index-out-of-range panic in that case.
 	if len(jobs) < 1 {
+		return nil
+	}
+	if !jobMatchesAttemptedAtFence(manyParams, 0, jobs[0]) {
+		c.Logger.DebugContext(ctx, c.Name+": Skipping completion event for fenced stale attempt",
+			slog.Int64("job_id", jobs[0].ID),
+		)
 		return nil
 	}
 
@@ -205,16 +239,18 @@ func (c *InlineCompleter) Start(ctx context.Context) error {
 
 func setStateParamsToMany(now *time.Time, schema string, params *riverdriver.JobSetStateIfRunningParams) *riverdriver.JobSetStateIfRunningManyParams {
 	return &riverdriver.JobSetStateIfRunningManyParams{
-		Attempt:         []*int{params.Attempt},
-		ErrData:         [][]byte{params.ErrData},
-		FinalizedAt:     []*time.Time{params.FinalizedAt},
-		ID:              []int64{params.ID},
-		MetadataDoMerge: []bool{params.MetadataDoMerge},
-		MetadataUpdates: [][]byte{params.MetadataUpdates},
-		Now:             now,
-		ScheduledAt:     []*time.Time{params.ScheduledAt},
-		Schema:          schema,
-		State:           []rivertype.JobState{params.State},
+		Attempt:            []*int{params.Attempt},
+		AttemptedAt:        []*time.Time{params.AttemptedAt},
+		AttemptedAtDoMatch: []bool{params.AttemptedAtDoMatch},
+		ErrData:            [][]byte{params.ErrData},
+		FinalizedAt:        []*time.Time{params.FinalizedAt},
+		ID:                 []int64{params.ID},
+		MetadataDoMerge:    []bool{params.MetadataDoMerge},
+		MetadataUpdates:    [][]byte{params.MetadataUpdates},
+		Now:                now,
+		ScheduledAt:        []*time.Time{params.ScheduledAt},
+		Schema:             schema,
+		State:              []rivertype.JobState{params.State},
 	}
 }
 
@@ -262,8 +298,9 @@ func (c *AsyncCompleter) JobSetStateIfRunning(ctx context.Context, stats *jobsta
 	start := c.Time.Now()
 
 	c.errGroup.Go(func() error {
+		manyParams := setStateParamsToMany(c.Time.NowOrNil(), c.schema, params)
 		jobs, err := withRetries(ctx, &c.BaseService, c.disableSleep, func(ctx context.Context) ([]*rivertype.JobRow, error) {
-			rows, err := c.pilot.JobSetStateIfRunningMany(ctx, c.exec, setStateParamsToMany(c.Time.NowOrNil(), c.schema, params))
+			rows, err := c.pilot.JobSetStateIfRunningMany(ctx, c.exec, manyParams)
 			if err != nil {
 				return nil, err
 			}
@@ -278,6 +315,12 @@ func (c *AsyncCompleter) JobSetStateIfRunning(ctx context.Context, stats *jobsta
 		// completer is finalizing it (see UnknownJobIgnored shared driver test).
 		// Guard against an index-out-of-range panic in that case.
 		if len(jobs) < 1 {
+			return nil
+		}
+		if !jobMatchesAttemptedAtFence(manyParams, 0, jobs[0]) {
+			c.Logger.DebugContext(ctx, c.Name+": Skipping completion event for fenced stale attempt",
+				slog.Int64("job_id", jobs[0].ID),
+			)
 			return nil
 		}
 
@@ -501,19 +544,23 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 	// done this way to allocate as few new slices as necessary.
 	mapBatch := func(setStateBatch map[int64]batchCompleterSetState) *riverdriver.JobSetStateIfRunningManyParams {
 		params := &riverdriver.JobSetStateIfRunningManyParams{
-			ID:              make([]int64, len(setStateBatch)),
-			Attempt:         make([]*int, len(setStateBatch)),
-			ErrData:         make([][]byte, len(setStateBatch)),
-			FinalizedAt:     make([]*time.Time, len(setStateBatch)),
-			MetadataDoMerge: make([]bool, len(setStateBatch)),
-			MetadataUpdates: make([][]byte, len(setStateBatch)),
-			ScheduledAt:     make([]*time.Time, len(setStateBatch)),
-			State:           make([]rivertype.JobState, len(setStateBatch)),
+			ID:                 make([]int64, len(setStateBatch)),
+			Attempt:            make([]*int, len(setStateBatch)),
+			AttemptedAt:        make([]*time.Time, len(setStateBatch)),
+			AttemptedAtDoMatch: make([]bool, len(setStateBatch)),
+			ErrData:            make([][]byte, len(setStateBatch)),
+			FinalizedAt:        make([]*time.Time, len(setStateBatch)),
+			MetadataDoMerge:    make([]bool, len(setStateBatch)),
+			MetadataUpdates:    make([][]byte, len(setStateBatch)),
+			ScheduledAt:        make([]*time.Time, len(setStateBatch)),
+			State:              make([]rivertype.JobState, len(setStateBatch)),
 		}
 		var i int
 		for _, setState := range setStateBatch {
 			params.ID[i] = setState.Params.ID
 			params.Attempt[i] = setState.Params.Attempt
+			params.AttemptedAt[i] = setState.Params.AttemptedAt
+			params.AttemptedAtDoMatch[i] = setState.Params.AttemptedAtDoMatch
 			params.ErrData[i] = setState.Params.ErrData
 			params.FinalizedAt[i] = setState.Params.FinalizedAt
 			params.MetadataDoMerge[i] = setState.Params.MetadataDoMerge
@@ -541,15 +588,17 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 		for i := 0; i < len(setStateBatch); i += c.completionMaxSize {
 			endIndex := min(i+c.completionMaxSize, len(params.ID)) // beginning of next sub-batch or end of slice
 			subBatch := &riverdriver.JobSetStateIfRunningManyParams{
-				ID:              params.ID[i:endIndex],
-				Attempt:         params.Attempt[i:endIndex],
-				ErrData:         params.ErrData[i:endIndex],
-				FinalizedAt:     params.FinalizedAt[i:endIndex],
-				MetadataDoMerge: params.MetadataDoMerge[i:endIndex],
-				MetadataUpdates: params.MetadataUpdates[i:endIndex],
-				ScheduledAt:     params.ScheduledAt[i:endIndex],
-				Schema:          params.Schema,
-				State:           params.State[i:endIndex],
+				ID:                 params.ID[i:endIndex],
+				Attempt:            params.Attempt[i:endIndex],
+				AttemptedAt:        params.AttemptedAt[i:endIndex],
+				AttemptedAtDoMatch: params.AttemptedAtDoMatch[i:endIndex],
+				ErrData:            params.ErrData[i:endIndex],
+				FinalizedAt:        params.FinalizedAt[i:endIndex],
+				MetadataDoMerge:    params.MetadataDoMerge[i:endIndex],
+				MetadataUpdates:    params.MetadataUpdates[i:endIndex],
+				ScheduledAt:        params.ScheduledAt[i:endIndex],
+				Schema:             params.Schema,
+				State:              params.State[i:endIndex],
 			}
 			jobRowsSubBatch, err := completeSubBatch(subBatch)
 			if err != nil {
@@ -571,6 +620,13 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 	)
 	for _, jobRow := range jobRows {
 		setState := setStateBatch[jobRow.ID]
+		// Returned rows are ordered by id, not by batch insertion order.
+		if !jobMatchesAttemptedAtFence(params, attemptedAtFenceIndex(params, jobRow.ID), jobRow) {
+			c.Logger.DebugContext(ctx, c.Name+": Skipping completion event for fenced stale attempt",
+				slog.Int64("job_id", jobRow.ID),
+			)
+			continue
+		}
 		setState.Stats.CompleteDuration = completeTime.Sub(setState.StartTime)
 		if update, ok := completerJobUpdated(ctx, &c.BaseService, jobRow, setState.Stats, setState.Params.Reason); ok {
 			events = append(events, update)

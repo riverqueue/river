@@ -1814,6 +1814,9 @@ SET metadata = CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata)
                     ELSE metadata END
 WHERE id = ?1
     AND state != 'running'
+    -- Fence a stale attempt the same way as JobSetStateIfRunning. A metadata
+    -- merge for the same attempted_at still applies.
+    AND (NOT cast(?2 AS boolean) OR attempted_at = cast(?3 AS text))
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,
@@ -1834,6 +1837,12 @@ RETURNING
     unique_key,
     unique_states
 `
+
+type JobSetMetadataIfNotRunningParams struct {
+	ID                 int64
+	AttemptedAtDoMatch bool
+	AttemptedAt        string
+}
 
 type JobSetMetadataIfNotRunningRow struct {
 	ID           int64
@@ -1861,8 +1870,8 @@ type JobSetMetadataIfNotRunningRow struct {
 // Metadata that isn't valid JSON is left in place, and columns are listed out
 // to tolerate values that aren't valid JSON. See JobGetAvailable.
 // The shared metadata_merge.sql template applies top-level replacements.
-func (q *Queries) JobSetMetadataIfNotRunning(ctx context.Context, db DBTX, id int64) (*JobSetMetadataIfNotRunningRow, error) {
-	row := db.QueryRowContext(ctx, jobSetMetadataIfNotRunning, id)
+func (q *Queries) JobSetMetadataIfNotRunning(ctx context.Context, db DBTX, arg *JobSetMetadataIfNotRunningParams) (*JobSetMetadataIfNotRunningRow, error) {
+	row := db.QueryRowContext(ctx, jobSetMetadataIfNotRunning, arg.ID, arg.AttemptedAtDoMatch, arg.AttemptedAt)
 	var i JobSetMetadataIfNotRunningRow
 	err := row.Scan(
 		&i.ID,
@@ -1922,6 +1931,8 @@ SET
                         ELSE ?1 END
 WHERE id = ?12
     AND state = 'running'
+    -- Reject a completion whose attempted_at belongs to an older fetch.
+    AND (NOT cast(?13 AS boolean) OR attempted_at = cast(?14 AS text))
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,
@@ -1956,6 +1967,8 @@ type JobSetStateIfRunningParams struct {
 	ScheduledAtDoUpdate bool
 	ScheduledAt         string
 	ID                  int64
+	AttemptedAtDoMatch  bool
+	AttemptedAt         string
 }
 
 type JobSetStateIfRunningRow struct {
@@ -2001,6 +2014,8 @@ func (q *Queries) JobSetStateIfRunning(ctx context.Context, db DBTX, arg *JobSet
 		arg.ScheduledAtDoUpdate,
 		arg.ScheduledAt,
 		arg.ID,
+		arg.AttemptedAtDoMatch,
+		arg.AttemptedAt,
 	)
 	var i JobSetStateIfRunningRow
 	err := row.Scan(
