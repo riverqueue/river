@@ -550,6 +550,7 @@ func (c *Config) WithDefaults() *Config {
 		FetchPollInterval:           cmp.Or(c.FetchPollInterval, FetchPollIntervalDefault),
 		ID:                          valutil.ValOrDefaultFunc(c.ID, func() string { return defaultClientID(time.Now().UTC()) }),
 		Hooks:                       c.Hooks,
+		JobCleanerTimeout:           cmp.Or(c.JobCleanerTimeout, riversharedmaintenance.JobCleanerTimeoutDefault),
 		JobInsertMiddleware:         c.JobInsertMiddleware,
 		JobStuckHandler:             c.JobStuckHandler,
 		JobStuckThreshold:           cmp.Or(c.JobStuckThreshold, JobStuckThresholdDefault),

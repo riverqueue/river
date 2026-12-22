@@ -8817,6 +8817,22 @@ func Test_Client_YugabyteQueueControl(t *testing.T) {
 func Test_Config_WithDefaults(t *testing.T) {
 	t.Parallel()
 
+	t.Run("JobCleanerTimeoutDefault", func(t *testing.T) {
+		t.Parallel()
+
+		config := (&Config{}).WithDefaults()
+
+		require.Equal(t, riversharedmaintenance.JobCleanerTimeoutDefault, config.JobCleanerTimeout)
+	})
+
+	t.Run("JobCleanerTimeoutKept", func(t *testing.T) {
+		t.Parallel()
+
+		config := (&Config{JobCleanerTimeout: 2 * time.Minute}).WithDefaults()
+
+		require.Equal(t, 2*time.Minute, config.JobCleanerTimeout)
+	})
+
 	t.Run("ReindexerIndexNamesEmptyStaysNonNil", func(t *testing.T) {
 		t.Parallel()
 
@@ -9011,6 +9027,7 @@ func Test_NewClient_Overrides(t *testing.T) {
 		FetchOnlyKnownKinds:         true,
 		FetchPollInterval:           124 * time.Millisecond,
 		Hooks:                       []rivertype.Hook{&noOpHook{}},
+		JobCleanerTimeout:           127 * time.Millisecond,
 		JobInsertMiddleware:         []rivertype.JobInsertMiddleware{&noOpInsertMiddleware{}},
 		JobStuckHandler:             jobStuckHandler,
 		JobStuckThreshold:           126 * time.Millisecond,
@@ -9037,6 +9054,7 @@ func Test_NewClient_Overrides(t *testing.T) {
 	require.Equal(t, 1*time.Hour, jobCleaner.Config.CancelledJobRetentionPeriod)
 	require.Equal(t, 2*time.Hour, jobCleaner.Config.CompletedJobRetentionPeriod)
 	require.Equal(t, 3*time.Hour, jobCleaner.Config.DiscardedJobRetentionPeriod)
+	require.Equal(t, 127*time.Millisecond, jobCleaner.Config.Timeout)
 	require.True(t, jobCleaner.StaggerStartupIsDisabled())
 
 	enqueuer := maintenance.GetService[*maintenance.PeriodicJobEnqueuer](client.queueMaintainer)

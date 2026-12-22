@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `Config.JobCleanerTimeout` being ignored: `Config.WithDefaults` didn't copy it, so the job cleaner always used its 30 second default.
+
 ## [0.51.3] - 2026-12-17
 
 ### Fixed
