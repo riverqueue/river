@@ -143,7 +143,7 @@ func TestElectorHandleLeadershipNotification(t *testing.T) {
 		tx     pgx.Tx
 	}
 
-	setup := func(t *testing.T) (*Elector, *testBundle) {
+	setup := func(t *testing.T) (*Elector, *testBundle) { //nolint:unparam
 		t.Helper()
 
 		tx := riverdbtest.TestTxPgx(ctx, t)

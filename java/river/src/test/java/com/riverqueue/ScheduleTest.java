@@ -19,9 +19,9 @@ class ScheduleTest {
   @ParameterizedTest
   @CsvSource({
     "0 0 1 11 *,2020-10-10T18:06:09Z,2020-11-01T04:00:00Z",
-    "0 0 1 11 *,2026-10-30T04:34:24Z,2026-11-01T04:00:00Z",
-    "0 0 1 * *,2026-10-31T14:00:00Z,2026-11-01T04:00:00Z",
-    "0 0 * * sun,2026-10-31T14:00:00Z,2026-11-01T04:00:00Z"
+    "0 0 1 11 *,2020-10-30T04:34:24Z,2020-11-01T04:00:00Z",
+    "0 0 1 * *,2020-10-31T14:00:00Z,2020-11-01T04:00:00Z",
+    "0 0 * * sun,2020-10-31T14:00:00Z,2020-11-01T04:00:00Z"
   })
   void calendarAdvanceKeepsBothMidnightsDuringOverlap(
       String expression, String reference, String expected) {

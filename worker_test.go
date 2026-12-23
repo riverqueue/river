@@ -141,7 +141,7 @@ func TestWorkFunc(t *testing.T) {
 
 	type testBundle struct{}
 
-	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) {
+	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) { //nolint:unparam
 		t.Helper()
 
 		var (

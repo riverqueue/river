@@ -2,14 +2,14 @@ module github.com/riverqueue/river/riverdriver/riverpgxv5
 
 go 1.26.0
 
-toolchain go1.26.6
+toolchain go1.26.12
 
 require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/jackc/puddle/v2 v2.2.3
-	github.com/riverqueue/river/riverdriver v0.51.2
-	github.com/riverqueue/river/rivershared v0.51.2
-	github.com/riverqueue/river/rivertype v0.51.2
+	github.com/riverqueue/river/riverdriver v0.51.3
+	github.com/riverqueue/river/rivershared v0.51.3
+	github.com/riverqueue/river/rivertype v0.51.3
 	github.com/stretchr/testify v1.12.1
 )
 

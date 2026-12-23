@@ -65,7 +65,8 @@ type JobCleanerConfig struct {
 	// Postgres to default to `search_path`.
 	Schema string
 
-	// Timeout of the individual queries in the job cleaner.
+	// Timeout of the individual queries in the job cleaner. Set to -1 to disable
+	// the timeout.
 	Timeout time.Duration
 }
 
@@ -87,8 +88,8 @@ func (c *JobCleanerConfig) mustValidate() *JobCleanerConfig {
 	if c.Pilot == nil {
 		panic("JobCleanerConfig.Pilot must be set")
 	}
-	if c.Timeout <= 0 {
-		panic("JobCleanerConfig.Timeout must be above zero")
+	if c.Timeout < -1 {
+		panic("JobCleanerConfig.Timeout cannot be negative, except for -1 (infinite)")
 	}
 
 	return c
@@ -211,7 +212,7 @@ func (s *JobCleaner) runOnce(ctx context.Context) (*jobCleanerRunOnceResult, err
 	res := &jobCleanerRunOnceResult{}
 
 	for {
-		numDeleted, err := timeoututil.WithTimeoutV(ctx, s.Config.Timeout, s.Name+".runOnce", func(ctx context.Context) (int, error) {
+		deleteBatch := func(ctx context.Context) (int, error) {
 			// In the special case that all retentions are indefinite, don't
 			// bother issuing the query at all as an optimization.
 			if s.Config.CompletedJobRetentionPeriod == -1 &&
@@ -238,7 +239,17 @@ func (s *JobCleaner) runOnce(ctx context.Context) (*jobCleanerRunOnceResult, err
 			s.reducedBatchSizeBreaker.ResetIfNotOpen()
 
 			return numDeleted, nil
-		})
+		}
+
+		var (
+			err        error
+			numDeleted int
+		)
+		if s.Config.Timeout == -1 {
+			numDeleted, err = deleteBatch(ctx)
+		} else {
+			numDeleted, err = timeoututil.WithTimeoutV(ctx, s.Config.Timeout, s.Name+".runOnce", deleteBatch)
+		}
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				s.reducedBatchSizeBreaker.Trip()
