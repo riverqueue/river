@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fixed `Client.Start` returning success with a queue or leader election not running when a database connection was lost during startup. The producer and elector took any "conn closed" error to mean that they were being stopped. `Client.Start` now returns the error unless the client is actually being stopped. [PR #XXXX](https://github.com/riverqueue/river/pull/XXXX).
+- Fixed `Client.Start` returning success with a queue or leader election not running when a database connection was lost during startup. The producer and elector took any "conn closed" error to mean that they were being stopped. `Client.Start` now returns the error unless the client is actually being stopped. [PR #1624](https://github.com/riverqueue/river/pull/1624).
 
 ## [0.51.3] - 2026-12-17
 
