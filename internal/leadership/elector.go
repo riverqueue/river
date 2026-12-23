@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -352,7 +351,7 @@ func (e *Elector) Start(ctx context.Context) error {
 		})
 		if err != nil {
 			stopped()
-			if strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled) {
+			if errors.Is(ctx.Err(), context.Canceled) {
 				return nil
 			}
 			return err

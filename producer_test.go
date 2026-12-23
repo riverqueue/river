@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/riverqueue/river/internal/jobcompleter"
@@ -88,6 +89,33 @@ type jobGetCancelRequestedFuncExecutor struct {
 
 func (e *jobGetCancelRequestedFuncExecutor) JobGetCancelRequested(ctx context.Context, params *riverdriver.JobGetCancelRequestedParams) ([]int64, error) {
 	return e.jobGetCancelRequestedFunc(params)
+}
+
+// listenFuncListener replaces Listen on a listener that otherwise connects and
+// closes without a database.
+type listenFuncListener struct {
+	riverdriver.Listener
+
+	listenFunc func(ctx context.Context, topic string) error
+}
+
+func (l *listenFuncListener) Close(ctx context.Context) error   { return nil }
+func (l *listenFuncListener) Connect(ctx context.Context) error { return nil }
+
+func (l *listenFuncListener) Listen(ctx context.Context, topic string) error {
+	return l.listenFunc(ctx, topic)
+}
+
+// queueCreateFuncExecutor replaces QueueCreateOrSetUpdatedAt on the wrapped
+// executor.
+type queueCreateFuncExecutor struct {
+	riverdriver.Executor
+
+	queueCreateFunc func(ctx context.Context, params *riverdriver.QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error)
+}
+
+func (e *queueCreateFuncExecutor) QueueCreateOrSetUpdatedAt(ctx context.Context, params *riverdriver.QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error) {
+	return e.queueCreateFunc(ctx, params)
 }
 
 // queueGetFuncExecutor replaces QueueGet on the wrapped executor.
@@ -345,6 +373,117 @@ func TestProducer_PollOnly(t *testing.T) {
 			Workers:                      NewWorkers(),
 		}), jobUpdates
 	})
+}
+
+func TestProducer_StartWorkContext(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	type testBundle struct {
+		exec     *queueCreateFuncExecutor
+		listener *listenFuncListener
+	}
+
+	setup := func(t *testing.T) (*producer, *testBundle) {
+		t.Helper()
+
+		var (
+			archetype = riversharedtest.BaseServiceArchetype(t)
+			exec      = &queueCreateFuncExecutor{
+				queueCreateFunc: func(ctx context.Context, params *riverdriver.QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error) {
+					return &rivertype.Queue{Metadata: []byte("{}"), Name: params.Name}, nil
+				},
+			}
+			listener = &listenFuncListener{
+				listenFunc: func(ctx context.Context, topic string) error { return nil },
+			}
+			pilot = &riverpilot.StandardPilot{}
+		)
+
+		producer := newProducer(archetype, exec, pilot, &producerConfig{
+			ClientID:                     testClientID,
+			Completer:                    jobcompleter.NewInlineCompleter(archetype, "", exec, pilot, nil),
+			ErrorHandler:                 newTestErrorHandler(),
+			FetchCooldown:                FetchCooldownDefault,
+			FetchPollInterval:            FetchPollIntervalDefault,
+			JobTimeout:                   JobTimeoutDefault,
+			MaxWorkers:                   1,
+			Notifier:                     notifier.New(archetype, listener),
+			PluginLookupByJob:            pluginlookup.NewJobPluginLookup(nil),
+			PluginLookupGlobal:           pluginlookup.NewPluginLookup(nil),
+			Queue:                        rivercommon.QueueDefault,
+			RetryPolicy:                  &DefaultClientRetryPolicy{},
+			SchedulerInterval:            riverinternaltest.SchedulerShortInterval,
+			StaleProducerRetentionPeriod: time.Minute,
+			Workers:                      NewWorkers(),
+		})
+
+		return producer, &testBundle{
+			exec:     exec,
+			listener: listener,
+		}
+	}
+
+	listenTopics := []notifier.NotificationTopic{notifier.NotificationTopicControl, notifier.NotificationTopicInsert}
+
+	for _, listenTopic := range listenTopics {
+		t.Run("ListenConnClosedReturnsError/"+string(listenTopic), func(t *testing.T) {
+			t.Parallel()
+
+			producer, bundle := setup(t)
+
+			connClosedErr := errors.New("conn closed")
+			bundle.listener.listenFunc = func(ctx context.Context, topic string) error {
+				if topic == string(listenTopic) {
+					return connClosedErr
+				}
+				return nil
+			}
+
+			require.ErrorIs(t, producer.StartWorkContext(ctx, ctx), connClosedErr)
+		})
+	}
+
+	t.Run("QueueCreateConnClosedReturnsError", func(t *testing.T) {
+		t.Parallel()
+
+		producer, bundle := setup(t)
+
+		connClosedErr := errors.New("conn closed")
+		bundle.exec.queueCreateFunc = func(ctx context.Context, params *riverdriver.QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error) {
+			return nil, connClosedErr
+		}
+
+		require.ErrorIs(t, producer.StartWorkContext(ctx, ctx), connClosedErr)
+	})
+
+	for _, listenTopic := range listenTopics {
+		t.Run("StopDuringListenReturnsNil/"+string(listenTopic), func(t *testing.T) {
+			t.Parallel()
+
+			producer, bundle := setup(t)
+
+			var listening testsignal.TestSignal[struct{}]
+			listening.Init(t)
+
+			bundle.listener.listenFunc = func(ctx context.Context, topic string) error {
+				if topic == string(listenTopic) {
+					listening.Signal(struct{}{})
+					<-ctx.Done()
+					return errors.New("conn closed")
+				}
+				return nil
+			}
+
+			startErr := make(chan error, 1)
+			go func() { startErr <- producer.StartWorkContext(ctx, ctx) }()
+
+			listening.WaitOrTimeout()
+			producer.Stop()
+			require.NoError(t, riversharedtest.WaitOrTimeout(t, startErr))
+		})
+	}
 }
 
 func TestProducer_WithNotifier(t *testing.T) {
@@ -1154,7 +1293,15 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		producer.Logger = riversharedtest.LoggerWarn(t) // loop started/stop log is very noisy; suppress
 		producer.testSignals = producerTestSignals{}    // deinit so channels don't fill
 
-		startstoptest.Stress(ctx, t, producer)
+		// Without a notifier, the producer under test uses a shared transaction.
+		// Stopping during a query closes that transaction's only connection, so
+		// starts after it return an error.
+		var allowedStartErr error
+		if producer.config.Notifier == nil {
+			allowedStartErr = pgconn.ErrConnClosed
+		}
+
+		startstoptest.StressErr(ctx, t, producer, allowedStartErr)
 	})
 
 	t.Run("QueuePausedBeforeStart", func(t *testing.T) {

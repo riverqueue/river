@@ -10,7 +10,6 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -334,7 +333,7 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 	}
 
 	isExpectedShutdownError := func(err error) bool {
-		return errors.Is(err, startstop.ErrStop) || strings.HasSuffix(err.Error(), "conn closed") || fetchCtx.Err() != nil
+		return errors.Is(err, startstop.ErrStop) || fetchCtx.Err() != nil
 	}
 
 	fetchedQueue, err := timeoututil.WithTimeoutV(fetchCtx, 10*time.Second, p.Name+".StartWorkContext", func(ctx context.Context) (*rivertype.Queue, error) {
@@ -410,7 +409,7 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 		insertSub, err = p.config.Notifier.Listen(fetchCtx, notifier.NotificationTopicInsert, handleInsertNotification)
 		if err != nil {
 			stopped()
-			if strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled) {
+			if errors.Is(fetchCtx.Err(), context.Canceled) {
 				return nil
 			}
 			return err
@@ -419,7 +418,7 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 		controlSub, err = p.config.Notifier.Listen(fetchCtx, notifier.NotificationTopicControl, p.handleControlNotification(workCtx))
 		if err != nil {
 			stopped()
-			if strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled) {
+			if errors.Is(fetchCtx.Err(), context.Canceled) {
 				return nil
 			}
 			return err
