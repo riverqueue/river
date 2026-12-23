@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/riverqueue/river/internal/notifier"
@@ -68,6 +69,21 @@ func (m *leaderReelectExecutorMock) LeaderAttemptReelect(ctx context.Context, pa
 	}
 
 	return m.LeaderAttemptReelectFunc(ctx, params)
+}
+
+// listenFuncListener replaces Listen on a listener that otherwise connects and
+// closes without a database.
+type listenFuncListener struct {
+	riverdriver.Listener
+
+	listenFunc func(ctx context.Context, topic string) error
+}
+
+func (l *listenFuncListener) Close(ctx context.Context) error   { return nil }
+func (l *listenFuncListener) Connect(ctx context.Context) error { return nil }
+
+func (l *listenFuncListener) Listen(ctx context.Context, topic string) error {
+	return l.listenFunc(ctx, topic)
 }
 
 type localNowTimeGeneratorStub struct {
@@ -454,6 +470,55 @@ func TestElectorRunLeaderState(t *testing.T) {
 		require.NoError(t, err)
 
 		elector.testSignals.LostLeadership.WaitOrTimeout()
+	})
+}
+
+func TestElectorStart(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	setup := func(t *testing.T, listenFunc func(ctx context.Context, topic string) error) *Elector {
+		t.Helper()
+
+		archetype := riversharedtest.BaseServiceArchetype(t)
+
+		return NewElector(
+			archetype,
+			nil,
+			notifier.New(archetype, &listenFuncListener{listenFunc: listenFunc}),
+			&Config{ClientID: "test_client_id"},
+		)
+	}
+
+	t.Run("ListenConnClosedReturnsError", func(t *testing.T) {
+		t.Parallel()
+
+		connClosedErr := errors.New("conn closed")
+
+		elector := setup(t, func(ctx context.Context, topic string) error { return connClosedErr })
+
+		require.ErrorIs(t, elector.Start(ctx), connClosedErr)
+	})
+
+	t.Run("StopDuringListenReturnsNil", func(t *testing.T) {
+		t.Parallel()
+
+		var listening testsignal.TestSignal[struct{}]
+		listening.Init(t)
+
+		elector := setup(t, func(ctx context.Context, topic string) error {
+			listening.Signal(struct{}{})
+			<-ctx.Done()
+			return errors.New("conn closed")
+		})
+
+		startErr := make(chan error, 1)
+		go func() { startErr <- elector.Start(ctx) }()
+
+		listening.WaitOrTimeout()
+		elector.Stop()
+		require.NoError(t, riversharedtest.WaitOrTimeout(t, startErr))
 	})
 }
 
@@ -967,7 +1032,10 @@ func testElector[TElectorBundle any](
 		elector.Logger = riversharedtest.LoggerWarn(t)
 		elector.testSignals = electorTestSignals{}
 
-		startstoptest.Stress(ctx, t, elector)
+		// The notifier keeps running between starts here. Stopping during a
+		// listen closes its connection, so a start before it reconnects returns
+		// an error.
+		startstoptest.StressErr(ctx, t, elector, pgconn.ErrConnClosed)
 	})
 
 	t.Run("SustainsLeadership", func(t *testing.T) {
