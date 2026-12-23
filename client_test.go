@@ -8817,7 +8817,74 @@ func Test_Client_YugabyteQueueControl(t *testing.T) {
 func Test_Config_WithDefaults(t *testing.T) {
 	t.Parallel()
 
-	t.Run("JobCleanerTimeoutDefault", func(t *testing.T) {
+	t.Run("AllFieldsArePreserved", func(t *testing.T) {
+		t.Parallel()
+
+		// Values only need to be non-zero and different from their defaults.
+		// The combination doesn't need to be valid.
+		config := &Config{
+			AdvisoryLockPrefix:          1,
+			CancelledJobRetentionPeriod: 1 * time.Minute,
+			CompletedJobRetentionPeriod: 2 * time.Minute,
+			DiscardedJobRetentionPeriod: 3 * time.Minute,
+			ErrorHandler:                &testErrorHandler{},
+			FetchCooldown:               4 * time.Minute,
+			FetchOnlyKnownKinds:         true,
+			FetchPollInterval:           5 * time.Minute,
+			Hooks:                       []rivertype.Hook{&HookDefaults{}},
+			ID:                          "custom_id",
+			JobCleanerTimeout:           6 * time.Minute,
+			JobInsertMiddleware:         []rivertype.JobInsertMiddleware{&overridableJobMiddleware{}},
+			JobStuckHandler: func(ctx context.Context, params JobStuckHandlerParams) JobStuckHandlerResult {
+				return JobStuckHandlerResult{}
+			},
+			JobStuckThreshold:      7 * time.Minute,
+			JobTimeout:             8 * time.Minute,
+			LeaderElectionDisabled: true,
+			Logger:                 riversharedtest.Logger(t),
+			MaxAttempts:            9,
+			Middleware:             []rivertype.Middleware{&overridableJobMiddleware{}},
+			PeriodicJobs:           []*PeriodicJob{{}},
+			Plugins:                []rivertype.Plugin{&HookDefaults{}},
+			PollOnly:               true,
+			Queues:                 map[string]QueueConfig{QueueDefault: {MaxWorkers: 1}},
+			ReindexerIndexNames:    []string{"custom_index"},
+			ReindexerSchedule:      &periodicIntervalSchedule{interval: 10 * time.Minute},
+			ReindexerTimeout:       11 * time.Minute,
+			RescueStuckJobsAfter:   12 * time.Minute,
+			RetryPolicy:            &retrypolicytest.RetryPolicyNoJitter{},
+			Schema:                 "custom_schema",
+			SkipJobKindValidation:  true,
+			SkipUnknownJobCheck:    true,
+			SoftStopTimeout:        13 * time.Minute,
+			Test:                   TestConfig{DisableUniqueEnforcement: true},
+			TestOnly:               true,
+			WorkerMiddleware:       []rivertype.WorkerMiddleware{&overridableJobMiddleware{}},
+			Workers:                NewWorkers(),
+		}
+
+		var (
+			configVal       = reflect.ValueOf(config).Elem()
+			withDefaultsVal = reflect.ValueOf(config.WithDefaults()).Elem()
+		)
+		for _, field := range reflect.VisibleFields(configVal.Type()) {
+			if !field.IsExported() {
+				continue
+			}
+
+			require.False(t, configVal.FieldByIndex(field.Index).IsZero(), "Config.%s should be set in this test", field.Name)
+
+			// Functions can't be compared, so only check that they're set.
+			if field.Type.Kind() == reflect.Func {
+				require.False(t, withDefaultsVal.FieldByIndex(field.Index).IsZero(), "Config.%s should be preserved", field.Name)
+				continue
+			}
+
+			require.Equal(t, configVal.FieldByIndex(field.Index).Interface(), withDefaultsVal.FieldByIndex(field.Index).Interface(), "Config.%s should be preserved", field.Name)
+		}
+	})
+
+	t.Run("JobCleanerTimeoutZeroGetsDefault", func(t *testing.T) {
 		t.Parallel()
 
 		config := (&Config{}).WithDefaults()
@@ -8825,7 +8892,7 @@ func Test_Config_WithDefaults(t *testing.T) {
 		require.Equal(t, riversharedmaintenance.JobCleanerTimeoutDefault, config.JobCleanerTimeout)
 	})
 
-	t.Run("JobCleanerTimeoutKept", func(t *testing.T) {
+	t.Run("JobCleanerTimeoutCustomValueIsPreserved", func(t *testing.T) {
 		t.Parallel()
 
 		config := (&Config{JobCleanerTimeout: 2 * time.Minute}).WithDefaults()
@@ -9385,6 +9452,25 @@ func Test_NewClient_Validations(t *testing.T) {
 				config.ID = strings.Repeat("a", 101)
 			},
 			wantErr: errors.New("ID cannot be longer than 100 characters"),
+		},
+		{
+			name: "JobCleanerTimeout can be -1 (infinite)",
+			configFunc: func(config *Config) {
+				config.JobCleanerTimeout = -1
+			},
+			validateResult: func(t *testing.T, client *Client[pgx.Tx]) { //nolint:thelper
+				require.Equal(t, time.Duration(-1), client.config.JobCleanerTimeout)
+
+				jobCleaner := maintenance.GetService[*maintenance.JobCleaner](client.queueMaintainer)
+				require.Equal(t, time.Duration(-1), jobCleaner.Config.Timeout)
+			},
+		},
+		{
+			name: "JobCleanerTimeout cannot be less than -1",
+			configFunc: func(config *Config) {
+				config.JobCleanerTimeout = -2
+			},
+			wantErr: errors.New("JobCleanerTimeout cannot be negative, except for -1 (infinite)"),
 		},
 		{
 			name: "JobTimeout can be -1 (infinite)",

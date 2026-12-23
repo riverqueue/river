@@ -196,7 +196,7 @@ type Config struct {
 	ID string
 
 	// JobCleanerTimeout is the timeout of the individual queries within the job
-	// cleaner.
+	// cleaner. Set to -1 to disable the timeout.
 	//
 	// Defaults to 30 seconds, which should be more than enough time for most
 	// deployments.
@@ -602,6 +602,9 @@ func (c *Config) validate() error {
 	}
 	if len(c.ID) > 100 {
 		return errors.New("ID cannot be longer than 100 characters")
+	}
+	if c.JobCleanerTimeout < -1 {
+		return errors.New("JobCleanerTimeout cannot be negative, except for -1 (infinite)")
 	}
 	if c.JobTimeout < -1 {
 		return errors.New("JobTimeout cannot be negative, except for -1 (infinite)")

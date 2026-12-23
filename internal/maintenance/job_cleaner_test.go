@@ -488,6 +488,46 @@ func TestJobCleaner(t *testing.T) {
 		}
 	})
 
+	t.Run("TimeoutApplied", func(t *testing.T) {
+		t.Parallel()
+
+		cleaner, bundle := setup(t)
+		cleaner.Config.Timeout = time.Hour
+		cleaner.exec = &jobCleanerExecutorMock{
+			Executor: bundle.exec,
+			jobDeleteBeforeFunc: func(ctx context.Context, params *riverdriver.JobDeleteBeforeParams) (int, error) {
+				_, hasDeadline := ctx.Deadline()
+				require.True(t, hasDeadline)
+				return 1, nil
+			},
+		}
+
+		res, err := cleaner.runOnce(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 1, res.NumJobsDeleted)
+	})
+
+	t.Run("TimeoutDisabledWhenMinusOne", func(t *testing.T) {
+		t.Parallel()
+
+		cleaner, bundle := setup(t)
+
+		// Use the constructor to verify that defaults and validation preserve -1.
+		cleaner = NewJobCleaner(&cleaner.Archetype, &JobCleanerConfig{Timeout: -1}, &jobCleanerExecutorMock{
+			Executor: bundle.exec,
+			jobDeleteBeforeFunc: func(ctx context.Context, params *riverdriver.JobDeleteBeforeParams) (int, error) {
+				_, hasDeadline := ctx.Deadline()
+				require.False(t, hasDeadline)
+				return 1, nil
+			},
+		})
+		require.Equal(t, time.Duration(-1), cleaner.Config.Timeout)
+
+		res, err := cleaner.runOnce(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 1, res.NumJobsDeleted)
+	})
+
 	t.Run("UsesPilot", func(t *testing.T) {
 		t.Parallel()
 
