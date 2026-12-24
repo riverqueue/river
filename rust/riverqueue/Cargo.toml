@@ -30,7 +30,7 @@ async-trait.workspace = true
 base64.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
-jiff-sqlx = { version = "0.2.0", default-features = false, optional = true }
+jiff-sqlx = { version = "1.0.0", default-features = false, optional = true }
 riverqueue-migrate = { path = "../riverqueue-migrate", version = "=0.6.0", default-features = false }
 riverqueue-macros = { path = "../riverqueue-macros", version = "=0.6.0" }
 rand = { workspace = true }
