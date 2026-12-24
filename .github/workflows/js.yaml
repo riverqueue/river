@@ -46,11 +46,11 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-js
+      - uses: $/.github/actions/setup-js
 
       - run: pnpm run build:all
 
@@ -75,11 +75,11 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-js
+      - uses: $/.github/actions/setup-js
 
       # Type-aware lint reads `riverqueue` through its built declarations.
       - run: pnpm run build
@@ -122,11 +122,11 @@ jobs:
       RIVER_REQUIRE_POSTGRES: "1"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-js
+      - uses: $/.github/actions/setup-js
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -163,11 +163,11 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/river_test?sslmode=disable
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-js
+      - uses: $/.github/actions/setup-js
 
       - run: pnpm run build:all
 
@@ -187,17 +187,17 @@ jobs:
         node-version: ["24", ""]
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-js
+      - uses: $/.github/actions/setup-js
         with:
           node-version: ${{ matrix.node-version }}
 
       # Some unit tests read fixtures generated from River's Go
       # implementation.
-      - uses: ./.github/actions/setup-go-ci
+      - uses: $/.github/actions/setup-go-ci
         with:
           go-version-file: go.work
 
@@ -242,16 +242,16 @@ jobs:
       TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/river_test?sslmode=disable
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-js
+      - uses: $/.github/actions/setup-js
         with:
           node-version: ${{ matrix.node-version }}
 
       # The resumable integration scenarios read Go-generated fixtures.
-      - uses: ./.github/actions/setup-go-ci
+      - uses: $/.github/actions/setup-go-ci
         with:
           go-version-file: go.work
 
