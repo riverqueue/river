@@ -718,6 +718,32 @@ fn go_zero_time() -> Timestamp {
         .expect("Go zero time is valid RFC 3339")
 }
 
+/// Mutable public job fields.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct JobUpdateParams {
+    /// Merge these metadata keys into the existing object.
+    pub metadata: Map<String, Value>,
+    /// Set or replace the reserved job output value.
+    pub output: Option<Value>,
+}
+
+impl JobUpdateParams {
+    /// Merges metadata keys into the existing object.
+    #[must_use]
+    pub fn metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// Sets or replaces the reserved output value.
+    #[must_use]
+    pub fn output(mut self, output: Value) -> Self {
+        self.output = Some(output);
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,31 +925,5 @@ mod tests {
             params.validate().unwrap_err(),
             "finalized_at ordering requires only cancelled, completed, or discarded states"
         );
-    }
-}
-
-/// Mutable public job fields.
-#[derive(Clone, Debug, Default)]
-#[non_exhaustive]
-pub struct JobUpdateParams {
-    /// Merge these metadata keys into the existing object.
-    pub metadata: Map<String, Value>,
-    /// Set or replace the reserved job output value.
-    pub output: Option<Value>,
-}
-
-impl JobUpdateParams {
-    /// Merges metadata keys into the existing object.
-    #[must_use]
-    pub fn metadata(mut self, metadata: Map<String, Value>) -> Self {
-        self.metadata = metadata;
-        self
-    }
-
-    /// Sets or replaces the reserved output value.
-    #[must_use]
-    pub fn output(mut self, output: Value) -> Self {
-        self.output = Some(output);
-        self
     }
 }
