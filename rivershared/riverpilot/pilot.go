@@ -55,6 +55,8 @@ type Pilot interface {
 	// ProducerInit is called when a producer is started. It should return the ID
 	// of the new producer, a new state object that will be used to track the
 	// producer's state, and an error if the producer could not be initialized.
+	// If initialization fails after allocating a producer, return its nonzero
+	// ID with the error so a failed queue addition can call ProducerShutdown.
 	ProducerInit(ctx context.Context, exec riverdriver.Executor, params *ProducerInitParams) (int64, ProducerState, error)
 
 	ProducerKeepAlive(ctx context.Context, exec riverdriver.Executor, params *riverdriver.ProducerKeepAliveParams) error

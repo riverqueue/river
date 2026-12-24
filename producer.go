@@ -317,6 +317,12 @@ func (p *producer) Stop() {
 // jobs. When workCtx is cancelled, any in-progress jobs will have their
 // contexts cancelled too.
 func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
+	return p.startWorkContext(fetchCtx, workCtx, true)
+}
+
+// Client startup tolerates a concurrent shutdown. A dynamic addition must
+// report every startup failure so the caller can roll back registration.
+func (p *producer) startWorkContext(fetchCtx, workCtx context.Context, ignoreShutdownErrors bool) error {
 	fetchCtx, shouldStart, started, stopped := p.StartInit(fetchCtx)
 	if !shouldStart {
 		return nil
@@ -348,7 +354,7 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 	})
 	if err != nil {
 		stopped()
-		if isExpectedShutdownError(err) {
+		if ignoreShutdownErrors && isExpectedShutdownError(err) {
 			return nil
 		}
 		p.Logger.ErrorContext(fetchCtx, p.Name+": Error fetching initial queue settings", slog.String("err", err.Error()))
@@ -377,8 +383,11 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 		Schema:     p.config.Schema,
 	})
 	if err != nil {
+		if id != 0 {
+			p.id.Store(id)
+		}
 		stopped()
-		if isExpectedShutdownError(err) {
+		if ignoreShutdownErrors && isExpectedShutdownError(err) {
 			return nil
 		}
 		p.Logger.ErrorContext(fetchCtx, p.Name+": Error initializing producer state", slog.String("err", err.Error()))
@@ -410,7 +419,7 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 		insertSub, err = p.config.Notifier.Listen(fetchCtx, notifier.NotificationTopicInsert, handleInsertNotification)
 		if err != nil {
 			stopped()
-			if strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled) {
+			if ignoreShutdownErrors && (strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled)) {
 				return nil
 			}
 			return err
@@ -418,8 +427,9 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 
 		controlSub, err = p.config.Notifier.Listen(fetchCtx, notifier.NotificationTopicControl, p.handleControlNotification(workCtx))
 		if err != nil {
+			insertSub.Unlisten(fetchCtx)
 			stopped()
-			if strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled) {
+			if ignoreShutdownErrors && (strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled)) {
 				return nil
 			}
 			return err
@@ -575,12 +585,16 @@ func (p *producer) handleControlNotification(workCtx context.Context) func(notif
 }
 
 func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
-	// Prime the fetchLimiter so we can make an initial fetch without waiting for
-	// an insert notification or a fetch poll.
-	p.fetchLimiter.Call()
-
+	var fetchC <-chan struct{}
 	fetchResultCh := make(chan producerFetchResult)
 	for {
+		// Apply controls buffered during startup before the first fetch. A
+		// ready limiter could otherwise win the select ahead of a pause.
+		if fetchC == nil && len(p.queueControlCh) == 0 {
+			fetchC = p.fetchLimiter.C()
+			p.fetchLimiter.Call()
+		}
+
 		select {
 		case <-fetchCtx.Done():
 			return
@@ -630,7 +644,7 @@ func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
 			}
 		case jobID := <-p.cancelCh:
 			p.maybeCancelJob(workCtx, jobID)
-		case <-p.fetchLimiter.C():
+		case <-fetchC:
 			p.innerFetchLoop(workCtx, fetchResultCh)
 			// Ensure we can't start another fetch when fetchCtx is done, even if
 			// the fetchLimiter is also ready to fire:
@@ -764,11 +778,7 @@ func (p *producer) finalizeShutdown(ctx context.Context) {
 
 	attemptShutdown := func(timeout time.Duration) error {
 		return timeoututil.WithTimeout(ctx, timeout, p.Name+".finalizeShutdown", func(ctx context.Context) error {
-			if err := p.pilot.ProducerShutdown(ctx, p.exec, &riverpilot.ProducerShutdownParams{
-				ProducerID: p.id.Load(),
-				Queue:      p.config.Queue,
-				Schema:     p.config.Schema,
-			}); err != nil {
+			if err := p.shutdownPilot(ctx); err != nil {
 				// Don't retry on these errors:
 				// - context.Canceled: parent context is canceled, so retrying with a new timeout won't help
 				// - ErrClosedPool: the database connection pool is closed, so retrying won't succeed
@@ -802,6 +812,14 @@ func (p *producer) finalizeShutdown(ctx context.Context) {
 	}
 
 	p.Logger.WarnContext(ctx, p.Name+": Failed to cleanly shutdown producer after all attempts")
+}
+
+func (p *producer) shutdownPilot(ctx context.Context) error {
+	return p.pilot.ProducerShutdown(ctx, p.exec, &riverpilot.ProducerShutdownParams{
+		ProducerID: p.id.Load(),
+		Queue:      p.config.Queue,
+		Schema:     p.config.Schema,
+	})
 }
 
 func (p *producer) addActiveJob(id int64, executor *jobexecutor.JobExecutor) {

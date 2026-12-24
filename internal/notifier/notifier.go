@@ -563,35 +563,20 @@ func (n *Notifier) unlisten(ctx context.Context, sub *Subscription) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	subs := n.subscriptions[sub.topic]
-
-	// If this is the last subscription on the topic, unlisten if we're connected.
-	if len(subs) <= 1 {
-		// If already waiting, send an interrupt to the wait function to run an
-		// unlisten operation. If not, if connected, unlisten directly.
-		if n.isWaiting {
-			if err := n.sendInterruptAndReceiveResult(func() error { return n.listenerUnlisten(ctx, sub.topic) }); err != nil {
-				return err
-			}
-		} else {
-			if n.isConnected {
-				if err := n.listenerUnlisten(ctx, sub.topic); err != nil {
-					return err
-				}
-
-				// If this was the last subscription, we weren't in a wait loop,
-				// and the notifier never started, also clean up by closing the
-				// listener.
-				if !n.isStarted && len(n.subscriptions) <= 1 {
-					n.listenerClose(ctx, true)
-				}
-			}
-		}
-	}
-
+	// Unlisten is one-shot. Detach the callback even if the driver fails,
+	// and before an interrupt can release the lock to a new subscriber.
+	topic := sub.topic
 	n.removeSubscription(ctx, sub)
-
-	return nil
+	if len(n.subscriptions[topic]) > 0 || !n.isConnected {
+		return nil
+	}
+	if n.isWaiting {
+		return n.sendInterruptAndReceiveResult(func() error { return n.listenerUnlisten(ctx, topic) })
+	}
+	if !n.isStarted && len(n.subscriptions) == 0 {
+		defer n.listenerClose(ctx, true)
+	}
+	return n.listenerUnlisten(ctx, topic)
 }
 
 // This function requires that the caller already has a lock on `n.mu`.

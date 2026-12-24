@@ -775,6 +775,7 @@ type Client[TTx any] struct {
 	queueMaintainerLeader *maintenance.QueueMaintainerLeader
 	queues                *QueueBundle
 	services              []startstop.Service
+	startingProducer      *producer // guarded by producersMu; only receives queue controls
 	stopped               <-chan struct{}
 	stuckJobCount         atomic.Int32
 	subscriptionManager   *subscriptionManager
@@ -909,6 +910,7 @@ func NewClient[TTx any](driver riverdriver.Driver[TTx], config *Config) (*Client
 		clientFetchCooldown:     config.FetchCooldown,
 		clientFetchPollInterval: config.FetchPollInterval,
 		clientWillExecuteJobs:   config.willExecuteJobs(),
+		pendingCleanup:          make(map[string]*producer),
 		producerAdd:             client.producerAdd,
 		producerRemove:          client.producerRemove,
 	}
@@ -982,7 +984,7 @@ func NewClient[TTx any](driver riverdriver.Driver[TTx], config *Config) (*Client
 		}
 
 		for queue, queueConfig := range config.Queues {
-			if _, err := client.producerAdd(queue, queueConfig); err != nil {
+			if err := client.producerAdd(queue, queueConfig); err != nil {
 				return nil, err
 			}
 		}
@@ -2397,12 +2399,11 @@ func (c *Client[TTx]) validateJobArgs(args JobArgs) error {
 	return nil
 }
 
-func (c *Client[TTx]) producerAdd(queueName string, queueConfig QueueConfig) (*producer, error) {
-	c.producersMu.Lock()
-	defer c.producersMu.Unlock()
-
-	if _, alreadyExists := c.producersByQueueName[queueName]; alreadyExists {
-		return nil, &QueueAlreadyAddedError{Name: queueName}
+// After construction, startStopMu serializes all registry changes. Don't hold
+// producersMu during startup: other queues can still receive notifications.
+func (c *Client[TTx]) producerAdd(queueName string, queueConfig QueueConfig) error {
+	if c.producersByQueueName[queueName] != nil {
+		return &QueueAlreadyAddedError{Name: queueName}
 	}
 
 	producer := newProducer(&c.baseService.Archetype, c.driver.GetExecutor(), c.pilot, &producerConfig{
@@ -2429,8 +2430,23 @@ func (c *Client[TTx]) producerAdd(queueName string, queueConfig QueueConfig) (*p
 		StaleProducerRetentionPeriod: 5 * time.Minute,
 		Workers:                      c.config.Workers,
 	})
-	c.producersByQueueName[queueName] = producer
-	return producer, nil
+
+	// Buffer local controls from before the initial settings read, but don't
+	// expose the producer to insert wakeups until its fetch limiter is ready.
+	// startStopMu allows only one addition at a time.
+	c.producersMu.Lock()
+	c.startingProducer = producer
+	c.producersMu.Unlock()
+
+	err := c.queues.startProducer(producer)
+
+	c.producersMu.Lock()
+	c.startingProducer = nil
+	if err == nil {
+		c.producersByQueueName[queueName] = producer
+	}
+	c.producersMu.Unlock()
+	return err
 }
 
 func (c *Client[TTx]) producerRemove(ctx context.Context, queueName string) error {
@@ -3018,12 +3034,16 @@ func (c *Client[TTx]) notifyProducerWithoutListenerQueueControlEvent(queue strin
 	c.producersMu.RLock()
 	defer c.producersMu.RUnlock()
 
-	if len(c.producersByQueueName) < 1 {
-		return
-	}
-
 	if producer, ok := c.producersByQueueName[queue]; ok {
 		producer.TriggerQueueControlEvent(controlEvent)
+	} else if producer := c.startingProducer; producer != nil && producer.config.Queue == queue {
+		// Like listener delivery, never block on a full buffer: startup can
+		// still fail without a goroutine ever reading the channel.
+		select {
+		case producer.queueControlCh <- controlEvent:
+		default:
+			c.baseService.Logger.Warn("Queue control notification dropped due to full buffer", "queue", queue, "action", controlEvent.Action)
+		}
 	}
 }
 
@@ -3079,9 +3099,10 @@ type QueueBundle struct {
 
 	clientWillExecuteJobs bool
 
-	fetchCtx       context.Context                                                    //nolint:containedctx
-	producerAdd    func(queueName string, queueConfig QueueConfig) (*producer, error) // add producer to associated client
-	producerRemove func(ctx context.Context, queueName string) error                  // remove producer from associated client
+	fetchCtx       context.Context      //nolint:containedctx
+	pendingCleanup map[string]*producer // reserve failed additions without starting them on client restart
+	producerAdd    func(queueName string, queueConfig QueueConfig) error
+	producerRemove func(ctx context.Context, queueName string) error
 
 	// Mutex that's acquired when client is starting and stopping and when a
 	// queue is being added so that we can be sure that a client is fully
@@ -3094,6 +3115,9 @@ type QueueBundle struct {
 // Add adds a new queue to the client. If the client is already started, a
 // producer for the queue is started. Context is inherited from the one given to
 // Client.Start.
+//
+// If startup fails, the queue can be added again unless Add returns a
+// [QueueAddCleanupError]. In that case, call Remove to finish cleanup first.
 func (b *QueueBundle) Add(queueName string, queueConfig QueueConfig) error {
 	if !b.clientWillExecuteJobs {
 		return errors.New("client is not configured to execute jobs, cannot add queue")
@@ -3106,19 +3130,10 @@ func (b *QueueBundle) Add(queueName string, queueConfig QueueConfig) error {
 	b.startStopMu.Lock()
 	defer b.startStopMu.Unlock()
 
-	producer, err := b.producerAdd(queueName, queueConfig)
-	if err != nil {
-		return err
+	if b.pendingCleanup[queueName] != nil {
+		return &QueueAlreadyAddedError{Name: queueName}
 	}
-
-	// Start the queue if the client is already started.
-	if b.fetchCtx != nil && b.fetchCtx.Err() == nil {
-		if err := producer.StartWorkContext(b.fetchCtx, b.workCtx); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return b.producerAdd(queueName, queueConfig)
 }
 
 // Remove removes a queue from the client, stopping the producer if the client
@@ -3141,7 +3156,41 @@ func (b *QueueBundle) Remove(ctx context.Context, queueName string) error {
 	b.startStopMu.Lock()
 	defer b.startStopMu.Unlock()
 
+	if pending := b.pendingCleanup[queueName]; pending != nil {
+		if err := pending.shutdownPilot(ctx); err != nil {
+			return err
+		}
+		delete(b.pendingCleanup, queueName)
+		return nil
+	}
 	return b.producerRemove(ctx, queueName)
+}
+
+func (b *QueueBundle) startProducer(producer *producer) error {
+	if b.fetchCtx == nil || b.fetchCtx.Err() != nil {
+		return nil
+	}
+	err := producer.startWorkContext(b.fetchCtx, b.workCtx, false)
+	if err == nil {
+		return nil
+	}
+
+	stopping := b.fetchCtx.Err() != nil
+	producer.Stop()
+	if producer.id.Load() != 0 {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(b.fetchCtx), 5*time.Second)
+		defer cancel()
+		if cleanupErr := producer.shutdownPilot(ctx); cleanupErr != nil {
+			b.pendingCleanup[producer.config.Queue] = producer
+			return &QueueAddCleanupError{AddErr: err, CleanupErr: cleanupErr, Name: producer.config.Queue}
+		}
+	}
+
+	// If the client stopped during Add, register the queue for its next start.
+	if stopping {
+		return nil
+	}
+	return err
 }
 
 // Generates a default client ID using the current hostname and time.

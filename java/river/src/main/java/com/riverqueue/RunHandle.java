@@ -125,8 +125,8 @@ public final class RunHandle implements AutoCloseable {
     try {
       if (drainingQueues.contains(name))
         throw new IllegalStateException("Queue is draining: " + name);
+      heartbeat(name, maxWorkers, false);
       queues.put(name, maxWorkers);
-      heartbeat(name);
     } finally {
       queueLock.unlock();
     }
@@ -239,10 +239,13 @@ public final class RunHandle implements AutoCloseable {
     try {
       if (!stopFinalized) {
         RuntimeException failure = null;
+        queueLock.lock();
         try {
           queues.keySet().forEach(this::heartbeat);
         } catch (RuntimeException error) {
           failure = error;
+        } finally {
+          queueLock.unlock();
         }
         try {
           resign();
@@ -758,6 +761,18 @@ public final class RunHandle implements AutoCloseable {
   }
 
   private void heartbeat(String queue) {
+    queueLock.lock();
+    try {
+      heartbeat(
+          queue,
+          queues.getOrDefault(queue, config.queues.getOrDefault(queue, 1)),
+          !queues.containsKey(queue));
+    } finally {
+      queueLock.unlock();
+    }
+  }
+
+  private void heartbeat(String queue, int maxWorkers, boolean removed) {
     river.transaction(
         c -> {
           try (var statement =
@@ -777,9 +792,9 @@ public final class RunHandle implements AutoCloseable {
                   new Pilot.Producer(
                       id,
                       queue,
-                      queues.getOrDefault(queue, config.queues.getOrDefault(queue, 1)),
+                      maxWorkers,
                       active.values().stream().<Job<?>>map(WorkContext::job).toList(),
-                      !running.get() || !queues.containsKey(queue),
+                      !running.get() || removed,
                       Instant.now()));
           return null;
         });

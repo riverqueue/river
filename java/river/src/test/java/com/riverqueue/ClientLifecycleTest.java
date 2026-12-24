@@ -157,6 +157,40 @@ class ClientLifecycleTest {
   }
 
   @Test
+  void failedQueueStartupDoesNotPublishTheQueue() {
+    var reject = new AtomicBoolean(true);
+    var capacity = new java.util.concurrent.atomic.AtomicInteger();
+    var client =
+        builder()
+            .worker(TYPE, context -> {})
+            .build()
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public void producer(
+                      java.sql.Connection connection, Client.Driver driver, Producer producer) {
+                    if (producer.queue().equals("extra") && !producer.paused() && reject.get())
+                      throw new IllegalStateException("startup failed");
+                    if (producer.queue().equals("extra")) capacity.set(producer.maxWorkers());
+                  }
+                });
+    try (var run = client.start()) {
+      assertThrows(RuntimeException.class, () -> run.addQueue("extra", 2));
+      reject.set(false);
+      var error = assertThrows(RiverException.class, () -> run.removeQueue("extra"));
+      assertEquals(RiverException.Code.NOT_FOUND, error.code());
+      run.addQueue("extra", 2);
+      reject.set(true);
+      assertThrows(RuntimeException.class, () -> run.addQueue("extra", 3));
+      reject.set(false);
+      assertEquals(2, capacity.get());
+      run.addQueue("extra", 3);
+      assertEquals(3, capacity.get());
+      run.removeQueue("extra");
+    }
+  }
+
+  @Test
   void sameClientInsertWakesRuntimeWithoutPolling() throws Exception {
     var fetched = new CompletableFuture<Void>();
     var worked = new CompletableFuture<Client>();
