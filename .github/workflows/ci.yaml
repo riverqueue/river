@@ -50,10 +50,10 @@ jobs:
           - 5432:5432
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Go ${{ matrix.go-version }} for CI
-        uses: ./.github/actions/setup-go-ci
+        uses: $/.github/actions/setup-go-ci
         with:
           build-cache-scope: benchmark-postgres-${{ matrix.postgres-version }}
           go-version: ${{ matrix.go-version }}
@@ -122,10 +122,10 @@ jobs:
           - 5432:5432
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Go ${{ matrix.go-version }} for CI
-        uses: ./.github/actions/setup-go-ci
+        uses: $/.github/actions/setup-go-ci
         with:
           # Go's test-result cache cannot detect a different Postgres server.
           # Keep each database version and race mode in its own build archive.
@@ -167,10 +167,10 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Go ${{ matrix.go-version }} for CI
-        uses: ./.github/actions/setup-go-ci
+        uses: $/.github/actions/setup-go-ci
         with:
           build-cache-scope: sqlite-${{ matrix.primary && 'race' || 'standard' }}
           go-version: ${{ matrix.go-version }}
@@ -192,9 +192,9 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      # Load the local action and dependency files before restoring caches.
+      # Load the dependency files before restoring caches.
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       # CLI tests use each runner's bundled Postgres version; the database
       # test matrix above covers supported Postgres versions separately.
@@ -240,7 +240,7 @@ jobs:
           # adds the bundled client tools to PATH for all subsequent steps.
           $env:PGBIN | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - uses: ./.github/actions/setup-go-ci
+      - uses: $/.github/actions/setup-go-ci
         with:
           # Windows has no full-suite job, so its only Go workload must save
           # its own module downloads. Linux uses the primary suite's archive.
@@ -389,17 +389,17 @@ jobs:
       pull-requests: read
 
     steps:
-      # Load the local action and dependency files before restoring caches.
+      # Load the dependency files before restoring caches.
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
-      - uses: ./.github/actions/setup-go-ci
+      - uses: $/.github/actions/setup-go-ci
         with:
           go-version: "stable"
           check-latest: "true"
 
       - name: Lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v9.3.0
         with:
           # golangci-lint needs to be run separately for every Go module, and
           # its GitHub Action doesn't provide any way to do that. Have it fetch
@@ -420,14 +420,14 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
-      - uses: ./.github/actions/setup-go-ci
+      - uses: $/.github/actions/setup-go-ci
         with:
           go-version: "1.27"
 
       - name: Setup sqlc
-        uses: sqlc-dev/setup-sqlc@v5
+        uses: sqlc-dev/setup-sqlc@v5.0.0
         with:
           sqlc-version: "1.31.1"
 
@@ -448,11 +448,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # Load the local action and dependency files before restoring caches.
+      # Load the dependency files before restoring caches.
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
-      - uses: ./.github/actions/setup-go-ci
+      - uses: $/.github/actions/setup-go-ci
         with:
           go-version: "stable"
           check-latest: "true"
