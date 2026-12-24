@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -112,6 +112,8 @@ enum Claim {
     Capped(usize),
     /// River's claim, rejecting its first attempt before work.
     Reject,
+    /// River's claim, requesting one delay per successful batch.
+    Retry(&'static [Duration]),
     /// River's claim, returning its first job twice.
     Duplicate,
     /// River's claim, reporting its first job as still available.
@@ -130,12 +132,18 @@ enum Claim {
     Unidentifiable,
 }
 
+#[derive(Clone, Copy)]
+struct RecordedClaim {
+    count: usize,
+    finished_at: Instant,
+}
+
 /// Starts a session for every producer generation and records what River
 /// tells it.
 #[derive(Clone)]
 struct SessionPilot {
     claim: Claim,
-    claims: Arc<Recorder<usize>>,
+    claims: Arc<Recorder<RecordedClaim>>,
     configurations: Arc<Recorder<ProducerConfiguration>>,
     finished: Arc<Recorder<i64>>,
 }
@@ -187,7 +195,10 @@ impl PilotProducer for SessionPilot {
             _ => next.claim(transaction.connection()).await?,
         };
         transaction.commit().await?;
-        self.claims.push(jobs.len());
+        self.claims.push(RecordedClaim {
+            count: jobs.len(),
+            finished_at: Instant::now(),
+        });
         let first = jobs.first().and_then(ClaimedJob::job).cloned();
         match (self.claim, first) {
             (Claim::Reject, Some(_)) => jobs[0].reject("rejected by session".into()),
@@ -222,6 +233,14 @@ impl PilotProducer for SessionPilot {
 
     fn job_finished(&self, job: &JobRow) {
         self.finished.push(job.id);
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        let Claim::Retry(delays) = self.claim else {
+            return None;
+        };
+        let count = self.claims.values.lock().unwrap().len();
+        delays.get(count - 1).copied()
     }
 }
 
@@ -348,7 +367,7 @@ async fn assert_standard_claim_cap(builder: riverqueue::ClientBuilder, maximum: 
         .wait_until("the first capped claim", |claims| !claims.is_empty())
         .await;
     run.stop().await.unwrap();
-    assert_eq!(pilot.claims.snapshot()[0], maximum.min(3));
+    assert_eq!(pilot.claims.snapshot()[0].count, maximum.min(3));
     if maximum == 0 {
         for inserted in inserted {
             assert_eq!(
@@ -357,6 +376,109 @@ async fn assert_standard_claim_cap(builder: riverqueue::ClientBuilder, maximum: 
             );
         }
     }
+}
+
+async fn assert_empty_claim_retries(builder: riverqueue::ClientBuilder) {
+    const COOLDOWN: Duration = Duration::from_millis(100);
+    const POLL: Duration = Duration::from_mins(1);
+    const RETRY: Duration = Duration::from_secs(1);
+    const DELAYS: &[Duration] = &[Duration::from_millis(1), RETRY, POLL, POLL];
+
+    let pilot = SessionPilot::new(Claim::Retry(DELAYS));
+    let queue = QueueConfig::new(1)
+        .with_fetch_cooldown(COOLDOWN)
+        .with_fetch_poll_interval(POLL);
+    let client = builder
+        .pilot(pilot.clone())
+        .without_leader_election()
+        .without_notifications()
+        .queue("default", queue.clone())
+        .workers(workers())
+        .build()
+        .unwrap();
+    let mut run = client.start().unwrap();
+    pilot
+        .claims
+        .wait_until("retry after an empty batch", |claims| claims.len() >= 2)
+        .await;
+    let claims = pilot.claims.snapshot();
+    assert!(claims[1].finished_at >= claims[0].finished_at + COOLDOWN);
+
+    // More capacity triggers a fetch before the one-second retry. Its
+    // minute-long delay must not replace that earlier deadline.
+    client
+        .local_queues()
+        .update("default", queue.with_max_workers(2))
+        .unwrap();
+    pilot
+        .claims
+        .wait_until("both the update and the pending retry", |claims| {
+            claims.len() >= 4
+        })
+        .await;
+    tokio::time::timeout(WAIT, run.stop())
+        .await
+        .expect("stop does not wait for the pending retry")
+        .unwrap();
+    let claims = pilot.claims.snapshot();
+    assert_eq!(claims.len(), 4);
+    assert!(claims.iter().all(|claim| claim.count == 0));
+    let deadline = claims[1].finished_at + RETRY;
+    assert!(claims[2].finished_at < deadline);
+    assert!(claims[3].finished_at >= deadline);
+}
+
+async fn assert_partial_claim_retries(builder: riverqueue::ClientBuilder) {
+    const DELAYS: &[Duration] = &[Duration::from_millis(20), Duration::ZERO];
+
+    let pilot = SessionPilot::new(Claim::Retry(DELAYS));
+    let release = Arc::new(Notify::new());
+    let worker_release = Arc::clone(&release);
+    let mut workers = Workers::new();
+    workers
+        .add_fn(move |_: WorkContext, _: Job<SessionArgs>| {
+            let release = Arc::clone(&worker_release);
+            async move {
+                release.notified().await;
+                Ok::<_, Infallible>(WorkOutcome::Complete)
+            }
+        })
+        .unwrap();
+    let client = builder
+        .pilot(pilot.clone())
+        .without_leader_election()
+        .without_notifications()
+        .queue(
+            "default",
+            QueueConfig::new(2)
+                .with_fetch_cooldown(Duration::from_millis(1))
+                .with_fetch_poll_interval(Duration::from_mins(1)),
+        )
+        .workers(workers)
+        .build()
+        .unwrap();
+    client.insert(SessionArgs { fail: false }).await.unwrap();
+    let mut run = client.start().unwrap();
+    pilot
+        .claims
+        .wait_until("retry while the worker is busy", |claims| claims.len() >= 2)
+        .await;
+    let claims = pilot.claims.snapshot();
+    assert_eq!(claims[0].count, 1);
+    assert_eq!(claims[1].count, 0);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            pilot
+                .claims
+                .wait_until("another claim", |claims| claims.len() > 2),
+        )
+        .await
+        .is_err(),
+        "zero must not schedule another retry"
+    );
+    release.notify_one();
+    run.stop().await.unwrap();
 }
 
 /// An attempt whose worker outlives its abort during shutdown leaves its job
@@ -822,9 +944,23 @@ mod postgres {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn empty_claim_retries() {
+        let schema = PostgresSchema::new("session_empty_retry").await;
+        assert_empty_claim_retries(builder(&schema)).await;
+        schema.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn every_attempt_finishes_once() {
         let schema = PostgresSchema::new("session_finished").await;
         assert_every_attempt_finishes_once(builder(&schema)).await;
+        schema.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_claim_retries() {
+        let schema = PostgresSchema::new("session_partial_retry").await;
+        assert_partial_claim_retries(builder(&schema)).await;
         schema.cleanup().await;
     }
 
@@ -937,9 +1073,23 @@ mod sqlite {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn empty_claim_retries() {
+        let (pool, path) = sqlite_file_pool(4).await;
+        assert_empty_claim_retries(Client::builder(pool.clone())).await;
+        sqlite_cleanup(pool, path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn every_attempt_finishes_once() {
         let (pool, path) = sqlite_file_pool(4).await;
         assert_every_attempt_finishes_once(Client::builder(pool.clone())).await;
+        sqlite_cleanup(pool, path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_claim_retries() {
+        let (pool, path) = sqlite_file_pool(4).await;
+        assert_partial_claim_retries(Client::builder(pool.clone())).await;
         sqlite_cleanup(pool, path).await;
     }
 

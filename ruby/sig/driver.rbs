@@ -138,6 +138,7 @@ module River
       def job_delete_finalized: (retention: untyped, ?now: untyped, ?max: untyped) -> untyped
       def job_delete_if_running: (untyped) -> untyped
       def job_delete_many: (untyped) -> untyped
+      def job_fetch_retry_after: (String) -> Float?
       def job_get_available: (queue: untyped, max: untyped, attempted_by: untyped, ?kinds: untyped, ?now: untyped) -> untyped
       def job_claim: (id: untyped, attempted_by: untyped, ?allow_scheduled: untyped, ?now: untyped) -> untyped
       private def runtime_claim_jobs: (untyped, untyped, untyped, untyped) -> untyped

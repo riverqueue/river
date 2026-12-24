@@ -470,7 +470,7 @@ async fn start_generation(
 /// Runs one of an extension session's synchronous callbacks, turning a panic
 /// into the error that stops the client, so the producer still drains and
 /// shuts the session down in order.
-fn session_callback(callback_name: &str, callback: impl FnOnce()) -> Result<(), Error> {
+fn session_callback<T>(callback_name: &str, callback: impl FnOnce() -> T) -> Result<T, Error> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).map_err(|panic| {
         Error::Extension {
             phase: crate::ExtensionPhase::AddOn {
@@ -729,6 +729,7 @@ pub(super) async fn run_queue(
     // starts; later ones are jittered.
     let poll = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(poll);
+    let mut retry_at = None;
     let mut queue_config_poll = tokio::time::interval(QUEUE_CONFIG_POLL_INTERVAL);
     queue_config_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_queue_poll = tokio::time::Instant::now();
@@ -778,6 +779,15 @@ pub(super) async fn run_queue(
                     tokio::time::Instant::now()
                         + jittered_fetch_poll_interval(config.fetch_poll_interval),
                 );
+                (true, false)
+            },
+            () = async {
+                match retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                retry_at = None;
                 (true, false)
             },
             Some(joined) = attempts.tasks.join_next_with_id(), if !attempts.tasks.is_empty() => {
@@ -868,6 +878,10 @@ pub(super) async fn run_queue(
             continue;
         }
         let registration_guard = FetchRegistrationGuard::new(&inner);
+        // A different wakeup can serve a retry that became due during cooldown.
+        if retry_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
+            retry_at = None;
+        }
         let fetched = match (&session, claims_through_session) {
             (Some(session), true) => {
                 match claim_through_session(
@@ -931,6 +945,22 @@ pub(super) async fn run_queue(
             });
         }
         drop(registration_guard);
+        // Register every accepted job before calling back so even a panic
+        // leaves the producer able to drain and report those attempts.
+        if let Some(session) = &session {
+            let delay = match session_callback("retry_after", || session.retry_after()) {
+                Ok(delay) => delay,
+                Err(failure) => break Err(failure),
+            };
+            // An intervening poll or notification must not push a retry back.
+            if let Some(delay) = delay
+                && !delay.is_zero()
+                && let Some(at) = tokio::time::Instant::now().checked_add(delay)
+                && retry_at.is_none_or(|pending| at < pending)
+            {
+                retry_at = Some(at);
+            }
+        }
         while let Some(joined) = attempts.tasks.try_join_next_with_id() {
             attempts.exited(joined.map(|(task_id, ())| task_id), false);
         }

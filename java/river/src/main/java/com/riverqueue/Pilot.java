@@ -64,6 +64,14 @@ public interface Pilot {
 
   default void leadershipStarted() {}
 
+  /**
+   * After a committed claim, request another attempt before the regular poll. Return zero for the
+   * normal schedule. Earlier pending wakeups for this queue take precedence.
+   */
+  default java.time.Duration retryAfter(String queue) {
+    return java.time.Duration.ZERO;
+  }
+
   default int workerLimit(String queue, int configured) {
     return configured;
   }

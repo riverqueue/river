@@ -438,6 +438,8 @@ impl fmt::Debug for ProducerClaimNext<'_> {
 /// Calls into one session follow these rules:
 ///
 /// - At most one [`claim`](Self::claim) is in flight at a time.
+/// - [`retry_after`](Self::retry_after) runs once after each successful
+///   fetch, including an empty batch, before the next claim.
 /// - [`configuration_changed`](Self::configuration_changed) runs between
 ///   claims, never during one.
 /// - [`job_finished`](Self::job_finished) may run at any time, including while
@@ -454,8 +456,9 @@ impl fmt::Debug for ProducerClaimNext<'_> {
 /// peers keep counting them, before it shuts the session down.
 ///
 /// A panic in [`claim`](Self::claim),
-/// [`configuration_changed`](Self::configuration_changed), or
-/// [`job_finished`](Self::job_finished) stops the client like a broken claim:
+/// [`configuration_changed`](Self::configuration_changed),
+/// [`job_finished`](Self::job_finished), or [`retry_after`](Self::retry_after)
+/// stops the client like a broken claim:
 /// the producer cancels and drains its attempts, still calls `job_finished`
 /// for each, stops reporting, and shuts the session down. A panic in
 /// [`keep_alive`](Self::keep_alive) or [`shutdown`](Self::shutdown) is
@@ -538,6 +541,16 @@ pub trait PilotProducer: Send + Sync + 'static {
     /// again at the next interval.
     async fn keep_alive(&self, _context: ProducerKeepAliveContext) -> Result<(), PilotError> {
         Ok(())
+    }
+
+    /// Requests another fetch for this queue after a positive delay, subject
+    /// to the usual cooldown and available worker slots. Other fetches can
+    /// still run sooner and never postpone an earlier pending retry.
+    ///
+    /// `None` (the default) and zero request no additional fetch. This
+    /// callback must not block or perform I/O.
+    fn retry_after(&self) -> Option<Duration> {
+        None
     }
 
     /// Releases the session's shared state once the producer has stopped,

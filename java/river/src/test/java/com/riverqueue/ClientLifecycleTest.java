@@ -191,6 +191,32 @@ class ClientLifecycleTest {
   }
 
   @Test
+  void pilotCanRequestAnEarlierClaimForOneQueue() throws Exception {
+    var calls = new LinkedBlockingQueue<String>();
+    var client =
+        builder()
+            .queue("other", 1)
+            .pollInterval(Duration.ofHours(1))
+            .worker(TYPE, context -> {})
+            .build()
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public Duration retryAfter(String queue) {
+                    calls.add(queue);
+                    return queue.equals("other") ? Duration.ofMillis(30) : Duration.ZERO;
+                  }
+                });
+    try (var run = client.start()) {
+      assertEquals(
+          java.util.Set.of(Client.QUEUE_DEFAULT, "other"),
+          java.util.Set.of(calls.poll(5, TimeUnit.SECONDS), calls.poll(5, TimeUnit.SECONDS)));
+      assertEquals("other", calls.poll(5, TimeUnit.SECONDS));
+      assertEquals("other", calls.poll(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void sameClientInsertWakesRuntimeWithoutPolling() throws Exception {
     var fetched = new CompletableFuture<Void>();
     var worked = new CompletableFuture<Client>();

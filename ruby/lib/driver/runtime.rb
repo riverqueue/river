@@ -153,6 +153,11 @@ module River::Driver
       runtime_claim_jobs(predicate, max, attempted_by, now)
     end
 
+    # Optional delay in seconds for the next fetch after an empty result.
+    def job_fetch_retry_after(_queue)
+      nil
+    end
+
     def job_get_cancelled_ids(ids)
       return [] if ids.empty?
 
