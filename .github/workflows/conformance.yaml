@@ -41,6 +41,7 @@ permissions:
 env:
   # Cache reusable dependencies instead of incremental workspace builds.
   CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
   port_fixtures:
@@ -57,9 +58,8 @@ jobs:
         with:
           go-version-file: go.work
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
 
       # Prune build artifacts and keep shared caches in master's branch scope.
       - name: Cache Rust dependencies

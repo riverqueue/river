@@ -18,7 +18,6 @@ workflows:
         - 'actions/setup-go@v7.1.0'
         - 'actions/setup-java@v6.3.0'
         - 'actions/setup-node@v7.2.0'
-        - 'dtolnay/rust-toolchain@master'
         - 'pnpm/action-setup@v6.1.1'
         - 'ruby/setup-ruby@v1.349.0'
         - 'swatinem/rust-cache@v2.9.3'
@@ -45,7 +44,6 @@ workflows:
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.1.0'
-        - 'dtolnay/rust-toolchain@master'
         - 'swatinem/rust-cache@v2.9.3'
         - 'taiki-e/install-action@v2.91.7'
 dependencies:
@@ -84,11 +82,6 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'dtolnay/rust-toolchain@master':
-        ref: 'master'
-        commit: 'sha1-d915a31d3cb64096b97269d1c7dd6373c82e7d31'
-        owner_id: 1940490
-        repo_id: 260749683
     'github/gh-actions-lock@verify/v0.5.1':
         ref: 'verify/v0.5.1'
         commit: 'sha1-5fa07d19c267d19e29f4341f10fdf7f516375038'

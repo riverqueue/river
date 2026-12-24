@@ -32,6 +32,7 @@ permissions:
 env:
   # Cache reusable dependencies instead of incremental workspace builds.
   CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
   advisories:
@@ -41,9 +42,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: taiki-e/install-action@v2.91.7
         with:
           tool: cargo-deny@0.20.2
@@ -57,10 +57,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          components: clippy,rustfmt
-          toolchain: stable
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update --component clippy --component rustfmt
       # Prune workspace binaries, docs, and unused dependencies before saving.
       # PRs restore master caches without saving duplicate branch snapshots.
       - name: Cache Rust dependencies
@@ -88,9 +86,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly
+      - name: Install Rust
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustup default nightly
       # Key the nightly build cache with the compiler that actually builds it.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2.9.3
@@ -107,9 +106,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       # Package verification intentionally compiles in a fresh temporary build
       # directory; only registry downloads can be reused between runs.
       - name: Cache Rust dependencies
@@ -130,9 +128,8 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -158,9 +155,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.rust-version }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install "${{ matrix.rust-version }}" --profile minimal --no-self-update
+          rustup default "${{ matrix.rust-version }}"
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -201,9 +199,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       # The database versions share build artifacts; one matrix job saves them.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2.9.3
