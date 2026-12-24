@@ -4450,6 +4450,64 @@ describe("Client runtime database faults", () => {
     expect(driver.completions[0]).toMatchObject({ id: 101n, kind: "cancel" });
   });
 
+  it("claims again after an insert notification arrives while a claim is in flight", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob("test", 101n)];
+    const release = Promise.withResolvers<undefined>();
+    driver.claimGate = release.promise;
+    const handled = Promise.withResolvers<undefined>();
+    driver.notificationStream = (_topics, signal, ready) => ({
+      [Symbol.asyncIterator]: () => {
+        ready();
+        let sent = false;
+        return {
+          next: async (): Promise<IteratorResult<RuntimeNotification>> => {
+            if (!sent) {
+              // Once the claim took its jobs, and before it returns, another
+              // job is inserted, which that claim can't have seen.
+              await waitUntil(() => driver.claimed.length === 1);
+              driver.claim = [fakeJob("test", 102n)];
+              sent = true;
+              return {
+                done: false,
+                value: { payload: '{"queue":"default"}', topic: "insert" },
+              };
+            }
+            // The pump asks for more only after handling the insert.
+            handled.resolve(undefined);
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true })
+            );
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    });
+    const client = new Client(driver, {
+      clientId: "runtime-test",
+      completionBatchSize: 1,
+      leaderElectionDisabled: true,
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 10,
+          pollInterval: { milliseconds: 10_000 },
+        },
+      },
+      workers: new Workers().add(defineJob({ kind: "test" }), () => undefined),
+    });
+    const run = await client.start();
+
+    await handled.promise;
+    release.resolve(undefined);
+    await waitUntil(() => driver.completions.length === 2);
+    await run.stop();
+
+    expect(driver.completions.map(({ id }) => id)).toEqual([101n, 102n]);
+    // One more claim for the notification, not a loop of them.
+    expect(driver.claimRequests).toHaveLength(2);
+  });
+
   it("fails to start before claiming when the notification stream can't subscribe", async () => {
     const driver = new FakeRuntimeDriver();
     const failure = new DatabaseOperationError("LISTEN is not supported", {
