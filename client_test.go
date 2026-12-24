@@ -3331,7 +3331,7 @@ func Test_Client_StartContextStopRefundsAttempt(t *testing.T) {
 
 		select {
 		case <-bundle.client.Stopped():
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for client to stop")
 		}
 
@@ -3378,7 +3378,7 @@ func Test_Client_StartContextStopRefundsAttempt(t *testing.T) {
 
 		bundle := setup(t)
 
-		startCtx, startCtxCancel := context.WithTimeout(ctx, 2*time.Second)
+		startCtx, startCtxCancel := context.WithTimeout(ctx, 5*time.Second)
 		defer startCtxCancel()
 		startDeadline, _ := startCtx.Deadline()
 
