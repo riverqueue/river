@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a leader announcing the loss of leadership only after trying to resign, which can take several seconds when the database is unreachable. It now announces the loss first, so maintenance services stop sooner. [PR #1600](https://github.com/riverqueue/river/pull/1600).
 - Fixed `Config.JobCleanerTimeout` being ignored, which caused the job cleaner to always use its default timeout of 30 seconds. A value of `-1` now disables the timeout. [PR #1622](https://github.com/riverqueue/river/pull/1622).
 
 ## [0.51.3] - 2026-12-17
