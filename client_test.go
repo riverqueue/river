@@ -3266,6 +3266,75 @@ func Test_Client_SoftStopTimeout(t *testing.T) {
 	})
 }
 
+func Test_Client_StartContextCancelRefundsAttempt(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	type JobArgs struct {
+		testutil.JobArgsReflectKind[JobArgs]
+	}
+
+	config := newTestConfig(t, "")
+
+	jobStartedChan := make(chan int64, 2)
+	var runCount atomic.Int32
+	AddWorker(config.Workers, WorkFunc(func(ctx context.Context, job *Job[JobArgs]) error {
+		jobStartedChan <- job.ID
+		if runCount.Add(1) == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}))
+
+	var (
+		dbPool = riversharedtest.DBPool(ctx, t)
+		driver = riverpgxv5.New(dbPool)
+		schema = riverdbtest.TestSchema(ctx, t, driver, nil)
+	)
+	config.Schema = schema
+
+	client, err := NewClient(driver, config)
+	require.NoError(t, err)
+	subscribeChan, cancelSubscribe := client.Subscribe(EventKindJobInterrupted)
+	t.Cleanup(cancelSubscribe)
+
+	insertRes, err := client.Insert(ctx, JobArgs{}, &InsertOpts{MaxAttempts: 1})
+	require.NoError(t, err)
+
+	startCtx, startCtxCancel := context.WithCancel(ctx)
+	defer startCtxCancel()
+
+	require.NoError(t, client.Start(startCtx))
+	require.Equal(t, insertRes.Job.ID, riversharedtest.WaitOrTimeout(t, jobStartedChan))
+
+	startCtxCancel()
+	riversharedtest.WaitOrTimeout(t, client.Stopped())
+
+	event := riversharedtest.WaitOrTimeout(t, subscribeChan)
+	require.Equal(t, EventKindJobInterrupted, event.Kind)
+	require.Equal(t, insertRes.Job.ID, event.Job.ID)
+	require.Equal(t, rivertype.JobStateAvailable, event.Job.State)
+
+	jobAfter, err := client.driver.GetExecutor().JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: insertRes.Job.ID, Schema: client.config.Schema})
+	require.NoError(t, err)
+	require.Equal(t, 0, jobAfter.Attempt)
+	require.Equal(t, rivertype.JobStateAvailable, jobAfter.State)
+	require.Empty(t, jobAfter.Errors)
+
+	require.NoError(t, client.Start(ctx))
+	require.Equal(t, insertRes.Job.ID, riversharedtest.WaitOrTimeout(t, jobStartedChan))
+
+	require.Eventually(t, func() bool {
+		job, err := client.JobGet(ctx, insertRes.Job.ID)
+		require.NoError(t, err)
+		return job.State == rivertype.JobStateCompleted
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, client.Stop(ctx))
+}
+
 type callbackWithCustomTimeoutArgs struct {
 	TimeoutValue time.Duration `json:"timeout"`
 }

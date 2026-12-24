@@ -1514,6 +1514,23 @@ func TestNextSnoozeCount_InvalidCounters(t *testing.T) {
 	}
 }
 
+func TestIsSoftStopCancelError(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	stopCtx, stopCancel := context.WithCancelCause(ctx)
+	stopCancel(rivercommon.ErrStop)
+
+	deadlineCtx, deadlineCancel := context.WithDeadlineCause(ctx, time.Now().Add(-time.Second), rivercommon.ErrStop)
+	defer deadlineCancel()
+
+	require.True(t, isSoftStopCancelError(stopCtx, context.Canceled))
+	require.True(t, isSoftStopCancelError(deadlineCtx, context.DeadlineExceeded))
+	require.False(t, isSoftStopCancelError(stopCtx, context.DeadlineExceeded))
+	require.False(t, isSoftStopCancelError(ctx, context.Canceled))
+}
+
 //
 // *Func types are copied from the top level River package because they can't be
 // accessed from here.

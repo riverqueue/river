@@ -593,7 +593,8 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 func isSoftStopCancelError(ctx context.Context, err error) bool {
 	return err != nil &&
 		errors.Is(context.Cause(ctx), rivercommon.ErrStop) &&
-		(errors.Is(err, context.Canceled) || errors.Is(err, rivercommon.ErrStop))
+		(errors.Is(err, context.Canceled) || errors.Is(err, rivercommon.ErrStop) ||
+			(errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded)))
 }
 
 type withJobsAndErrorsByID interface {
