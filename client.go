@@ -2292,10 +2292,14 @@ func (c *Client[TTx]) InsertManyFastTx(ctx context.Context, tx TTx, params []Ins
 
 func (c *Client[TTx]) insertManyFast(ctx context.Context, execTx riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error) {
 	return c.insertManyShared(ctx, execTx, insertParams, func(ctx context.Context, insertParams []*riverdriver.JobInsertFastParams) ([]*rivertype.JobInsertResult, error) {
-		count, err := execTx.JobInsertFastManyNoReturning(ctx, &riverdriver.JobInsertFastManyParams{
-			Jobs:   insertParams,
-			Schema: c.config.Schema,
-		})
+		params := &riverdriver.JobInsertFastManyParams{Jobs: insertParams, Schema: c.config.Schema}
+		insertFunc := execTx.JobInsertFastManyNoReturning
+		if pilot, ok := c.pilot.(riverpilot.PilotJobFastInserter); ok {
+			insertFunc = func(ctx context.Context, params *riverdriver.JobInsertFastManyParams) (int, error) {
+				return pilot.JobInsertManyFast(ctx, execTx, params)
+			}
+		}
+		count, err := insertFunc(ctx, params)
 		if err != nil {
 			return nil, err
 		}

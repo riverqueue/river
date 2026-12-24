@@ -278,30 +278,24 @@ impl PeerLedger {
             }
             reserved.ids.clear();
             for claimed in claimed {
-                let decode_error = claimed.decode_error().map(str::to_owned);
-                let Some(row) = claimed
-                    .into_decoded()
-                    .map_or_else(|undecodable| undecodable.row.map(|row| *row), Some)
-                else {
+                let Ok((row, rejection)) = claimed.into_attempt() else {
                     continue;
                 };
                 state.peers.insert(
                     row.id,
                     Peer {
                         claimed: row.clone(),
-                        state: if decode_error.is_some() {
+                        state: if rejection.is_some() {
                             PeerState::Preparing
                         } else {
                             PeerState::Claimed
                         },
                     },
                 );
-                match decode_error {
+                match rejection {
                     Some(error) => failures.push(Submission {
                         job: row,
-                        result: Err(worker_failure_from_source(
-                            format!("job row couldn't be decoded: {error}").into(),
-                        )),
+                        result: Err(worker_failure_from_source(error)),
                     }),
                     None => rows.push(row),
                 }

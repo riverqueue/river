@@ -57,6 +57,8 @@ type pilotSpy struct {
 	jobDeleteCalls                atomic.Int64
 	jobDeleteManyCalls            atomic.Int64
 	jobInsertManyCalls            atomic.Int64
+	jobInsertManyFastCalls        atomic.Int64
+	jobInsertManyFastErr          error
 	jobRetryCalls                 atomic.Int64
 	pilotInitCalls                atomic.Int64
 	producerInitContinue          <-chan struct{}
@@ -121,6 +123,14 @@ func (p *pilotSpy) JobGetAvailable(ctx context.Context, exec riverdriver.Executo
 func (p *pilotSpy) JobInsertMany(ctx context.Context, execTx riverdriver.ExecutorTx, params *riverdriver.JobInsertFastManyParams) ([]*riverdriver.JobInsertFastResult, error) {
 	p.jobInsertManyCalls.Add(1)
 	return p.StandardPilot.JobInsertMany(ctx, execTx, params)
+}
+
+func (p *pilotSpy) JobInsertManyFast(ctx context.Context, execTx riverdriver.ExecutorTx, params *riverdriver.JobInsertFastManyParams) (int, error) {
+	p.jobInsertManyFastCalls.Add(1)
+	if p.jobInsertManyFastErr != nil {
+		return 0, p.jobInsertManyFastErr
+	}
+	return p.StandardPilot.JobInsertManyFast(ctx, execTx, params)
 }
 
 func (p *pilotSpy) JobRetry(ctx context.Context, exec riverdriver.Executor, params *riverdriver.JobRetryParams) (*rivertype.JobRow, error) {
@@ -379,6 +389,44 @@ func Test_Client_PilotUsage(t *testing.T) {
 		_, err = client.JobDelete(ctx, insertRes.Job.ID)
 		require.NoError(t, err)
 		require.Equal(t, int64(1), pilot.jobDeleteCalls.Load())
+	})
+
+	t.Run("JobInsertManyFastPropagatesPilotErrors", func(t *testing.T) {
+		t.Parallel()
+
+		client, pilot := setup(t, nil)
+		pilot.jobInsertManyFastErr = errors.New("insert failed")
+		params := []InsertManyParams{{Args: noOpArgs{}}}
+		_, err := client.InsertManyFast(ctx, params)
+		require.ErrorIs(t, err, pilot.jobInsertManyFastErr)
+		withClientTx(t, client, func(tx pgx.Tx) {
+			_, err := client.InsertManyFastTx(ctx, tx, params)
+			require.ErrorIs(t, err, pilot.jobInsertManyFastErr)
+		})
+	})
+
+	t.Run("JobInsertManyFastTxUsesPilot", func(t *testing.T) {
+		t.Parallel()
+
+		client, pilot := setup(t, nil)
+
+		withClientTx(t, client, func(tx pgx.Tx) {
+			count, err := client.InsertManyFastTx(ctx, tx, []InsertManyParams{{Args: noOpArgs{}}, {Args: noOpArgs{}}})
+			require.NoError(t, err)
+			require.Equal(t, 2, count)
+			require.Equal(t, int64(1), pilot.jobInsertManyFastCalls.Load())
+		})
+	})
+
+	t.Run("JobInsertManyFastUsesPilot", func(t *testing.T) {
+		t.Parallel()
+
+		client, pilot := setup(t, nil)
+
+		count, err := client.InsertManyFast(ctx, []InsertManyParams{{Args: noOpArgs{}}, {Args: noOpArgs{}}})
+		require.NoError(t, err)
+		require.Equal(t, 2, count)
+		require.Equal(t, int64(1), pilot.jobInsertManyFastCalls.Load())
 	})
 
 	t.Run("JobInsertManyUsesPilot", func(t *testing.T) {

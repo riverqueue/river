@@ -127,6 +127,13 @@ type PilotJobDeleter interface {
 	JobDeleteMany(ctx context.Context, exec riverdriver.Executor, params *riverdriver.JobDeleteManyParams) ([]*rivertype.JobRow, error)
 }
 
+// PilotJobFastInserter inserts a batch in the caller's transaction and
+// returns only its size. Pilots without this capability keep the driver's
+// count-only insertion path.
+type PilotJobFastInserter interface {
+	JobInsertManyFast(ctx context.Context, execTx riverdriver.ExecutorTx, params *riverdriver.JobInsertFastManyParams) (int, error)
+}
+
 // PilotJobRescuer contains optional Pilot functionality related to rescuing
 // stuck jobs. Pilots that don't implement it fall back to the standard
 // executor-backed behavior.
