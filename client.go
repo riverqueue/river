@@ -1218,18 +1218,27 @@ func (c *Client[TTx]) Start(ctx context.Context) error {
 		}
 
 		// We use separate contexts for fetching and working to allow for a
-		// graceful stop. When SoftStopTimeout is configured, the work context
-		// is detached from the start context so that cancelling the start
-		// context initiates a soft stop (with timeout escalation) rather than
-		// an immediate hard stop. When SoftStopTimeout is not configured, the
-		// work context inherits from the start context to preserve the
-		// existing behavior where cancelling the start context is equivalent
-		// to StopAndCancel.
-		workParentCtx := ctx
-		if c.config.SoftStopTimeout > 0 {
-			workParentCtx = context.WithoutCancel(ctx)
+		// graceful stop. The work context is detached from the start context so
+		// that it's only ever cancelled through workCancel. That way its cause
+		// is always ErrStop on stop, which is how a job executor tells a job
+		// that was interrupted by a client stop from one that failed.
+		//
+		// When SoftStopTimeout is configured, cancelling the start context
+		// initiates a soft stop (with timeout escalation). When it's not,
+		// cancelling the start context is equivalent to StopAndCancel, so the
+		// work context is cancelled along with it.
+		workCtx, workCancel := context.WithCancelCause(context.WithoutCancel(ctx))
+		if c.config.SoftStopTimeout <= 0 {
+			cancelWork := workCancel
+			stopAfterFunc := context.AfterFunc(ctx, func() { cancelWork(rivercommon.ErrStop) })
+
+			// Release the start context's reference on stop so that repeatedly
+			// starting a client with the same context doesn't accumulate them.
+			workCancel = func(cause error) {
+				stopAfterFunc()
+				cancelWork(cause)
+			}
 		}
-		workCtx, workCancel := context.WithCancelCause(workParentCtx)
 
 		// Client available to executors and to various service hooks.
 		fetchCtx := withClient(fetchCtx, c)

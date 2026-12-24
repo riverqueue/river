@@ -2974,6 +2974,113 @@ func Test_Client_Stop_AfterContextCancelled(t *testing.T) {
 	require.ErrorIs(t, client.Stop(ctx), context.Canceled)
 }
 
+func Test_Client_StartContextCancelled(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	type JobArgs struct {
+		testutil.JobArgsReflectKind[JobArgs]
+	}
+
+	type testBundle struct {
+		cancelStart   context.CancelFunc
+		jobID         int64
+		subscribeChan <-chan *Event
+	}
+
+	// Starts a client with a cancellable context and waits until it's working a
+	// job that only returns once its context is done.
+	setup := func(t *testing.T) (*Client[pgx.Tx], *testBundle) {
+		t.Helper()
+
+		config := newTestConfig(t, "")
+
+		jobStartedChan := make(chan int64)
+		AddWorker(config.Workers, WorkFunc(func(ctx context.Context, job *Job[JobArgs]) error {
+			jobStartedChan <- job.ID
+			<-ctx.Done()
+			return ctx.Err()
+		}))
+
+		var (
+			dbPool = riversharedtest.DBPool(ctx, t)
+			driver = riverpgxv5.New(dbPool)
+		)
+		config.Schema = riverdbtest.TestSchema(ctx, t, driver, nil)
+
+		client := newTestClient(t, dbPool, config)
+		subscribeChan := subscribe(t, client)
+
+		startCtx, cancelStart := context.WithCancel(ctx)
+
+		// Doesn't use startClient because its cleanup would call Stop with the
+		// cancelled start context.
+		require.NoError(t, client.Start(startCtx))
+		t.Cleanup(func() {
+			cancelStart()
+			require.NoError(t, client.Stop(ctx))
+		})
+
+		// One attempt so that a job is discarded if stopping uses it up.
+		insertRes, err := client.Insert(ctx, JobArgs{}, &InsertOpts{MaxAttempts: 1})
+		require.NoError(t, err)
+		require.Equal(t, insertRes.Job.ID, riversharedtest.WaitOrTimeout(t, jobStartedChan))
+
+		return client, &testBundle{
+			cancelStart:   cancelStart,
+			jobID:         insertRes.Job.ID,
+			subscribeChan: subscribeChan,
+		}
+	}
+
+	requireJobInterrupted := func(t *testing.T, client *Client[pgx.Tx], bundle *testBundle) {
+		t.Helper()
+
+		event := riversharedtest.WaitOrTimeout(t, bundle.subscribeChan)
+		require.NotNil(t, event)
+		require.Equal(t, EventKindJobInterrupted, event.Kind)
+
+		job, err := client.JobGet(ctx, bundle.jobID)
+		require.NoError(t, err)
+		require.Equal(t, 0, job.Attempt)
+		require.Empty(t, job.Errors)
+		require.Nil(t, job.FinalizedAt)
+		require.Equal(t, rivertype.JobStateAvailable, job.State)
+	}
+
+	t.Run("AfterStopCancelsRunningJobs", func(t *testing.T) {
+		t.Parallel()
+
+		client, bundle := setup(t)
+
+		stopErrChan := make(chan error, 1)
+		go func() { stopErrChan <- client.Stop(ctx) }()
+
+		select {
+		case <-client.Stopped():
+			t.Fatal("expected client to wait for its running job")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		bundle.cancelStart()
+
+		require.NoError(t, riversharedtest.WaitOrTimeout(t, stopErrChan))
+		requireJobInterrupted(t, client, bundle)
+	})
+
+	t.Run("JobInterruptedWithoutUsingAttempt", func(t *testing.T) {
+		t.Parallel()
+
+		client, bundle := setup(t)
+
+		bundle.cancelStart()
+
+		riversharedtest.WaitOrTimeout(t, client.Stopped())
+		requireJobInterrupted(t, client, bundle)
+	})
+}
+
 func Test_Client_StopAndCancel(t *testing.T) {
 	t.Parallel()
 
