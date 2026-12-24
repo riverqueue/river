@@ -110,18 +110,24 @@ async fn schedule_batch_postgres(
                 row_number() OVER (PARTITION BY unique_key ORDER BY priority, scheduled_at, id) END AS row_num \
             FROM jobs_to_schedule\
          ), unique_conflicts AS (\
-            SELECT job.unique_key FROM {table} AS job JOIN jobs_with_rownum AS candidate \
+            SELECT DISTINCT candidate.id AS job_id FROM {table} AS job JOIN jobs_with_rownum AS candidate \
               ON job.unique_key = candidate.unique_key AND job.id != candidate.id \
             WHERE job.unique_key IS NOT NULL AND job.unique_states IS NOT NULL \
               AND {state_function}(job.unique_states, job.state)\
          ), job_updates AS (\
             SELECT candidate.id, CASE \
                 WHEN candidate.row_num IS NULL THEN 'available'::{state_type} \
-                WHEN conflict.unique_key IS NOT NULL THEN 'discarded'::{state_type} \
-                WHEN candidate.row_num = 1 THEN 'available'::{state_type} \
-                ELSE 'discarded'::{state_type} END AS new_state \
+                WHEN conflict.job_id IS NOT NULL OR EXISTS ( \
+                    SELECT 1 FROM jobs_with_rownum AS other_job \
+                    WHERE other_job.unique_key = candidate.unique_key \
+                      AND other_job.row_num < candidate.row_num \
+                      AND NOT EXISTS ( \
+                        SELECT 1 FROM unique_conflicts AS other_conflict \
+                        WHERE other_conflict.job_id = other_job.id)) \
+                  THEN 'discarded'::{state_type} \
+                ELSE 'available'::{state_type} END AS new_state \
             FROM jobs_with_rownum AS candidate LEFT JOIN unique_conflicts AS conflict \
-              ON candidate.unique_key = conflict.unique_key\
+              ON candidate.id = conflict.job_id\
          ), updated AS (\
             UPDATE {table} AS job SET state = job_updates.new_state, \
               finalized_at = CASE WHEN job_updates.new_state = 'discarded' THEN $2 ELSE job.finalized_at END, \

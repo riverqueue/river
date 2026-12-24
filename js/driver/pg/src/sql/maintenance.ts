@@ -237,7 +237,7 @@ export async function jobSchedule(
         FROM jobs_to_schedule
       ),
       unique_conflicts AS (
-        SELECT DISTINCT river_job.unique_key
+        SELECT DISTINCT job.id AS job_id
         FROM ${jobTable} AS river_job
         JOIN jobs_with_rownum AS job
           ON river_job.unique_key = job.unique_key AND river_job.id != job.id
@@ -250,14 +250,34 @@ export async function jobSchedule(
           job.id,
           CASE
             WHEN job.row_num IS NULL THEN 'available'::${jobState}
-            WHEN conflict.unique_key IS NOT NULL OR job.row_num > 1
+            WHEN conflict.job_id IS NOT NULL OR EXISTS (
+              SELECT 1
+              FROM jobs_with_rownum AS other_job
+              WHERE other_job.unique_key = job.unique_key
+                AND other_job.row_num < job.row_num
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM unique_conflicts AS other_conflict
+                  WHERE other_conflict.job_id = other_job.id
+                )
+            )
               THEN 'discarded'::${jobState}
             ELSE 'available'::${jobState}
           END AS new_state,
-          (job.row_num IS NOT NULL AND (conflict.unique_key IS NOT NULL OR job.row_num > 1))
+          (job.row_num IS NOT NULL AND (conflict.job_id IS NOT NULL OR EXISTS (
+              SELECT 1
+              FROM jobs_with_rownum AS other_job
+              WHERE other_job.unique_key = job.unique_key
+                AND other_job.row_num < job.row_num
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM unique_conflicts AS other_conflict
+                  WHERE other_conflict.job_id = other_job.id
+                )
+            )))
             AS conflict_discarded
         FROM jobs_with_rownum AS job
-        LEFT JOIN unique_conflicts AS conflict ON conflict.unique_key = job.unique_key
+        LEFT JOIN unique_conflicts AS conflict ON conflict.job_id = job.id
       ),
       updated AS (
         UPDATE ${jobTable} AS river_job
