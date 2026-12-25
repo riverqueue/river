@@ -1239,24 +1239,30 @@ pub fn claimed_sqlite_job(row: &sqlx::sqlite::SqliteRow) -> ClaimedJob {
 /// the decode failure, before hooks or middleware run, and it's retried or
 /// discarded through ordinary error handling.
 #[derive(Debug)]
-pub struct ClaimedJob(crate::client::DecodedJob);
+pub struct ClaimedJob {
+    decoded: crate::client::DecodedJob,
+    rejection: Option<PilotError>,
+}
 
 impl ClaimedJob {
     pub(crate) const fn from_decoded(decoded: crate::client::DecodedJob) -> Self {
-        Self(decoded)
+        Self {
+            decoded,
+            rejection: None,
+        }
     }
 
     /// Returns the decoded row, or `None` when some field couldn't be
     /// decoded.
     #[must_use]
     pub fn job(&self) -> Option<&JobRow> {
-        self.0.as_ref().ok()
+        self.decoded.as_ref().ok()
     }
 
     /// Returns why the row couldn't be fully decoded, if it couldn't.
     #[must_use]
     pub fn decode_error(&self) -> Option<&str> {
-        self.0
+        self.decoded
             .as_ref()
             .err()
             .map(|undecodable| undecodable.error.as_str())
@@ -1264,29 +1270,45 @@ impl ClaimedJob {
 
     /// Whether `column` of a partly decoded row couldn't be decoded.
     pub(crate) fn column_undecodable(&self, column: &str) -> bool {
-        self.0
+        self.decoded
             .as_ref()
             .err()
             .is_some_and(|undecodable| undecodable.columns.iter().any(|name| name == column))
     }
 
+    /// Fails this attempt before hooks or middleware run. The original row
+    /// remains available for accounting. A decode failure takes precedence.
+    pub fn reject(&mut self, error: PilotError) {
+        self.rejection = Some(error);
+    }
+
     /// Returns the claimed row, with any field that couldn't be decoded left
     /// empty, unless not even the row's identity could be decoded.
-    pub(crate) fn row(&self) -> Option<&JobRow> {
-        match &self.0 {
+    #[must_use]
+    pub fn row(&self) -> Option<&JobRow> {
+        match &self.decoded {
             Ok(job) => Some(job),
             Err(undecodable) => undecodable.row.as_deref(),
         }
     }
 
-    pub(crate) fn into_decoded(self) -> crate::client::DecodedJob {
-        self.0
+    pub(crate) fn into_attempt(self) -> Result<(JobRow, Option<PilotError>), String> {
+        match self.decoded {
+            Ok(job) => Ok((job, self.rejection)),
+            Err(crate::client::UndecodableJob { error, row, .. }) => {
+                let Some(row) = row else {
+                    return Err(error);
+                };
+                let error = format!("job row couldn't be decoded: {error}");
+                Ok((*row, Some(error.into())))
+            }
+        }
     }
 }
 
 impl From<JobRow> for ClaimedJob {
     fn from(job: JobRow) -> Self {
-        Self(Ok(job))
+        Self::from_decoded(Ok(job))
     }
 }
 

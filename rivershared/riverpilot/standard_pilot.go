@@ -55,6 +55,15 @@ func (p *StandardPilot) JobInsertMany(
 	return execTx.JobInsertFastMany(ctx, params)
 }
 
+// JobInsertManyFast inserts jobs without returning their rows.
+func (p *StandardPilot) JobInsertManyFast(
+	ctx context.Context,
+	execTx riverdriver.ExecutorTx,
+	params *riverdriver.JobInsertFastManyParams,
+) (int, error) {
+	return execTx.JobInsertFastManyNoReturning(ctx, params)
+}
+
 func (p *StandardPilot) JobRescueMany(ctx context.Context, exec riverdriver.Executor, params *riverdriver.JobRescueManyParams) (*struct{}, error) {
 	return exec.JobRescueMany(ctx, params)
 }

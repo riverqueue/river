@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use crate::__private::DatabaseConnection as PilotDatabaseConnection;
+use crate::__private::{ClaimedJob, DatabaseConnection as PilotDatabaseConnection};
 use crate::client::attempts::{FetchRegistrationGuard, register_running_attempt};
 use crate::client::backoff::{RestartBackoff, exponential_backoff};
 use crate::client::completer::CompletionUpdate;
@@ -23,9 +23,9 @@ use crate::client::executor::{AbortOnDrop, execute_job};
 #[cfg(feature = "sqlite")]
 use crate::client::sqlite_backend_error;
 use crate::client::{
-    ATTEMPTED_BY_MAX, ClientInner, DecodedJob, PARALLEL_FETCH_MINIMUM, PRODUCER_REPORT_TIMEOUT,
+    ATTEMPTED_BY_MAX, ClientInner, PARALLEL_FETCH_MINIMUM, PRODUCER_REPORT_TIMEOUT,
     PRODUCER_STALE_RETENTION, QUEUE_CONFIG_POLL_INTERVAL, QUEUE_HEARTBEAT_INTERVAL,
-    RuntimeNotification, UndecodableJob,
+    RuntimeNotification,
 };
 #[cfg(feature = "postgres")]
 use crate::client::{decode_job_row, job_projection};
@@ -470,7 +470,7 @@ async fn start_generation(
 /// Runs one of an extension session's synchronous callbacks, turning a panic
 /// into the error that stops the client, so the producer still drains and
 /// shuts the session down in order.
-fn session_callback(callback_name: &str, callback: impl FnOnce()) -> Result<(), Error> {
+fn session_callback<T>(callback_name: &str, callback: impl FnOnce() -> T) -> Result<T, Error> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).map_err(|panic| {
         Error::Extension {
             phase: crate::ExtensionPhase::AddOn {
@@ -729,6 +729,7 @@ pub(super) async fn run_queue(
     // starts; later ones are jittered.
     let poll = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(poll);
+    let mut retry_at = None;
     let mut queue_config_poll = tokio::time::interval(QUEUE_CONFIG_POLL_INTERVAL);
     queue_config_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_queue_poll = tokio::time::Instant::now();
@@ -778,6 +779,15 @@ pub(super) async fn run_queue(
                     tokio::time::Instant::now()
                         + jittered_fetch_poll_interval(config.fetch_poll_interval),
                 );
+                (true, false)
+            },
+            () = async {
+                match retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                retry_at = None;
                 (true, false)
             },
             Some(joined) = attempts.tasks.join_next_with_id(), if !attempts.tasks.is_empty() => {
@@ -868,6 +878,10 @@ pub(super) async fn run_queue(
             continue;
         }
         let registration_guard = FetchRegistrationGuard::new(&inner);
+        // A different wakeup can serve a retry that became due during cooldown.
+        if retry_at.is_some_and(|at| at <= tokio::time::Instant::now()) {
+            retry_at = None;
+        }
         let fetched = match (&session, claims_through_session) {
             (Some(session), true) => {
                 match claim_through_session(
@@ -899,21 +913,14 @@ pub(super) async fn run_queue(
         // gets an executor that fails its attempt with the decode error
         // instead of working it, so it's retried or discarded rather than
         // left running.
-        let claimed = claimed.into_iter().filter_map(|decoded| match decoded {
-            Ok(row) => Some((row, None)),
-            Err(UndecodableJob {
-                error, row: None, ..
-            }) => {
-                error!(%error, "claimed River job row couldn't be identified; leaving it for the rescuer");
-                None
-            }
-            Err(UndecodableJob {
-                error,
-                row: Some(row),
-                ..
-            }) => Some((*row, Some(error))),
-        });
-        for (row, decode_error) in claimed {
+        for job in claimed {
+            let (row, rejection) = match job.into_attempt() {
+                Ok(attempt) => attempt,
+                Err(error) => {
+                    error!(%error, "claimed River job row couldn't be identified; leaving it for the rescuer");
+                    continue;
+                }
+            };
             let hard_cancel = work_cancel.child_token();
             let cancellation = hard_cancel.child_token();
             register_running_attempt(
@@ -929,7 +936,7 @@ pub(super) async fn run_queue(
                 execute_job(
                     task_inner,
                     row,
-                    decode_error,
+                    rejection,
                     hard_cancel,
                     cancellation,
                     completion_sender,
@@ -938,6 +945,22 @@ pub(super) async fn run_queue(
             });
         }
         drop(registration_guard);
+        // Register every accepted job before calling back so even a panic
+        // leaves the producer able to drain and report those attempts.
+        if let Some(session) = &session {
+            let delay = match session_callback("retry_after", || session.retry_after()) {
+                Ok(delay) => delay,
+                Err(failure) => break Err(failure),
+            };
+            // An intervening poll or notification must not push a retry back.
+            if let Some(delay) = delay
+                && !delay.is_zero()
+                && let Some(at) = tokio::time::Instant::now().checked_add(delay)
+                && retry_at.is_none_or(|pending| at < pending)
+            {
+                retry_at = Some(at);
+            }
+        }
         while let Some(joined) = attempts.tasks.try_join_next_with_id() {
             attempts.exited(joined.map(|(task_id, ())| task_id), false);
         }
@@ -1023,11 +1046,7 @@ async fn claim_through_session(
             source: violation.into(),
         }));
     }
-    let rows = claimed
-        .into_iter()
-        .map(crate::__private::ClaimedJob::into_decoded)
-        .collect();
-    Ok(finish_fetch(inner, fetch_started, rows).await)
+    Ok(finish_fetch(inner, fetch_started, claimed).await)
 }
 
 /// Claims available jobs with River's own statements, splitting a large
@@ -1079,9 +1098,9 @@ async fn fetch_available(
 async fn finish_fetch(
     inner: &ClientInner,
     fetch_started: Option<std::time::Instant>,
-    rows: Vec<DecodedJob>,
+    claimed: Vec<ClaimedJob>,
 ) -> FetchedJobs {
-    let fetched = FetchedJobs::from_decoded(rows);
+    let fetched = FetchedJobs { claimed };
     if let Some(fetch_started) = fetch_started {
         for metric in [
             Metric::JobGetAvailableDuration(fetch_started.elapsed()),
@@ -1122,7 +1141,7 @@ pub(crate) async fn standard_claim(
     connection: PilotDatabaseConnection<'_>,
     queue: &str,
     limit: usize,
-) -> Result<Vec<DecodedJob>, Error> {
+) -> Result<Vec<ClaimedJob>, Error> {
     let limit = i32::try_from(limit)
         .map_err(|_| Error::runtime_context("job fetch", "fetch maximum exceeds i32"))?;
     match connection {
@@ -1137,7 +1156,7 @@ pub(crate) async fn standard_claim(
         )
         .await?
         .iter()
-        .map(decode_job_row)
+        .map(|row| ClaimedJob::from_decoded(decode_job_row(row)))
         .collect()),
         #[cfg(feature = "sqlite")]
         PilotDatabaseConnection::Sqlite(connection) => {
@@ -1149,9 +1168,12 @@ pub(crate) async fn standard_claim(
                 now: Timestamp::now(),
                 queue,
             };
-            crate::database::sqlite::claim(connection, &params)
+            Ok(crate::database::sqlite::claim(connection, &params)
                 .await
-                .map_err(sqlite_backend_error)
+                .map_err(sqlite_backend_error)?
+                .into_iter()
+                .map(ClaimedJob::from_decoded)
+                .collect())
         }
     }
 }
@@ -1250,14 +1272,10 @@ where
 /// fetch and stranding every claimed job.
 #[derive(Default)]
 pub(super) struct FetchedJobs {
-    pub(super) claimed: Vec<DecodedJob>,
+    pub(super) claimed: Vec<ClaimedJob>,
 }
 
 impl FetchedJobs {
-    pub(super) const fn from_decoded(claimed: Vec<DecodedJob>) -> Self {
-        Self { claimed }
-    }
-
     pub(super) fn extend(&mut self, other: Self) {
         self.claimed.extend(other.claimed);
     }

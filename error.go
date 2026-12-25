@@ -47,6 +47,23 @@ func JobSnooze(duration time.Duration) error {
 	return &rivertype.JobSnoozeError{Duration: duration}
 }
 
+// QueueAddCleanupError indicates that a producer failed to start and its
+// cleanup also failed. The queue name remains reserved until [QueueBundle.Remove]
+// successfully retries cleanup.
+type QueueAddCleanupError struct {
+	AddErr     error
+	CleanupErr error
+	Name       string
+}
+
+func (e *QueueAddCleanupError) Error() string {
+	return fmt.Sprintf("queue %q add failed: %v; cleanup failed: %v", e.Name, e.AddErr, e.CleanupErr)
+}
+
+func (e *QueueAddCleanupError) Unwrap() []error {
+	return []error{e.AddErr, e.CleanupErr}
+}
+
 // QueueAlreadyAddedError is returned when attempting to add a queue that has
 // already been added to the Client.
 type QueueAlreadyAddedError struct {

@@ -426,6 +426,27 @@ RSpec.describe River::ClientRuntime do
     expect(fetched).to be true
   end
 
+  it "only shortens an empty fetch's poll with a positive driver hint" do
+    driver = Object.new
+    driver.define_singleton_method(:queue_get) { |_queue| nil }
+    driver.define_singleton_method(:job_get_available) { |**| [] }
+    hints = [0.25, 0.75, 2.0, 0.0, nil]
+    driver.define_singleton_method(:job_fetch_retry_after) { |_queue| hints.shift }
+    waits = []
+    value = runtime(driver: driver)
+    now = 100.0
+    value.define_singleton_method(:monotonic_now) { now }
+    value.define_singleton_method(:wait_for_queue) do |_queue, duration, _generation|
+      waits << duration
+      now += (waits.length == 1) ? 0.125 : duration
+      @stop_requested = hints.empty?
+    end
+
+    value.send(:producer_loop, "branch", River::QueueConfig.new(max_workers: 1, fetch_poll_interval: 1))
+
+    expect(waits).to eq([0.25, 0.125, 1, 1, 1])
+  end
+
   it "honors fetch cooldown even when inserts or completions wake the producer early" do
     now = 100.0
     fetched_at = []

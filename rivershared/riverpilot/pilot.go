@@ -55,6 +55,8 @@ type Pilot interface {
 	// ProducerInit is called when a producer is started. It should return the ID
 	// of the new producer, a new state object that will be used to track the
 	// producer's state, and an error if the producer could not be initialized.
+	// If initialization fails after allocating a producer, return its nonzero
+	// ID with the error so a failed queue addition can call ProducerShutdown.
 	ProducerInit(ctx context.Context, exec riverdriver.Executor, params *ProducerInitParams) (int64, ProducerState, error)
 
 	ProducerKeepAlive(ctx context.Context, exec riverdriver.Executor, params *riverdriver.ProducerKeepAliveParams) error
@@ -123,6 +125,13 @@ type PilotJobDeleter interface {
 	JobDeleteBefore(ctx context.Context, exec riverdriver.Executor, params *riverdriver.JobDeleteBeforeParams) (int, error)
 
 	JobDeleteMany(ctx context.Context, exec riverdriver.Executor, params *riverdriver.JobDeleteManyParams) ([]*rivertype.JobRow, error)
+}
+
+// PilotJobFastInserter inserts a batch in the caller's transaction and
+// returns only its size. Pilots without this capability keep the driver's
+// count-only insertion path.
+type PilotJobFastInserter interface {
+	JobInsertManyFast(ctx context.Context, execTx riverdriver.ExecutorTx, params *riverdriver.JobInsertFastManyParams) (int, error)
 }
 
 // PilotJobRescuer contains optional Pilot functionality related to rescuing

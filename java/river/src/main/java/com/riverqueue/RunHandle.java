@@ -55,6 +55,7 @@ public final class RunHandle implements AutoCloseable {
   private final ReentrantLock stopLock = new ReentrantLock();
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final PriorityBlockingQueue<FetchWakeup> fetchWakeups = new PriorityBlockingQueue<>();
+  private final Map<String, Long> claimDeadlines = new ConcurrentHashMap<>();
   private final String id;
   private final Protocol.Dispatcher notifications;
   // Blocking under monitor locks pins virtual threads on Java 21; use locks that allow yielding.
@@ -125,8 +126,8 @@ public final class RunHandle implements AutoCloseable {
     try {
       if (drainingQueues.contains(name))
         throw new IllegalStateException("Queue is draining: " + name);
+      heartbeat(name, maxWorkers, false);
       queues.put(name, maxWorkers);
-      heartbeat(name);
     } finally {
       queueLock.unlock();
     }
@@ -191,6 +192,7 @@ public final class RunHandle implements AutoCloseable {
           queueChanged.awaitNanos(left);
         }
         queues.remove(name);
+        claimDeadlines.remove(name);
         heartbeat(name);
       } catch (InterruptedException error) {
         Thread.currentThread().interrupt();
@@ -239,10 +241,13 @@ public final class RunHandle implements AutoCloseable {
     try {
       if (!stopFinalized) {
         RuntimeException failure = null;
+        queueLock.lock();
         try {
           queues.keySet().forEach(this::heartbeat);
         } catch (RuntimeException error) {
           failure = error;
+        } finally {
+          queueLock.unlock();
         }
         try {
           resign();
@@ -273,26 +278,48 @@ public final class RunHandle implements AutoCloseable {
         long now = System.nanoTime();
         boolean notified = wake.drainPermits() > 0;
         if (wakeDueFetches()) notified = true;
-        if (notified || now >= nextPoll) {
+        boolean pollAll = notified || now >= nextPoll;
+        if (pollAll || claimDeadlines.values().stream().anyMatch(deadline -> now - deadline >= 0)) {
+          var failures = new ArrayList<RuntimeException>();
           queueLock.lock();
           try {
             for (var queue : queues.entrySet()) {
-              if (drainingQueues.contains(queue.getKey())) continue;
-              int available =
-                  river.pilot().workerLimit(queue.getKey(), queue.getValue())
-                      - (int)
-                          active.values().stream()
-                              .filter(c -> c.job().queue().equals(queue.getKey()))
-                              .count();
-              if (available > 0) claim(queue.getKey(), available);
+              String name = queue.getKey();
+              if (drainingQueues.contains(name)) continue;
+              var deadline = claimDeadlines.get(name);
+              if (!pollAll && (deadline == null || now - deadline < 0)) continue;
+              if (deadline != null && now - deadline >= 0) claimDeadlines.remove(name);
+              try {
+                int available =
+                    river.pilot().workerLimit(name, queue.getValue())
+                        - (int)
+                            active.values().stream()
+                                .filter(c -> c.job().queue().equals(name))
+                                .count();
+                if (available > 0) claim(name, available);
+              } catch (RuntimeException error) {
+                // Retry a failed wakeup even when the next regular poll is far away.
+                claimDeadlines.merge(
+                    name, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100), Math::min);
+                failures.add(
+                    new IllegalStateException(
+                        "Claim failed for queue " + name + ": " + error.getMessage(), error));
+              }
             }
           } finally {
             queueLock.unlock();
           }
-          nextPoll = now + config.pollInterval.toNanos();
+          failures.forEach(this::report);
+          if (pollAll) nextPoll = now + config.pollInterval.toNanos();
         }
         if (now >= nextMaintenance) {
-          queues.keySet().forEach(this::heartbeat);
+          for (String queue : queues.keySet()) {
+            try {
+              heartbeat(queue);
+            } catch (RuntimeException error) {
+              report(new IllegalStateException("Heartbeat failed for queue " + queue, error));
+            }
+          }
           nextMaintenance = now + config.serviceInterval.toNanos();
         }
         if (now >= nextCancelPoll) {
@@ -319,7 +346,6 @@ public final class RunHandle implements AutoCloseable {
         Thread.currentThread().interrupt();
         break;
       } catch (Exception e) {
-        // A failed claim must not consume an insert notification or a timed retry.
         nextPoll = 0;
         report(e);
         try {
@@ -413,6 +439,9 @@ public final class RunHandle implements AutoCloseable {
                           return result;
                         }));
     for (var decoded : jobs) launch(decoded, config.handlers.get(decoded.job().kind()));
+    var retry = river.pilot().retryAfter(queue);
+    if (retry.isPositive() && retry.compareTo(config.pollInterval) < 0)
+      claimDeadlines.merge(queue, System.nanoTime() + retry.toNanos(), Math::min);
   }
 
   private <A> void launch(Client.Decoded decoded, Registration<A> registration) {
@@ -758,6 +787,18 @@ public final class RunHandle implements AutoCloseable {
   }
 
   private void heartbeat(String queue) {
+    queueLock.lock();
+    try {
+      heartbeat(
+          queue,
+          queues.getOrDefault(queue, config.queues.getOrDefault(queue, 1)),
+          !queues.containsKey(queue));
+    } finally {
+      queueLock.unlock();
+    }
+  }
+
+  private void heartbeat(String queue, int maxWorkers, boolean removed) {
     river.transaction(
         c -> {
           try (var statement =
@@ -777,9 +818,9 @@ public final class RunHandle implements AutoCloseable {
                   new Pilot.Producer(
                       id,
                       queue,
-                      queues.getOrDefault(queue, config.queues.getOrDefault(queue, 1)),
+                      maxWorkers,
                       active.values().stream().<Job<?>>map(WorkContext::job).toList(),
-                      !running.get() || !queues.containsKey(queue),
+                      !running.get() || removed,
                       Instant.now()));
           return null;
         });

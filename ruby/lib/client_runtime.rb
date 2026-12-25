@@ -692,6 +692,7 @@ module River
       fetch_options = {} #: Hash[Symbol, Array[String]]
       fetch_options[:kinds] = @config.workers.kinds if @config.fetch_only_known_kinds
       last_fetch = 0.0
+      retry_at = nil #: Float?
       poll_interval = queue_config.resolved_fetch_poll_interval(@config)
       loop do
         generation = @mutex.synchronize { @queue_generations[queue] }
@@ -718,6 +719,7 @@ module River
         # can also arrive during cooldown, so read immediately before fetching.
         queue_state = @driver.queue_get(queue)
         publish_queue(queue_state.paused_at ? EVENT_QUEUE_PAUSED : EVENT_QUEUE_RESUMED, queue_state) if queue_state
+        retry_at = nil if retry_at && retry_at <= monotonic_now
         if capacity.positive? && !queue_state&.paused_at
           @mutex.synchronize { @fetching_queues[queue] = [] }
           begin
@@ -725,12 +727,23 @@ module River
             last_fetch = monotonic_now
             jobs.each { |job| launch(job) }
             next unless jobs.empty?
+            # An empty claim can request an earlier retry. Notifications and
+            # cooldown still apply, and a hint never postpones the normal poll.
+            if @driver.respond_to?(:job_fetch_retry_after)
+              # @type var hint: Float?
+              hint = @driver.job_fetch_retry_after(queue) # steep:ignore NoMethod
+              if hint && hint.positive? && hint < poll_interval
+                deadline = monotonic_now + hint
+                retry_at = deadline if !retry_at || deadline < retry_at
+              end
+            end
           ensure
             @mutex.synchronize { @fetching_queues.delete(queue) }
           end
         end
 
-        wait_for_queue(queue, poll_interval, generation)
+        delay = retry_at ? (retry_at - monotonic_now).clamp(0.0, poll_interval) : poll_interval
+        wait_for_queue(queue, delay, generation)
       end
     rescue => error
       @config.logger.error("River producer for #{queue.inspect} stopped: #{error.full_message}")

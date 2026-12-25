@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   JobClaimParams,
@@ -362,6 +362,180 @@ function setup(
   overrideRuntimeTiming(client, { random: () => 0.5, timer });
   return { client, driver, errors, log, timer };
 }
+
+describe("producer claim retries", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["clearTimeout", "performance", "setTimeout"] });
+    return () => {
+      vi.useRealTimers();
+    };
+  });
+
+  const queue = {
+    fetchCooldown: { milliseconds: 100 },
+    maxWorkers: 2,
+    pollInterval: { minutes: 1 },
+  };
+
+  it("honors the cooldown and keeps the earliest retry across other wakeups", async () => {
+    const claims: number[] = [];
+    const { client } = setup(
+      () => ({
+        claim() {
+          claims.push(performance.now());
+          return Promise.resolve({
+            jobs: [],
+            retryAfterMs: claims.length === 1 ? 50 : 1_000,
+          });
+        },
+      }),
+      { queues: { default: queue } }
+    );
+
+    const run = await client.start();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(claims).toEqual([0, 100]);
+
+    // A configuration change wakes the queue before the retry is due.
+    await run.updateQueue("default", { ...queue, maxWorkers: 3 });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(claims).toEqual([0, 100, 600, 1_100]);
+
+    await run.stop();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(claims).toHaveLength(4);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([0, -1, NaN, Infinity])(
+    "ignores a retry delay of %s",
+    async (retryAfterMs) => {
+      let claims = 0;
+      const { client } = setup(() => ({
+        claim() {
+          claims++;
+          return Promise.resolve({ jobs: [], retryAfterMs });
+        },
+      }));
+
+      const run = await client.start();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await run.stop();
+      expect(claims).toBe(1);
+    }
+  );
+
+  it("keeps an earlier poll and lets a shorter retry replace a later one", async () => {
+    const claims: number[] = [];
+    const { client } = setup(
+      () => ({
+        claim() {
+          claims.push(performance.now());
+          return Promise.resolve({
+            jobs: [],
+            retryAfterMs: claims.length === 1 ? 2_000 : 200,
+          });
+        },
+      }),
+      { queues: { default: { ...queue, pollInterval: { seconds: 1 } } } }
+    );
+
+    const run = await client.start();
+    // The fixed random source adds 50 ms of jitter to the poll only.
+    await vi.advanceTimersByTimeAsync(1_250);
+    expect(claims).toEqual([0, 1_050, 1_250]);
+    await run.stop();
+  });
+
+  it("respects a pause during cooldown and cancels retries on removal", async () => {
+    const claims: number[] = [];
+    const { client, driver } = setup(
+      () => ({
+        claim() {
+          claims.push(performance.now());
+          return Promise.resolve({ jobs: [], retryAfterMs: 10 });
+        },
+      }),
+      { queues: { default: queue } }
+    );
+
+    const run = await client.start();
+    await vi.advanceTimersByTimeAsync(50);
+    const row = driver.queues.get("default") as QueueRow;
+    driver.queues.set("default", { ...row, pausedAt: Temporal.Now.instant() });
+    await run.updateQueue("default", queue);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(claims).toEqual([0]);
+
+    driver.queues.set("default", row);
+    await run.updateQueue("default", queue);
+    await vi.advanceTimersByTimeAsync(1);
+    await run.removeQueue("default");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(claims).toEqual([0, 200]);
+    await run.stop();
+  });
+
+  it("rearms a partial claim on completion when requested", async () => {
+    const claims: number[] = [];
+    const { client } = setup(
+      () => ({
+        claim({ attemptedBy }) {
+          claims.push(performance.now());
+          if (claims.length > 1) return Promise.resolve({ jobs: [] });
+          const row = {
+            ...jobRow(1n),
+            attempt: 1,
+            attemptedBy: [attemptedBy],
+            state: "running" as const,
+          };
+          return Promise.resolve({ jobs: [row], retryOnJobFinish: true });
+        },
+      }),
+      { queues: { default: queue } }
+    );
+    const run = await client.start();
+    await vi.advanceTimersByTimeAsync(500);
+    await run.stop();
+    expect(claims).toEqual([0, 100]);
+  });
+
+  it("retries a partial batch once and only on its own queue", async () => {
+    const claims: string[] = [];
+    const finished: bigint[] = [];
+    const { client } = setup(
+      () => ({
+        claim({ attemptedBy, queue: name }) {
+          const first = !claims.includes(name);
+          claims.push(name);
+          if (name !== "default" || !first)
+            return Promise.resolve({ jobs: [] });
+          const row = {
+            ...jobRow(1n),
+            attempt: 1,
+            attemptedBy: [attemptedBy],
+            state: "running" as const,
+          };
+          return Promise.resolve({ jobs: [row], retryAfterMs: 250 });
+        },
+        jobFinished(row) {
+          finished.push(row.id);
+        },
+      }),
+      { queues: { default: queue, extra: queue } }
+    );
+
+    const run = await client.start();
+    await vi.advanceTimersByTimeAsync(249);
+    expect(claims.toSorted()).toEqual(["default", "extra"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(claims[2]).toBe("default");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await run.stop();
+    expect(claims).toHaveLength(3);
+    expect(finished).toEqual([1n]);
+  });
+});
 
 describe("pilot producer sessions", () => {
   it("claims through the session and finishes each handed-off job once", async () => {
