@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fixed `Config.JobCleanerTimeout` being ignored, which caused the job cleaner to always use its default timeout of 30 seconds. A value of `-1` now disables the timeout. [PR #1622](https://github.com/riverqueue/river/pull/1622).
+- Fixed cancelling the context passed to `Client.Start` using up a running job's attempt, unlike `Client.StopAndCancel`. The attempt is now refunded in both cases. [Issue #1625](https://github.com/riverqueue/river/issues/1625).
 
 ## [0.51.3] - 2026-12-17
 

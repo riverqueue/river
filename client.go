@@ -1150,6 +1150,19 @@ func (c *Client[TTx]) Start(ctx context.Context) error {
 		)
 	}
 
+	var (
+		cancelWorkDeadline       context.CancelFunc
+		stopWorkContextAfterFunc func() bool
+	)
+	cleanupWorkContext := func() {
+		if stopWorkContextAfterFunc != nil {
+			stopWorkContextAfterFunc()
+		}
+		if cancelWorkDeadline != nil {
+			cancelWorkDeadline()
+		}
+	}
+
 	// Startup code. Wrapped in a closure so it doesn't have to remember to
 	// close the stopped channel if returning with an error.
 	if err := func() error {
@@ -1217,19 +1230,21 @@ func (c *Client[TTx]) Start(ctx context.Context) error {
 			return err
 		}
 
-		// We use separate contexts for fetching and working to allow for a
-		// graceful stop. When SoftStopTimeout is configured, the work context
-		// is detached from the start context so that cancelling the start
-		// context initiates a soft stop (with timeout escalation) rather than
-		// an immediate hard stop. When SoftStopTimeout is not configured, the
-		// work context inherits from the start context to preserve the
-		// existing behavior where cancelling the start context is equivalent
-		// to StopAndCancel.
-		workParentCtx := ctx
-		if c.config.SoftStopTimeout > 0 {
-			workParentCtx = context.WithoutCancel(ctx)
+		// Detach the work context so every stop path cancels it with
+		// ErrStop. Without SoftStopTimeout, cancelling the start context
+		// still hard stops jobs right away, and its deadline still applies.
+		workParentCtx := context.WithoutCancel(ctx)
+		if c.config.SoftStopTimeout <= 0 {
+			if deadline, ok := ctx.Deadline(); ok {
+				workParentCtx, cancelWorkDeadline = context.WithDeadlineCause(workParentCtx, deadline, rivercommon.ErrStop)
+			}
 		}
 		workCtx, workCancel := context.WithCancelCause(workParentCtx)
+		if c.config.SoftStopTimeout <= 0 {
+			stopWorkContextAfterFunc = context.AfterFunc(ctx, func() {
+				workCancel(rivercommon.ErrStop)
+			})
+		}
 
 		// Client available to executors and to various service hooks.
 		fetchCtx := withClient(fetchCtx, c)
@@ -1237,6 +1252,7 @@ func (c *Client[TTx]) Start(ctx context.Context) error {
 
 		if err := startstop.StartAll(fetchCtx, c.services...); err != nil {
 			workCancel(err)
+			cleanupWorkContext()
 			stopServicesOnError()
 			return err
 		}
@@ -1244,6 +1260,7 @@ func (c *Client[TTx]) Start(ctx context.Context) error {
 		for _, producer := range c.producersByQueueName {
 			if err := producer.StartWorkContext(fetchCtx, workCtx); err != nil {
 				workCancel(err)
+				cleanupWorkContext()
 				startstop.StopAllParallel(producersAsServices()...)
 				stopServicesOnError()
 				return err
@@ -1283,6 +1300,7 @@ func (c *Client[TTx]) Start(ctx context.Context) error {
 
 		started()
 		defer stopped()
+		defer cleanupWorkContext()
 
 		c.baseService.Logger.InfoContext(ctx, "River client started", slog.String("client_id", c.ID()))
 		defer c.baseService.Logger.InfoContext(ctx, "River client stopped", slog.String("client_id", c.ID()))
