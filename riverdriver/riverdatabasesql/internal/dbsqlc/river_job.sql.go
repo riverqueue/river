@@ -1413,7 +1413,7 @@ jobs_with_rownum AS (
     FROM jobs_to_schedule
 ),
 unique_conflicts AS (
-    SELECT river_job.unique_key
+    SELECT DISTINCT jobs_with_rownum.id AS job_id
     FROM /* TEMPLATE: schema */river_job
     JOIN jobs_with_rownum
         ON river_job.unique_key = jobs_with_rownum.unique_key
@@ -1430,14 +1430,43 @@ job_updates AS (
         job.unique_states,
         CASE
             WHEN job.row_num IS NULL THEN 'available'::/* TEMPLATE: schema */river_job_state
-            WHEN uc.unique_key IS NOT NULL THEN 'discarded'::/* TEMPLATE: schema */river_job_state
-            WHEN job.row_num = 1 THEN 'available'::/* TEMPLATE: schema */river_job_state
-            ELSE 'discarded'::/* TEMPLATE: schema */river_job_state
+            WHEN uc.job_id IS NOT NULL OR EXISTS (
+                SELECT 1
+                FROM jobs_with_rownum other_job
+                WHERE other_job.unique_key = job.unique_key
+                    AND other_job.row_num < job.row_num
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM unique_conflicts other_uc
+                        WHERE other_uc.job_id = other_job.id
+                    )
+            ) THEN 'discarded'::/* TEMPLATE: schema */river_job_state
+            ELSE 'available'::/* TEMPLATE: schema */river_job_state
         END AS new_state,
-        (job.row_num IS NOT NULL AND (uc.unique_key IS NOT NULL OR job.row_num > 1)) AS finalized_at_do_update,
-        (job.row_num IS NOT NULL AND (uc.unique_key IS NOT NULL OR job.row_num > 1)) AS metadata_do_update
+        (job.row_num IS NOT NULL AND (uc.job_id IS NOT NULL OR EXISTS (
+                SELECT 1
+                FROM jobs_with_rownum other_job
+                WHERE other_job.unique_key = job.unique_key
+                    AND other_job.row_num < job.row_num
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM unique_conflicts other_uc
+                        WHERE other_uc.job_id = other_job.id
+                    )
+            ))) AS finalized_at_do_update,
+        (job.row_num IS NOT NULL AND (uc.job_id IS NOT NULL OR EXISTS (
+                SELECT 1
+                FROM jobs_with_rownum other_job
+                WHERE other_job.unique_key = job.unique_key
+                    AND other_job.row_num < job.row_num
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM unique_conflicts other_uc
+                        WHERE other_uc.job_id = other_job.id
+                    )
+            ))) AS metadata_do_update
     FROM jobs_with_rownum job
-    LEFT JOIN unique_conflicts uc ON job.unique_key = uc.unique_key
+    LEFT JOIN unique_conflicts uc ON job.id = uc.job_id
 ),
 updated_jobs AS (
     UPDATE /* TEMPLATE: schema */river_job

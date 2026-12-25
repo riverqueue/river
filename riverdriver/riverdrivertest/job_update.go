@@ -985,6 +985,79 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 			require.Equal(t, rivertype.JobStateDiscarded, updatedJob2.State)
 			require.Equal(t, "scheduler_discarded", gjson.GetBytes(updatedJob2.Metadata, "unique_key_conflict").String())
 		})
+
+		t.Run("SchedulingRetryableAndScheduledJobsThatWillConflictWithEachOther", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			var (
+				horizon       = time.Now()
+				beforeHorizon = horizon.Add(-1 * time.Minute)
+			)
+
+			// The default unique state list, minus retryable: a job that fails
+			// frees its unique key, so a duplicate can be inserted as scheduled
+			// while the failed job is retryable.
+			nonRetryableUniqueStates := []rivertype.JobState{
+				rivertype.JobStateAvailable,
+				rivertype.JobStatePending,
+				rivertype.JobStateRunning,
+				rivertype.JobStateScheduled,
+			}
+			uniqueStates := uniquestates.UniqueStatesToBitmask(nonRetryableUniqueStates)
+
+			// Retryable job first, then its scheduled duplicate.
+			retryableJob1 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+				ScheduledAt:  &beforeHorizon,
+				State:        new(rivertype.JobStateRetryable),
+				UniqueKey:    []byte("unique-key-1"),
+				UniqueStates: uniqueStates,
+			})
+			scheduledJob1 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+				ScheduledAt:  &beforeHorizon,
+				State:        new(rivertype.JobStateScheduled),
+				UniqueKey:    []byte("unique-key-1"),
+				UniqueStates: uniqueStates,
+			})
+
+			// Scheduled job first, then a retryable job with the same key.
+			scheduledJob2 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+				ScheduledAt:  &beforeHorizon,
+				State:        new(rivertype.JobStateScheduled),
+				UniqueKey:    []byte("unique-key-2"),
+				UniqueStates: uniqueStates,
+			})
+			retryableJob2 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+				ScheduledAt:  &beforeHorizon,
+				State:        new(rivertype.JobStateRetryable),
+				UniqueKey:    []byte("unique-key-2"),
+				UniqueStates: uniqueStates,
+			})
+
+			result, err := exec.JobSchedule(ctx, &riverdriver.JobScheduleParams{
+				Max: 100,
+				Now: &horizon,
+			})
+			require.NoError(t, err)
+			require.Len(t, result, 4)
+
+			// In both cases the scheduled job holds the unique key and becomes
+			// available, and only the retryable job is discarded. Neither pair
+			// should lose both jobs.
+			for _, scheduledJob := range []*rivertype.JobRow{scheduledJob1, scheduledJob2} {
+				updatedJob, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: scheduledJob.ID})
+				require.NoError(t, err)
+				require.Equal(t, rivertype.JobStateAvailable, updatedJob.State)
+				require.False(t, gjson.GetBytes(updatedJob.Metadata, "unique_key_conflict").Exists())
+			}
+			for _, retryableJob := range []*rivertype.JobRow{retryableJob1, retryableJob2} {
+				updatedJob, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: retryableJob.ID})
+				require.NoError(t, err)
+				require.Equal(t, rivertype.JobStateDiscarded, updatedJob.State)
+				require.Equal(t, "scheduler_discarded", gjson.GetBytes(updatedJob.Metadata, "unique_key_conflict").String())
+			}
+		})
 	})
 
 	makeErrPayload := func(t *testing.T, now time.Time) []byte {
