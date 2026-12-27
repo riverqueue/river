@@ -264,13 +264,13 @@ func (q *Queries) JobDelete(ctx context.Context, db DBTX, id int64) (*RiverJob, 
 
 const jobDeleteBefore = `-- name: JobDeleteBefore :execresult
 DELETE FROM /* TEMPLATE: schema */river_job
-WHERE id IN (
+WHERE river_job.id = ANY(ARRAY(
     SELECT id
     FROM /* TEMPLATE: schema */river_job
     WHERE (
-            (state = 'cancelled' AND $1 AND finalized_at < $2::timestamptz) OR
-            (state = 'completed' AND $3 AND finalized_at < $4::timestamptz) OR
-            (state = 'discarded' AND $5 AND finalized_at < $6::timestamptz)
+            (state = 'cancelled' AND $1::boolean AND finalized_at < $2::timestamptz) OR
+            (state = 'completed' AND $3::boolean AND finalized_at < $4::timestamptz) OR
+            (state = 'discarded' AND $5::boolean AND finalized_at < $6::timestamptz)
         )
         AND (
             $7::text[] IS NULL
@@ -282,21 +282,24 @@ WHERE id IN (
         )
     ORDER BY id
     LIMIT $9::bigint
-)
+))
 `
 
 type JobDeleteBeforeParams struct {
-	CancelledDoDelete           interface{}
+	CancelledDoDelete           bool
 	CancelledFinalizedAtHorizon time.Time
-	CompletedDoDelete           interface{}
+	CompletedDoDelete           bool
 	CompletedFinalizedAtHorizon time.Time
-	DiscardedDoDelete           interface{}
+	DiscardedDoDelete           bool
 	DiscardedFinalizedAtHorizon time.Time
 	QueuesExcluded              []string
 	QueuesIncluded              []string
 	Max                         int64
 }
 
+// `= ANY(ARRAY(...))` rather than `IN (...)` so that the batch of IDs is
+// collected first and then looked up by primary key. With `IN`, Postgres may
+// instead sequentially scan the whole table to hash join against the batch.
 func (q *Queries) JobDeleteBefore(ctx context.Context, db DBTX, arg *JobDeleteBeforeParams) (pgconn.CommandTag, error) {
 	return db.Exec(ctx, jobDeleteBefore,
 		arg.CancelledDoDelete,
