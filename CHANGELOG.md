@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Improved job cleaner performance on Postgres by no longer sequentially scanning `river_job` when deleting a batch of jobs. [PR #XXXX](https://github.com/riverqueue/river/pull/XXXX).
+- Improved job cleaner performance on Postgres by no longer sequentially scanning `river_job` when deleting a batch of jobs. [PR #1634](https://github.com/riverqueue/river/pull/1634).
 
 ### Fixed
 
