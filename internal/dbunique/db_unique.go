@@ -118,7 +118,7 @@ func buildUniqueKeyString(timeGen rivertype.TimeGenerator, uniqueOpts *UniqueOpt
 }
 
 // allPlainKeys reports whether every path is a top-level key made only of ASCII
-// letters and underscores, optionally followed by digits. Such a path has no
+// letters, digits, and underscores, not starting with a digit. Such a path has no
 // special meaning to sjson, so the object can be written directly. Anything
 // else (nesting, escapes, numeric keys) goes through sjson to keep unique keys
 // byte-identical.
