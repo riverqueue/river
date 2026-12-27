@@ -60,7 +60,8 @@ func buildUniqueKeyString(timeGen rivertype.TimeGenerator, uniqueOpts *UniqueOpt
 	var sb strings.Builder
 
 	if !uniqueOpts.ExcludeKind {
-		sb.WriteString("&kind=" + params.Kind)
+		sb.WriteString("&kind=")
+		sb.WriteString(params.Kind)
 	}
 
 	if uniqueOpts.ByArgs {
@@ -75,23 +76,18 @@ func buildUniqueKeyString(timeGen rivertype.TimeGenerator, uniqueOpts *UniqueOpt
 			// Extract unique values from the EncodedArgs JSON
 			uniqueValues := structtag.ExtractValues(params.EncodedArgs, uniqueFields)
 
-			// Assemble the JSON object using bytes.Buffer
 			// Better to overallocate a bit than to allocate multiple times, so just
 			// assume we'll cap out at the length of the full encoded args.
-			sortedJSONWithOnlyUniqueValues := make([]byte, 0, len(params.EncodedArgs))
+			buf := make([]byte, 0, len(params.EncodedArgs))
 
-			sjsonOpts := &sjson.Options{ReplaceInPlace: true}
-			for i, key := range uniqueFields {
-				if uniqueValues[i] == "undefined" {
-					continue
-				}
-				sortedJSONWithOnlyUniqueValues, err = sjson.SetRawBytesOptions(sortedJSONWithOnlyUniqueValues, key, []byte(uniqueValues[i]), sjsonOpts)
+			if allPlainKeys(uniqueFields) {
+				encodedArgsForUnique = appendPlainObject(buf, uniqueFields, uniqueValues)
+			} else {
+				encodedArgsForUnique, err = appendNestedObject(buf, uniqueFields, uniqueValues)
 				if err != nil {
-					// Should not happen unless key was invalid
 					return "", err
 				}
 			}
-			encodedArgsForUnique = sortedJSONWithOnlyUniqueValues
 		} else {
 			// Use all keys from EncodedArgs sorted alphabetically
 			encodedArgsForUnique, err = appendSortedObject(make([]byte, 0, len(params.EncodedArgs)), params.EncodedArgs)
@@ -119,6 +115,72 @@ func buildUniqueKeyString(timeGen rivertype.TimeGenerator, uniqueOpts *UniqueOpt
 	}
 
 	return sb.String(), nil
+}
+
+// allPlainKeys reports whether every path is a top-level key made only of ASCII
+// letters and underscores, optionally followed by digits. Such a path has no
+// special meaning to sjson, so the object can be written directly. Anything
+// else (nesting, escapes, numeric keys) goes through sjson to keep unique keys
+// byte-identical.
+func allPlainKeys(paths []string) bool {
+	for _, path := range paths {
+		if path == "" {
+			return false
+		}
+		for i := range len(path) {
+			c := path[i]
+			isLetter := c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			if !isLetter && (i == 0 || c < '0' || c > '9') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// appendPlainObject appends a JSON object for plain keys, which must be sorted.
+// Missing values are skipped, and if all are missing nothing is appended, which
+// matches what successive sjson sets on an empty buffer produce.
+func appendPlainObject(buf []byte, keys, values []string) []byte {
+	var previousKey string
+	for i, key := range keys {
+		// Keys are sorted, so duplicates (which share a value) are adjacent.
+		if values[i] == "undefined" || key == previousKey {
+			continue
+		}
+		previousKey = key
+
+		if len(buf) == 0 {
+			buf = append(buf, '{')
+		} else {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONKey(buf, key)
+		buf = append(buf, ':')
+		buf = append(buf, values[i]...)
+	}
+	if len(buf) > 0 {
+		buf = append(buf, '}')
+	}
+	return buf
+}
+
+// appendNestedObject builds the object with sjson, which handles nested and
+// escaped paths.
+func appendNestedObject(buf []byte, paths, values []string) ([]byte, error) {
+	sjsonOpts := &sjson.Options{ReplaceInPlace: true}
+	for i, path := range paths {
+		if values[i] == "undefined" {
+			continue
+		}
+		var err error
+		buf, err = sjson.SetRawBytesOptions(buf, path, []byte(values[i]), sjsonOpts)
+		if err != nil {
+			// Should not happen unless key was invalid
+			return nil, err
+		}
+	}
+	return buf, nil
 }
 
 // appendJSONKey appends key to buf as a JSON string, encoded the same way sjson
