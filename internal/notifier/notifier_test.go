@@ -834,6 +834,73 @@ func TestNotifier_Start(t *testing.T) {
 			bundle.notifier.testSignals.BackoffError.RequireEmpty()
 		})
 	})
+
+	t.Run("UnlistenFailureDetachesCallback", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t)
+
+		var listens int
+		bundle.listener.listenFunc = func(context.Context, string) error {
+			listens++
+			return nil
+		}
+		bundle.listener.unlistenFunc = func(context.Context, string) error {
+			return errors.New("unlisten failed")
+		}
+
+		sub, err := bundle.notifier.Listen(t.Context(), NotificationTopicInsert, nil)
+		require.NoError(t, err)
+		sub.Unlisten(t.Context())
+		require.Empty(t, bundle.notifier.subscriptions)
+		require.False(t, bundle.notifier.isConnected)
+
+		next, err := bundle.notifier.Listen(t.Context(), NotificationTopicInsert, nil)
+		require.NoError(t, err)
+		defer next.Unlisten(t.Context())
+		require.Equal(t, 2, listens)
+	})
+
+	t.Run("UnlistenWhileResubscribing", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			bundle := setup(t)
+
+			var operations []string
+			bundle.listener.listenFunc = func(context.Context, string) error {
+				operations = append(operations, "listen")
+				return nil
+			}
+			bundle.listener.unlistenFunc = func(context.Context, string) error {
+				operations = append(operations, "unlisten")
+				return nil
+			}
+			// Hold the interrupted wait until both changes have been queued.
+			release := make(chan struct{})
+			wait := bundle.listener.waitForNotificationFunc
+			bundle.listener.waitForNotificationFunc = func(ctx context.Context) (*riverdriver.Notification, error) {
+				<-release
+				return wait(ctx)
+			}
+			sub, err := bundle.notifier.Listen(t.Context(), NotificationTopicInsert, nil)
+			require.NoError(t, err)
+			require.NoError(t, bundle.notifier.Start(t.Context()))
+			synctest.Wait()
+			operations = nil
+
+			go sub.Unlisten(t.Context())
+			synctest.Wait()
+			go func() {
+				_, err = bundle.notifier.Listen(t.Context(), NotificationTopicInsert, nil)
+			}()
+			synctest.Wait()
+			close(release)
+			synctest.Wait()
+			require.NoError(t, err)
+			require.Equal(t, []string{"listen"}, operations)
+		})
+	})
 }
 
 type ListenerMock struct {
@@ -843,6 +910,7 @@ type ListenerMock struct {
 	connectFunc             func(ctx context.Context) error
 	listenFunc              func(ctx context.Context, topic string) error
 	pingFunc                func(ctx context.Context) error
+	unlistenFunc            func(ctx context.Context, topic string) error
 	waitForNotificationFunc func(ctx context.Context) (*riverdriver.Notification, error)
 }
 
@@ -854,6 +922,7 @@ func NewListenerMock(listener riverdriver.Listener) *ListenerMock {
 		connectFunc:             listener.Connect,
 		listenFunc:              listener.Listen,
 		pingFunc:                listener.Ping,
+		unlistenFunc:            listener.Unlisten,
 		waitForNotificationFunc: listener.WaitForNotification,
 	}
 }
@@ -872,6 +941,10 @@ func (l *ListenerMock) Listen(ctx context.Context, topic string) error {
 
 func (l *ListenerMock) Ping(ctx context.Context) error {
 	return l.pingFunc(ctx)
+}
+
+func (l *ListenerMock) Unlisten(ctx context.Context, topic string) error {
+	return l.unlistenFunc(ctx, topic)
 }
 
 func (l *ListenerMock) WaitForNotification(ctx context.Context) (*riverdriver.Notification, error) {

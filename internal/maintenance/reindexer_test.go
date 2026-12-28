@@ -144,6 +144,51 @@ func TestReindexer(t *testing.T) {
 		}
 	})
 
+	t.Run("ReindexOneTimeoutApplied", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+
+		svc.Config.Timeout = time.Hour
+
+		mockExec := newReindexerExecutorMock(bundle.exec)
+		mockExec.indexReindexFunc = func(ctx context.Context, params *riverdriver.IndexReindexParams) error {
+			_, hasDeadline := ctx.Deadline()
+			require.True(t, hasDeadline)
+			return nil
+		}
+		svc.exec = mockExec
+
+		didReindex, err := svc.reindexOne(ctx, svc.Config.IndexNames[0])
+		require.NoError(t, err)
+		require.True(t, didReindex)
+	})
+
+	t.Run("ReindexOneTimeoutDisabledWhenMinusOne", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+
+		mockExec := newReindexerExecutorMock(bundle.exec)
+		mockExec.indexReindexFunc = func(ctx context.Context, params *riverdriver.IndexReindexParams) error {
+			_, hasDeadline := ctx.Deadline()
+			require.False(t, hasDeadline)
+			return nil
+		}
+
+		// Use the constructor to verify that defaults and validation preserve -1.
+		svc = NewReindexer(&svc.Archetype, &ReindexerConfig{
+			IndexNames: bundle.indexNames,
+			Schema:     bundle.schema,
+			Timeout:    -1,
+		}, mockExec)
+		require.Equal(t, time.Duration(-1), svc.Config.Timeout)
+
+		didReindex, err := svc.reindexOne(ctx, svc.Config.IndexNames[0])
+		require.NoError(t, err)
+		require.True(t, didReindex)
+	})
+
 	t.Run("ReindexSkippedWithReindexArtifact", func(t *testing.T) {
 		t.Parallel()
 

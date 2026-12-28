@@ -1,0 +1,31 @@
+name: Actions lock file
+
+# A stale lock file makes jobs fail when they start. Most workflows run only
+# when related files change, so check them all whenever one changes.
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - ".github/**"
+  pull_request:
+    paths:
+      - ".github/**"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify locked actions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # Runs `gh actions-lock --verify`. After changing any `uses:` line, run
+      # `gh actions-lock` and commit the result.
+      - uses: github/gh-actions-lock@verify/v0.5.1

@@ -32,6 +32,7 @@ permissions:
 env:
   # Cache reusable dependencies instead of incremental workspace builds.
   CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
   advisories:
@@ -40,9 +41,10 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: taiki-e/install-action@v2.91.7
         with:
           tool: cargo-deny@0.20.2
       - name: Check security advisories
@@ -54,19 +56,18 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy,rustfmt
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update --component clippy --component rustfmt
       # Prune workspace binaries, docs, and unused dependencies before saving.
       # PRs restore master caches without saving duplicate branch snapshots.
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           workspaces: rust -> target
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2.91.7
         with:
           tool: cargo-deny@0.20.2
 
@@ -84,11 +85,14 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update
+          rustup default nightly
       # Key the nightly build cache with the compiler that actually builds it.
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -101,12 +105,13 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       # Package verification intentionally compiles in a fresh temporary build
       # directory; only registry downloads can be reused between runs.
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
           cache-targets: false
@@ -120,17 +125,18 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           workspaces: rust -> target
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2.91.7
         with:
           tool: cargo-semver-checks@0.51.0
       # Compare with the latest published Rust release tag, which the full
@@ -148,18 +154,19 @@ jobs:
         rust-version: ["1.95", "1.96", "1.97"]
 
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.rust-version }}
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install "${{ matrix.rust-version }}" --profile minimal --no-self-update
+          rustup default "${{ matrix.rust-version }}"
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           workspaces: rust -> target
       # Tests read fixtures generated from River's Go implementation.
-      - uses: ./.github/actions/setup-go-ci
+      - uses: $/.github/actions/setup-go-ci
         with:
           go-version-file: go.work
       - name: Check every target and feature
@@ -191,17 +198,18 @@ jobs:
           - 5432:5432
 
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       # The database versions share build artifacts; one matrix job saves them.
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && matrix.postgres-version == 18 }}
           workspaces: rust -> target
       # Tests read fixtures generated from River's Go implementation.
-      - uses: ./.github/actions/setup-go-ci
+      - uses: $/.github/actions/setup-go-ci
         with:
           go-version-file: go.work
       - name: Create test database
