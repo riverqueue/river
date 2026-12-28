@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced CPU time and allocations when computing unique keys for job args with `river:"unique"` fields. Unique keys are unchanged. [PR #1633](https://github.com/riverqueue/river/pull/1633).
+
 ### Fixed
 
 - Fixed failed `Queues().Add` calls leaving a non-running producer registered and preventing retries. [PR #1637](https://github.com/riverqueue/river/pull/1637).
