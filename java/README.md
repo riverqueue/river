@@ -76,6 +76,18 @@ service, keep the `RunHandle` open until the application stops. Each active job 
 on a virtual thread; queue limits bound concurrent jobs. In production, run
 migrations as a deployment step using the CLI below.
 
+Each queue has its own virtual thread for fetching jobs and sending heartbeats.
+A slow claim delays that queue's next heartbeat, but other queues can still
+fetch. Allow for concurrent claims when sizing your connection pool. Queues
+still share database resources, including SQLite's single writer. For SQLite,
+claims and completion batches within a client wait up to 10 ms for one another
+before trying the database directly. This doesn't limit how long SQLite can block.
+
+Completing a job wakes its own queue immediately. Because a completion can
+also unblock work in another queue, the client groups these cross-queue
+wakeups into at most one check every 100 ms. Local inserts still wake their
+target queues after commit without waiting for that check.
+
 Job kinds are explicit, stable wire names independent of Java class names.
 Record properties use snake_case in JSON by default, so `accountId` becomes
 `account_id`. Match kinds and JSON fields across languages sharing a job.

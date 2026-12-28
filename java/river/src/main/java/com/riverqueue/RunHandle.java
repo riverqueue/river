@@ -43,16 +43,17 @@ public final class RunHandle implements AutoCloseable {
           .atStartOfDay()
           .toInstant(java.time.ZoneOffset.UTC);
   private final Client.Builder config;
+  private final AtomicBoolean pendingCompletionWake = new AtomicBoolean();
   private final RetryPolicy defaultRetryPolicy = RetryPolicy.defaults();
   private final java.util.concurrent.BlockingQueue<Completion> completions =
       new java.util.concurrent.LinkedBlockingQueue<>();
-  private boolean dispatcherStarted;
-  private final java.util.concurrent.CountDownLatch dispatcherStopped =
-      new java.util.concurrent.CountDownLatch(1);
+  // Producers must finish handing off committed claims before the worker executor closes.
+  private final ExecutorService producerExecutor = Executors.newVirtualThreadPerTaskExecutor();
   // Claims may commit after stop's active-map scan; launch must see the cancellation request.
   private volatile boolean cancelOnStop;
   private boolean stopFinalized;
   private final ReentrantLock stopLock = new ReentrantLock();
+  private final ReentrantLock sqliteWriteHint = new ReentrantLock(true);
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final PriorityBlockingQueue<FetchWakeup> fetchWakeups = new PriorityBlockingQueue<>();
   private final String id;
@@ -64,18 +65,14 @@ public final class RunHandle implements AutoCloseable {
   private Instant resigningTerm;
   private long leaderEligibleAt = System.nanoTime();
   private volatile Connection listener;
-  private final Map<String, Integer> queues = new ConcurrentHashMap<>();
+  private final Map<String, QueueProducer> producers = new ConcurrentHashMap<>();
   private final PeriodicJobBundle periodic;
   private final AtomicBoolean periodicChanged = new AtomicBoolean();
   private final java.util.Set<String> pausedQueues = ConcurrentHashMap.newKeySet();
-  private final ReentrantLock queueLock = new ReentrantLock();
-  private final Condition queueChanged = queueLock.newCondition();
-  private final java.util.Set<String> drainingQueues = ConcurrentHashMap.newKeySet();
   private final Semaphore leadershipWake = new Semaphore(0);
   private final Client river;
   private Runnable unsubscribeInsert = () -> {};
   private final AtomicBoolean running = new AtomicBoolean(true);
-  private final Semaphore wake = new Semaphore(0);
 
   RunHandle(Client river, Client.Builder config) {
     this.config = config;
@@ -84,7 +81,6 @@ public final class RunHandle implements AutoCloseable {
     notifications =
         new Protocol.Dispatcher(
             id, active, pendingCancellation, this::queueNotification, this::leadershipNotification);
-    queues.putAll(config.queues);
     periodic =
         new PeriodicJobBundle(
             config.periodic,
@@ -94,21 +90,21 @@ public final class RunHandle implements AutoCloseable {
               if (periodicChanged.compareAndSet(false, true) && isLeader())
                 leadershipWake.release();
             });
-    if (queues.isEmpty() || config.handlers.isEmpty())
+    if (config.queues.isEmpty() || config.handlers.isEmpty())
       throw new IllegalArgumentException("Client.start requires queues and handlers");
     if (config.reindexInterval != null) nextReindex = Instant.now().plus(config.reindexInterval);
   }
 
   void abortStart() {
-    if (!dispatcherStarted) dispatcherStopped.countDown();
     running.set(false);
     cancelOnStop = true;
     unsubscribeInsert.run();
-    wake.release();
+    producerExecutor.shutdownNow();
     leadershipWake.release();
     executor.shutdownNow();
     try {
-      if (!executor.awaitTermination(config.stopTimeout.toNanos(), TimeUnit.NANOSECONDS))
+      if (!producerExecutor.awaitTermination(config.stopTimeout.toNanos(), TimeUnit.NANOSECONDS)
+          || !executor.awaitTermination(config.stopTimeout.toNanos(), TimeUnit.NANOSECONDS))
         throw new RiverException(RiverException.Code.REJECTED, "Failed startup did not stop");
     } catch (InterruptedException error) {
       Thread.currentThread().interrupt();
@@ -121,16 +117,11 @@ public final class RunHandle implements AutoCloseable {
   /** Adds or updates a queue in this run without changing client configuration. */
   public void addQueue(String name, int maxWorkers) {
     validateQueue(name, maxWorkers);
-    queueLock.lock();
-    try {
-      if (drainingQueues.contains(name))
-        throw new IllegalStateException("Queue is draining: " + name);
-      heartbeat(name, maxWorkers, false);
-      queues.put(name, maxWorkers);
-    } finally {
-      queueLock.unlock();
+    while (running.get()) {
+      var producer = producers.computeIfAbsent(name, QueueProducer::new);
+      if (producer.configure(maxWorkers)) return;
     }
-    wake.release();
+    throw new IllegalStateException("Run is stopping");
   }
 
   /** Returns the client whose runtime this handle controls. */
@@ -160,14 +151,22 @@ public final class RunHandle implements AutoCloseable {
   }
 
   void launch() {
-    for (String queue : queues.keySet()) heartbeat(queue);
-    unsubscribeInsert = river.onInsertCommit(wake::release);
+    // Validate all registrations before any queue can claim work.
+    config.queues.forEach(
+        (name, workers) -> {
+          heartbeat(name, workers, false);
+          var producer = new QueueProducer(name);
+          producer.maxWorkers = workers;
+          producers.put(name, producer);
+        });
+    unsubscribeInsert = river.onInsertCommit(this::wakeQueue);
     if (!config.pollOnly) executor.submit(this::listen);
     executor.submit(this::completeBatches);
     executor.submit(this::supervise);
-    executor.submit(this::dispatch);
-    dispatcherStarted = true;
+    executor.submit(this::pollCancellations);
+    executor.submit(this::scheduledWakeups);
     if (config.leadership) executor.submit(this::elect);
+    producers.values().forEach(producerExecutor::execute);
   }
 
   /** Returns this runtime's live, thread-safe periodic job bundle. */
@@ -177,31 +176,9 @@ public final class RunHandle implements AutoCloseable {
 
   /** Drains and removes a queue from this run without changing client configuration. */
   public void removeQueue(String name) {
-    queueLock.lock();
-    try {
-      if (!queues.containsKey(name) || !drainingQueues.add(name))
-        throw new RiverException(RiverException.Code.NOT_FOUND, "Queue not configured: " + name);
-      try {
-        // Keep the producer lease alive until every committed claim has settled.
-        long deadline = System.nanoTime() + config.stopTimeout.toNanos();
-        while (active.values().stream().anyMatch(c -> c.job().queue().equals(name))) {
-          long left = deadline - System.nanoTime();
-          if (left <= 0)
-            throw new RiverException(RiverException.Code.REJECTED, "Queue did not drain: " + name);
-          queueChanged.awaitNanos(left);
-        }
-        heartbeat(name, queues.get(name), true);
-        queues.remove(name);
-      } catch (InterruptedException error) {
-        Thread.currentThread().interrupt();
-        throw new RiverException(
-            RiverException.Code.REJECTED, "Interrupted draining queue: " + name, error);
-      } finally {
-        drainingQueues.remove(name);
-      }
-    } finally {
-      queueLock.unlock();
-    }
+    var producer = producers.get(name);
+    if (producer == null || !producer.remove())
+      throw new RiverException(RiverException.Code.NOT_FOUND, "Queue not configured: " + name);
   }
 
   /**
@@ -221,9 +198,11 @@ public final class RunHandle implements AutoCloseable {
     long deadline = System.nanoTime() + config.stopTimeout.toNanos();
     if (cancel)
       active.values().forEach(c -> c.requestCancellation(WorkContext.Cancellation.SHUTDOWN));
-    wake.release();
+    producerExecutor.shutdown();
+    wakeAll();
     try {
-      if (!dispatcherStopped.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
+      if (!producerExecutor.awaitTermination(
+          Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS))
         throw new RiverException(
             RiverException.Code.REJECTED, "Dispatcher did not stop within the stop deadline");
       executor.shutdown();
@@ -239,13 +218,13 @@ public final class RunHandle implements AutoCloseable {
     try {
       if (!stopFinalized) {
         RuntimeException failure = null;
-        queueLock.lock();
-        try {
-          queues.keySet().forEach(this::heartbeat);
-        } catch (RuntimeException error) {
-          failure = error;
-        } finally {
-          queueLock.unlock();
+        for (var producer : producers.values()) {
+          try {
+            producer.pause(deadline);
+          } catch (RuntimeException error) {
+            if (failure == null) failure = error;
+            else failure.addSuppressed(error);
+          }
         }
         try {
           resign();
@@ -267,76 +246,226 @@ public final class RunHandle implements AutoCloseable {
     stop(true);
   }
 
-  private void dispatch() {
-    long nextPoll = 0;
-    long nextMaintenance = 0;
-    long nextCancelPoll = 0;
-    while (running.get()) {
+  private void wakeAll() {
+    producers.values().forEach(QueueProducer::wake);
+  }
+
+  private void wakeQueue(String name) {
+    if (name.equals("*")) wakeAll();
+    else {
+      var producer = producers.get(name);
+      if (producer != null) producer.wake();
+    }
+  }
+
+  // A queue serializes its own claims, registration changes and heartbeats. Never
+  // wait for its lock to notify it: the listener serves every queue.
+  private final class QueueProducer implements Runnable {
+    private final String name;
+    private final ReentrantLock lock = new ReentrantLock(true);
+    private final Condition drainWait = lock.newCondition();
+    private final Semaphore wake = new Semaphore(0);
+    private boolean draining;
+    private int maxWorkers;
+
+    QueueProducer(String name) {
+      this.name = name;
+    }
+
+    private long activeCount() {
+      return active.values().stream().filter(c -> c.job().queue().equals(name)).count();
+    }
+
+    // A concurrent removal or failed registration may have retired this producer.
+    boolean configure(int workers) {
+      lock.lock();
       try {
-        long now = System.nanoTime();
-        boolean notified = wake.drainPermits() > 0;
-        if (wakeDueFetches()) notified = true;
-        if (notified || now >= nextPoll) {
-          queueLock.lock();
-          try {
-            for (var queue : queues.entrySet()) {
-              if (drainingQueues.contains(queue.getKey())) continue;
-              int available =
-                  river.pilot().workerLimit(queue.getKey(), queue.getValue())
-                      - (int)
-                          active.values().stream()
-                              .filter(c -> c.job().queue().equals(queue.getKey()))
-                              .count();
-              if (available > 0) claim(queue.getKey(), available);
-            }
-          } finally {
-            queueLock.unlock();
-          }
-          nextPoll = now + config.pollInterval.toNanos();
-        }
-        if (now >= nextMaintenance) {
-          queues.keySet().forEach(this::heartbeat);
-          nextMaintenance = now + config.serviceInterval.toNanos();
-        }
-        if (now >= nextCancelPoll) {
-          river.transaction(
-              c -> {
-                try (var statement =
-                        Sql.prepare(c, Sql.query(river.database(), "cancel_requested"));
-                    var rows = statement.executeQuery()) {
-                  while (rows.next()) {
-                    var context = active.get(rows.getLong(1));
-                    if (context != null)
-                      context.requestCancellation(WorkContext.Cancellation.REMOTE);
-                  }
-                }
-                return null;
-              });
-          pendingCancellation
-              .entrySet()
-              .removeIf(entry -> now - entry.getValue() > Duration.ofMinutes(1).toNanos());
-          nextCancelPoll = now + TimeUnit.MILLISECONDS.toNanos(50);
-        }
-        if (wake.tryAcquire(10, TimeUnit.MILLISECONDS)) wake.release();
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        break;
-      } catch (Exception e) {
-        // A failed claim must not consume an insert notification or a timed retry.
-        nextPoll = 0;
-        report(e);
+        if (producers.get(name) != this) return false;
+        if (!running.get()) throw new IllegalStateException("Run is stopping");
+        if (draining) throw new IllegalStateException("Queue is draining: " + name);
+        boolean starting = maxWorkers == 0;
         try {
-          TimeUnit.MILLISECONDS.sleep(100);
+          heartbeat(name, workers, false);
+        } catch (RuntimeException | Error error) {
+          if (starting) producers.remove(name, this);
+          throw error;
+        }
+        maxWorkers = workers;
+        // If shutdown wins the race to submit, leave the registration for its final heartbeat.
+        if (starting) producerExecutor.execute(this);
+        else wake();
+        return true;
+      } finally {
+        lock.unlock();
+      }
+    }
+
+    private void lockUntil(long deadline) throws InterruptedException {
+      if (!lock.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS))
+        throw new RiverException(RiverException.Code.REJECTED, "Queue did not drain: " + name);
+    }
+
+    void pause(long deadline) {
+      try {
+        lockUntil(deadline);
+        try {
+          if (maxWorkers > 0 && producers.get(name) == this) heartbeat(name, maxWorkers, true);
+        } finally {
+          lock.unlock();
+        }
+      } catch (InterruptedException error) {
+        Thread.currentThread().interrupt();
+        throw new RiverException(
+            RiverException.Code.REJECTED, "Interrupted pausing queue: " + name, error);
+      }
+    }
+
+    boolean remove() {
+      long deadline = System.nanoTime() + config.stopTimeout.toNanos();
+      try {
+        lockUntil(deadline);
+        try {
+          if (!running.get() || producers.get(name) != this || maxWorkers == 0 || draining)
+            return false;
+          draining = true;
+          try {
+            // Keep reporting this queue while committed claims finish.
+            while (activeCount() > 0) {
+              long left = deadline - System.nanoTime();
+              if (left <= 0)
+                throw new RiverException(
+                    RiverException.Code.REJECTED, "Queue did not drain: " + name);
+              // Completions never wait on a lock held across a claim. Release it
+              // between checks so the producer can still send heartbeats.
+              drainWait.awaitNanos(Math.min(left, TimeUnit.MILLISECONDS.toNanos(10)));
+            }
+            if (!running.get()) throw new IllegalStateException("Run is stopping");
+            heartbeat(name, maxWorkers, true);
+            producers.remove(name, this);
+            return true;
+          } finally {
+            draining = false;
+            // Exit if removed, or recheck work that arrived during a failed drain.
+            wake();
+          }
+        } finally {
+          lock.unlock();
+        }
+      } catch (InterruptedException error) {
+        Thread.currentThread().interrupt();
+        throw new RiverException(
+            RiverException.Code.REJECTED, "Interrupted draining queue: " + name, error);
+      }
+    }
+
+    @Override
+    public void run() {
+      long nextPoll = System.nanoTime();
+      long nextReport = nextPoll + config.serviceInterval.toNanos();
+      boolean notified = false;
+      while (running.get()) {
+        RuntimeException claimFailure = null;
+        RuntimeException reportFailure = null;
+        lock.lock();
+        try {
+          if (!running.get() || producers.get(name) != this) return;
+          long now = System.nanoTime();
+          if (draining) {
+            nextPoll = nextReport;
+          } else if (notified || now - nextPoll >= 0) {
+            nextPoll = now + config.pollInterval.toNanos();
+            try {
+              int available = river.pilot().workerLimit(name, maxWorkers) - (int) activeCount();
+              if (available > 0) claim(name, available);
+            } catch (Throwable error) {
+              nextPoll = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100);
+              claimFailure =
+                  new IllegalStateException(
+                      "Claim failed for queue " + name + ": " + error.getMessage(), error);
+            }
+          }
+          if (running.get() && System.nanoTime() - nextReport >= 0) {
+            try {
+              heartbeat(name, maxWorkers, false);
+            } catch (Throwable error) {
+              reportFailure =
+                  new IllegalStateException("Heartbeat failed for queue " + name, error);
+            }
+            nextReport = System.nanoTime() + config.serviceInterval.toNanos();
+          }
+        } finally {
+          lock.unlock();
+        }
+        if (claimFailure != null) report(claimFailure);
+        if (reportFailure != null) report(reportFailure);
+        long now = System.nanoTime();
+        long wait = Math.min(nextPoll - now, nextReport - now);
+        try {
+          notified =
+              wake.tryAcquire(
+                  Math.max(TimeUnit.MILLISECONDS.toNanos(10), wait), TimeUnit.NANOSECONDS);
+          if (wake.drainPermits() > 0) notified = true;
         } catch (InterruptedException interrupted) {
           Thread.currentThread().interrupt();
-          break;
+          return;
         }
       }
     }
-    dispatcherStopped.countDown();
+
+    void wake() {
+      wake.release();
+    }
   }
 
-  private record FetchWakeup(Instant scheduledAt, String notifyQueue)
+  private void pollCancellations() {
+    while (running.get()) {
+      try {
+        river.transaction(
+            c -> {
+              try (var statement = Sql.prepare(c, Sql.query(river.database(), "cancel_requested"));
+                  var rows = statement.executeQuery()) {
+                while (rows.next()) {
+                  var context = active.get(rows.getLong(1));
+                  if (context != null) context.requestCancellation(WorkContext.Cancellation.REMOTE);
+                }
+              }
+              return null;
+            });
+        long now = System.nanoTime();
+        pendingCancellation
+            .entrySet()
+            .removeIf(entry -> now - entry.getValue() > Duration.ofMinutes(1).toNanos());
+      } catch (Throwable error) {
+        report(error);
+      }
+      try {
+        Thread.sleep(50);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+  }
+
+  private void scheduledWakeups() {
+    while (running.get()) {
+      long delay = 10;
+      try {
+        wakeDueFetches();
+      } catch (Throwable error) {
+        report(error);
+        delay = 100;
+      }
+      try {
+        Thread.sleep(delay);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+  }
+
+  private record FetchWakeup(Instant scheduledAt, String queue, boolean notifyPeers)
       implements Comparable<FetchWakeup> {
     @Override
     public int compareTo(FetchWakeup other) {
@@ -344,15 +473,19 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
-  private boolean wakeDueFetches() {
+  private void wakeDueFetches() {
+    if (fetchWakeups.isEmpty()) return;
     Instant now = Instant.now();
     var ready = new ArrayList<FetchWakeup>();
     FetchWakeup due;
     while ((due = fetchWakeups.peek()) != null && !due.scheduledAt().isAfter(now))
       ready.add(fetchWakeups.poll());
     var notifyQueues = new java.util.HashSet<String>();
-    for (var wakeup : ready)
-      if (wakeup.notifyQueue() != null) notifyQueues.add(wakeup.notifyQueue());
+    for (var wakeup : ready) {
+      var producer = producers.get(wakeup.queue());
+      if (producer != null) producer.wake();
+      if (wakeup.notifyPeers()) notifyQueues.add(wakeup.queue());
+    }
     if (!notifyQueues.isEmpty()) {
       try {
         // Rescued jobs may belong to queues consumed only by peers. Notify once due so a peer
@@ -363,16 +496,35 @@ public final class RunHandle implements AutoCloseable {
               return null;
             });
       } catch (RuntimeException error) {
-        fetchWakeups.addAll(ready);
+        for (var queue : notifyQueues) fetchWakeups.add(new FetchWakeup(now, queue, true));
         throw error;
       }
     }
-    return !ready.isEmpty();
+  }
+
+  // SQLite has one writer. Let short claims and completion batches take
+  // turns locally instead of making JDBC connections sleep in busy waits.
+  // This is only a scheduling hint: if a pilot stalls before writing, let
+  // other queues proceed and rely on SQLite for actual mutual exclusion.
+  private <T> T workerTransaction(Client.Transaction<T> operation) {
+    if (river.database().dialect() != Database.Dialect.SQLITE) return river.transaction(operation);
+    boolean acquired;
+    try {
+      acquired = sqliteWriteHint.tryLock(10, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Interrupted waiting for SQLite writer", e);
+    }
+    try {
+      return river.transaction(operation);
+    } finally {
+      if (acquired) sqliteWriteHint.unlock();
+    }
   }
 
   private void claim(String queue, int count) {
     List<Client.Decoded> jobs =
-        river.transaction(
+        workerTransaction(
             c ->
                 river
                     .pilot()
@@ -512,14 +664,10 @@ public final class RunHandle implements AutoCloseable {
               }
             }
           }
-          queueLock.lock();
-          try {
-            active.remove(row.id(), context);
-            queueChanged.signalAll();
-          } finally {
-            queueLock.unlock();
-          }
-          wake.release();
+          active.remove(row.id(), context);
+          // Refill the freed slot immediately, without waiting for the next tick.
+          wakeQueue(row.queue());
+          if (producers.size() > 1) pendingCompletionWake.set(true);
         });
   }
 
@@ -590,13 +738,7 @@ public final class RunHandle implements AutoCloseable {
     activeThreads.remove(context.job().id());
     complete(peer.row(), context, failure);
     parent.peers.remove(context.job().id(), peer);
-    queueLock.lock();
-    try {
-      active.remove(context.job().id(), context);
-      queueChanged.signalAll();
-    } finally {
-      queueLock.unlock();
-    }
+    active.remove(context.job().id(), context);
   }
 
   private void complete(Job<JsonNode> original, WorkContext<?> context, Exception failure) {
@@ -687,7 +829,7 @@ public final class RunHandle implements AutoCloseable {
     // Short retries and snoozes bypass the scheduler. The immediate completion wake-up may
     // precede scheduled_at, so also wake fetching when the persisted timestamp becomes due.
     if (updated.state() == Job.State.AVAILABLE)
-      fetchWakeups.add(new FetchWakeup(updated.scheduledAt(), null));
+      fetchWakeups.add(new FetchWakeup(updated.scheduledAt(), updated.queue(), false));
     // Another process may have changed the attempt. Match Go's events to the persisted state.
     event =
         switch (updated.state()) {
@@ -714,7 +856,7 @@ public final class RunHandle implements AutoCloseable {
 
   private void completeBatches() {
     while (running.get()
-        || dispatcherStopped.getCount() != 0
+        || !producerExecutor.isTerminated()
         || !active.isEmpty()
         || !completions.isEmpty()) {
       try {
@@ -725,7 +867,7 @@ public final class RunHandle implements AutoCloseable {
         completions.drainTo(batch, 999);
         try {
           var results =
-              river.transaction(
+              workerTransaction(
                   c -> {
                     var rows = new ArrayList<Job<JsonNode>>();
                     for (var completion : batch)
@@ -757,18 +899,6 @@ public final class RunHandle implements AutoCloseable {
         Thread.currentThread().interrupt();
         return;
       }
-    }
-  }
-
-  private void heartbeat(String queue) {
-    queueLock.lock();
-    try {
-      heartbeat(
-          queue,
-          queues.getOrDefault(queue, config.queues.getOrDefault(queue, 1)),
-          !queues.containsKey(queue));
-    } finally {
-      queueLock.unlock();
     }
   }
 
@@ -821,7 +951,7 @@ public final class RunHandle implements AutoCloseable {
           try (var statement = connection.createStatement()) {
             statement.execute("LISTEN \"" + schema.replace("\"", "\"\"") + "." + topic + "\"");
           }
-        wake.release();
+        wakeAll();
         observe("listen_ready");
         var postgres = connection.unwrap(PGConnection.class);
         try {
@@ -883,7 +1013,7 @@ public final class RunHandle implements AutoCloseable {
           initialized = true;
           // The initial cursor skips earlier notifications, including inserts since the first
           // fetch. Poll again once listening starts, as the Postgres listener does.
-          wake.release();
+          wakeAll();
           observe("listen_ready");
         }
         final long cursor = after;
@@ -933,22 +1063,26 @@ public final class RunHandle implements AutoCloseable {
   }
 
   private void queueNotification(Protocol.QueueNotice notice) {
+    wakeQueue(notice.queue());
     String action = notice.action();
     if (action.equals("pause") || action.equals("resume")) {
       String queue = notice.queue();
-      for (String name : queues.keySet())
+      for (String name : producers.keySet())
         if (queue.equals("*") || queue.equals(name)) {
           boolean changed =
               action.equals("pause") ? pausedQueues.add(name) : pausedQueues.remove(name);
-          if (changed)
+          if (!changed) continue;
+          try {
             publish(
                 new Event(
                     action.equals("pause") ? EventKind.QUEUE_PAUSED : EventKind.QUEUE_RESUMED,
                     null,
                     river.queues().get(name)));
+          } catch (RuntimeException error) {
+            report(error);
+          }
         }
     }
-    wake.release();
   }
 
   private void elect() {
@@ -1363,14 +1497,13 @@ public final class RunHandle implements AutoCloseable {
                 if (rows.next() && state == Job.State.AVAILABLE)
                   ready.add(
                       new FetchWakeup(
-                          Database.instant(rows.getString("scheduled_at")), job.queue()));
+                          Database.instant(rows.getString("scheduled_at")), job.queue(), true));
               }
             }
             return null;
           });
       // Only committed rescues may wake fetching; use the database's timestamp precision.
       fetchWakeups.addAll(ready);
-      if (!ready.isEmpty()) wake.release();
       if (batch.size() < 1000) break;
       after = batch.getLast().id();
     }
@@ -1390,7 +1523,15 @@ public final class RunHandle implements AutoCloseable {
   }
 
   private void supervise() {
-    while (running.get() || dispatcherStopped.getCount() != 0 || !active.isEmpty()) {
+    long nextCompletionWake = System.nanoTime();
+    while (running.get() || !producerExecutor.isTerminated() || !active.isEmpty()) {
+      // A completion may unblock work in another queue. Coalesce these
+      // checks so one busy queue doesn't make every idle queue poll per job.
+      long now = System.nanoTime();
+      if (now - nextCompletionWake >= 0 && pendingCompletionWake.getAndSet(false)) {
+        wakeAll();
+        nextCompletionWake = now + TimeUnit.MILLISECONDS.toNanos(100);
+      }
       for (var context : active.values()) {
         // Attempts retain their deadlines while fetching is blocked or gracefully stopping.
         var timeout = context.timeout;
