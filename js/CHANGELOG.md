@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a producer claiming another batch after its queue was paused during the fetch cooldown. [PR #1639](https://github.com/riverqueue/river/pull/1639).
+
 ## [0.3.2] - 2026-11-09
 
 ### Fixed

@@ -466,7 +466,8 @@ export class QueueProducer {
           // Slots that freed during the cooldown join this claim, as Go
           // sizes a fetch when it starts.
           const limit = runtime.config.maxWorkers - active.size;
-          if (limit <= 0) continue;
+          // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the queue can pause during the cooldown
+          if (limit <= 0 || runtime.paused) continue;
           runtime.lastClaimStartedAtMs = performance.now();
           const claimStartedAtMs = runtime.lastClaimStartedAtMs;
           // Cancellations of jobs not yet worked here that arrive while
