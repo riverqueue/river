@@ -342,6 +342,7 @@ func exerciseQueue[TTx any](ctx context.Context, t *testing.T, executorWithTx fu
 		t.Run("AllQueuesExistingQueues", func(t *testing.T) {
 			t.Parallel()
 
+			before := time.Now()
 			exec, _ := setup(ctx, t)
 
 			queue1 := testfactory.Queue(ctx, t, exec, nil)
@@ -353,21 +354,19 @@ func exerciseQueue[TTx any](ctx context.Context, t *testing.T, executorWithTx fu
 				Name: rivercommon.AllQueuesString,
 			}))
 
-			now := time.Now()
-
 			queue1Fetched, err := exec.QueueGet(ctx, &riverdriver.QueueGetParams{
 				Name: queue1.Name,
 			})
 			require.NoError(t, err)
 			require.NotNil(t, queue1Fetched.PausedAt)
-			require.WithinDuration(t, now, *queue1Fetched.PausedAt, 500*time.Millisecond)
+			requireDatabaseTime(t, before, *queue1Fetched.PausedAt)
 
 			queue2Fetched, err := exec.QueueGet(ctx, &riverdriver.QueueGetParams{
 				Name: queue2.Name,
 			})
 			require.NoError(t, err)
 			require.NotNil(t, queue2Fetched.PausedAt)
-			require.WithinDuration(t, now, *queue2Fetched.PausedAt, 500*time.Millisecond)
+			requireDatabaseTime(t, before, *queue2Fetched.PausedAt)
 		})
 
 		t.Run("AllQueuesNoQueues", func(t *testing.T) {

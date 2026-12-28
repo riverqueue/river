@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -168,4 +169,14 @@ func sqliteSetJobJSONColumn(ctx context.Context, t *testing.T, exec riverdriver.
 	t.Helper()
 
 	require.NoError(t, exec.Exec(ctx, "UPDATE river_job SET "+column+" = jsonb(?) WHERE id = ?", jsonValue, jobID))
+}
+
+// Take the lower bound before opening the transaction because Postgres
+// fixes now() at transaction start. Allow for clock skew between the test
+// and database hosts without limiting how long a slow query can take.
+func requireDatabaseTime(t *testing.T, before, actual time.Time) {
+	t.Helper()
+
+	const skew = 500 * time.Millisecond
+	require.WithinRange(t, actual, before.Add(-skew), time.Now().Add(skew))
 }

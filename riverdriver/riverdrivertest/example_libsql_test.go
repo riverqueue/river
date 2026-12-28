@@ -3,6 +3,9 @@ package riverdrivertest_test
 import (
 	"context"
 	"database/sql"
+	"net/url"
+	"os"
+	"path/filepath"
 
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
 
@@ -14,10 +17,17 @@ import (
 
 // Example_libSQL demonstrates use of River's SQLite driver with libSQL (a
 // SQLite fork).
-func Example_libSQL() { //nolint:dupl
+func Example_libSQL() {
 	ctx := context.Background()
 
-	dbPool, err := sql.Open("libsql", "file:./example_libsql_test.libsql")
+	tempDir, err := os.MkdirTemp("", "river-example-libsql-*")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	fileURL := url.URL{Path: filepath.ToSlash(filepath.Join(tempDir, "example.libsql")), Scheme: "file"}
+	dbPool, err := sql.Open("libsql", fileURL.String())
 	if err != nil {
 		panic(err)
 	}

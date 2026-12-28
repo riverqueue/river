@@ -4,14 +4,13 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
-	"path"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,88 +101,56 @@ func DBPoolClone(ctx context.Context, tb testing.TB) *pgxpool.Pool {
 	return dbPool
 }
 
-// Gets an SQLite test directory at project root so it's invariant of which
-// package tests are being run in.
-var sqliteTestDir = sync.OnceValue(func() string { //nolint:gochecknoglobals
-	var (
-		_, filename, _, _ = runtime.Caller(0)
-		rootDir           = path.Join(path.Dir(filename), "..", "..")
-	)
-	return path.Join(rootDir, "sqlite")
-})
-
 // DBPoolLibSQL gets a database pool appropriate for use with libSQL (a SQLite
 // fork) in testing.
 func DBPoolLibSQL(ctx context.Context, tb testing.TB, schema string) *sql.DB {
 	tb.Helper()
 
-	return dbPoolSQLite(ctx, tb, schema, "libsql")
+	return dbPoolSQLite(tb, schema, "libsql")
 }
 
 // DBPoolSQLite gets a database pool appropriate for use with SQLite in testing.
 func DBPoolSQLite(ctx context.Context, tb testing.TB, schema string) *sql.DB {
 	tb.Helper()
 
-	return dbPoolSQLite(ctx, tb, schema, "sqlite")
+	return dbPoolSQLite(tb, schema, "sqlite")
 }
 
 // DBPoolTurso gets a database pool appropriate for use with Turso in testing.
 func DBPoolTurso(ctx context.Context, tb testing.TB, schema string) *sql.DB {
 	tb.Helper()
 
-	return dbPoolSQLite(ctx, tb, schema, "turso")
+	return dbPoolSQLite(tb, schema, "turso")
 }
 
-func dbPoolSQLite(ctx context.Context, tb testing.TB, schema, driverName string) *sql.DB { //nolint:unparam
+func dbPoolSQLite(tb testing.TB, schema, driverName string) *sql.DB {
 	tb.Helper()
 
-	var databaseURLBuilder strings.Builder
-
-	databasePath := filepath.Join(sqliteTestDir(), schema+".sqlite3")
-	if driverName == "turso" {
-		databaseURLBuilder.WriteString(databasePath)
-	} else {
-		databaseURLBuilder.WriteString("file:" + databasePath)
-	}
-
-	// This innocuous line turns out to be quite important at the tail.
-	//
-	// When running the test suite via SQLite, most of the time everything goes
-	// well and we get no problems. But sometimes, especially when using `-race`
-	// or at higher iteration counts, SQLite will arbitrarily return the error
-	// "database is locked (5) (SQLITE_BUSY)". This is a death sentence because
-	// SQLite provides no tooling for figuring out _what_ is locking the
-	// database, so any further tests using TestSchema that try to reuse that
-	// schema will fail on the same error.
-	//
-	// I tried a number of techniques to fix this include doing a post-flight
-	// check on schema health before checking a schema back into the TestSchema
-	// pool, and while that also semed to the trick, a simpler alternative is to
-	// make sure that SQLite is doing its journaling via WAL:
-	//
-	// https://sqlite.org/pragma.html#pragma_journal_mode
-	// https://sqlite.org/wal.html
-	//
-	// There's a lot of potential reading to do on the subject of WAL, but the
-	// short answer is that it unlocks more concurrency, and it's faster anyway.
-	//
-	// My results in using WAL to decrease the prevalance of "database is
-	// locked" problems also seems to be mirrored by other peoples' findings:
-	//
-	// https://til.simonwillison.net/sqlite/enabling-wal-mode
-	//
-	// I write all this because this line is a little dangerous. Removing it
-	// will probably still allow a basic test run to pass so it might seem okay,
-	// but actually it opens the door to intermittency hell.
-	//
-	// Turso ignores `_pragma` so we don't bother passing it. Turso has better
-	// defaults and WAL is enabled out of the box.
-	if driverName != "turso" {
-		databaseURLBuilder.WriteString("?_pragma=journal_mode(WAL)")
-	}
-
-	dbPool, err := sql.Open(driverName, databaseURLBuilder.String())
+	// Keep file-backed WAL databases for locking, rollback, and persistence
+	// across pool opens. These disposable fixtures don't need power-loss
+	// durability. Syncing each commit and checkpoint can stall the whole
+	// suite on slow CI disks.
+	dir, err := testutil.SQLiteTestDir()
 	require.NoError(tb, err)
+	dsn := filepath.Join(dir, schema+".sqlite3")
+	if driverName != "turso" {
+		// libSQL delegates file URLs to the registered SQLite driver. Apply
+		// both pragmas on every connection, including after cancellation.
+		// ModernC sorts _pragma values, then applies _journal_mode.
+		// Disable sync before the initial switch to WAL, which also writes.
+		fileURL := url.URL{Path: filepath.ToSlash(dsn), RawQuery: "_pragma=synchronous(OFF)&_journal_mode=WAL", Scheme: "file"}
+		dsn = fileURL.String()
+	}
+
+	dbPool, err := sql.Open(driverName, dsn)
+	require.NoError(tb, err)
+	if driverName == "turso" {
+		// Turso ignores DSN pragmas. Use the registered driver so this
+		// package doesn't need to import the native Turso bindings.
+		connector := &tursoTestConnector{driver: dbPool.Driver(), dsn: dsn}
+		require.NoError(tb, dbPool.Close())
+		dbPool = sql.OpenDB(connector)
+	}
 	tb.Cleanup(func() { require.NoError(tb, dbPool.Close()) })
 
 	// River does enough concurrent work that given multiple active SQLite
@@ -206,6 +173,32 @@ func dbPoolSQLite(ctx context.Context, tb testing.TB, schema, driverName string)
 
 	return dbPool
 }
+
+// Turso can discard a connection after a canceled BEGIN. Apply the fixture
+// setting to each replacement before database/sql can hand it to a test.
+type tursoTestConnector struct {
+	driver driver.Driver
+	dsn    string
+}
+
+func (c *tursoTestConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.driver.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	exec, ok := conn.(driver.ExecerContext)
+	if !ok {
+		_ = conn.Close()
+		return nil, errors.New("test connection for Turso does not support ExecContext")
+	}
+	if _, err := exec.ExecContext(ctx, "PRAGMA synchronous = OFF", nil); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (c *tursoTestConnector) Driver() driver.Driver { return c.driver }
 
 // Logger returns a logger suitable for use in tests.
 //

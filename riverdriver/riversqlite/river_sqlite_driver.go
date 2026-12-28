@@ -30,13 +30,10 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/riverqueue/river/riverdriver"
@@ -47,6 +44,7 @@ import (
 	"github.com/riverqueue/river/rivershared/util/randutil"
 	"github.com/riverqueue/river/rivershared/util/savepointutil"
 	"github.com/riverqueue/river/rivershared/util/sliceutil"
+	"github.com/riverqueue/river/rivershared/util/testutil"
 	"github.com/riverqueue/river/rivertype"
 )
 
@@ -1405,19 +1403,14 @@ var possibleExtensions = []string{ //nolint:gochecknoglobals
 	"sqlite3-wal",
 }
 
-// Gets an SQLite test directory at project root so it's invariant of which
-// package tests are being run in.
-var sqliteTestDir = sync.OnceValue(func() string { //nolint:gochecknoglobals
-	var (
-		_, filename, _, _ = runtime.Caller(0)
-		rootDir           = path.Join(path.Dir(filename), "..", "..")
-	)
-	return path.Join(rootDir, "sqlite")
-})
-
 func (e *Executor) SchemaDrop(ctx context.Context, params *riverdriver.SchemaDropParams) error {
+	dir, err := testutil.SQLiteTestDir()
+	if err != nil {
+		return err
+	}
+
 	for _, possibleExtension := range possibleExtensions {
-		if err := os.Remove(fmt.Sprintf("%s/%s.%s", sqliteTestDir(), params.Schema, possibleExtension)); !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(dir, params.Schema+"."+possibleExtension)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
@@ -1426,11 +1419,12 @@ func (e *Executor) SchemaDrop(ctx context.Context, params *riverdriver.SchemaDro
 }
 
 func (e *Executor) SchemaGetExpired(ctx context.Context, params *riverdriver.SchemaGetExpiredParams) ([]string, error) {
-	if err := os.MkdirAll(sqliteTestDir(), 0o700); err != nil {
+	dir, err := testutil.SQLiteTestDir()
+	if err != nil {
 		return nil, err
 	}
 
-	schemaEntries, err := os.ReadDir(sqliteTestDir())
+	schemaEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}

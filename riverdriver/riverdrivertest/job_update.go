@@ -87,6 +87,7 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 			t.Run(fmt.Sprintf("CancelsJobIn%sState", strings.ToUpper(string(startingState[0]))+string(startingState)[1:]), func(t *testing.T) {
 				t.Parallel()
 
+				before := time.Now()
 				exec, _ := setup(ctx, t)
 
 				now := time.Now().UTC()
@@ -107,7 +108,7 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 				require.NotNil(t, jobAfter)
 
 				require.Equal(t, rivertype.JobStateCancelled, jobAfter.State)
-				require.WithinDuration(t, time.Now(), *jobAfter.FinalizedAt, 2*time.Second)
+				requireDatabaseTime(t, before, *jobAfter.FinalizedAt)
 				require.JSONEq(t, fmt.Sprintf(`{"cancel_attempted_at":%q}`, nowStr), string(jobAfter.Metadata))
 			})
 		}
@@ -1392,6 +1393,7 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 				t.Run(test.name, func(t *testing.T) {
 					t.Parallel()
 
+					before := time.Now()
 					exec, _ := setup(ctx, t)
 
 					now := time.Now().UTC()
@@ -1406,7 +1408,7 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 					jobAfter := jobsAfter[0]
 					require.Equal(t, rivertype.JobStateCancelled, jobAfter.State)
 					require.NotNil(t, jobAfter.FinalizedAt)
-					require.WithinDuration(t, time.Now().UTC(), *jobAfter.FinalizedAt, 2*time.Second)
+					requireDatabaseTime(t, before, *jobAfter.FinalizedAt)
 					require.WithinDuration(t, job.ScheduledAt, jobAfter.ScheduledAt, time.Microsecond)
 
 					require.Len(t, jobAfter.Errors, 1)

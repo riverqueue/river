@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -119,6 +120,18 @@ type TestingTB interface {
 	Log(args ...any)
 	Logf(format string, args ...any)
 	Name() string
+}
+
+var sqliteTestDir = sync.OnceValues(func() (string, error) { //nolint:gochecknoglobals
+	return os.MkdirTemp("", "river-sqlite-*")
+})
+
+// SQLiteTestDir is shared by the SQLite test pools and the driver's schema
+// helpers. Each test process needs its own directory because schema names
+// have second precision and startup cleanup removes older schemas. TestMain
+// removes the directory after all pools have closed.
+func SQLiteTestDir() (string, error) {
+	return sqliteTestDir()
 }
 
 // WaitTimeout returns a duration broadly appropriate for waiting on an expected
