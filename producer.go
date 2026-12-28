@@ -317,6 +317,12 @@ func (p *producer) Stop() {
 // jobs. When workCtx is cancelled, any in-progress jobs will have their
 // contexts cancelled too.
 func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
+	return p.startWorkContext(fetchCtx, workCtx, true)
+}
+
+// Normal startup can encounter a closed connection during a concurrent
+// stop. A dynamic addition must report it if the client is still running.
+func (p *producer) startWorkContext(fetchCtx, workCtx context.Context, tolerateClosedConn bool) error {
 	fetchCtx, shouldStart, started, stopped := p.StartInit(fetchCtx)
 	if !shouldStart {
 		return nil
@@ -333,8 +339,16 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 		slices.Sort(p.fetchKind)
 	}
 
-	isExpectedShutdownError := func(err error) bool {
-		return errors.Is(err, startstop.ErrStop) || strings.HasSuffix(err.Error(), "conn closed") || fetchCtx.Err() != nil
+	// A concurrent stop leaves the queue registered for the next start.
+	// A connection error alone doesn't mean the client is stopping.
+	startFailed := func(err error) error {
+		stopped()
+		closedDuringStartup := tolerateClosedConn && strings.HasSuffix(err.Error(), "conn closed")
+		if fetchCtx.Err() == nil && !closedDuringStartup {
+			p.Logger.ErrorContext(fetchCtx, p.Name+": Error starting producer", "queue", p.config.Queue, "err", err)
+			return err
+		}
+		return nil
 	}
 
 	fetchedQueue, err := timeoututil.WithTimeoutV(fetchCtx, 10*time.Second, p.Name+".StartWorkContext", func(ctx context.Context) (*rivertype.Queue, error) {
@@ -347,12 +361,7 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 		})
 	})
 	if err != nil {
-		stopped()
-		if isExpectedShutdownError(err) {
-			return nil
-		}
-		p.Logger.ErrorContext(fetchCtx, p.Name+": Error fetching initial queue settings", slog.String("err", err.Error()))
-		return err
+		return startFailed(err)
 	}
 
 	initiallyPaused := fetchedQueue != nil && (fetchedQueue.PausedAt != nil)
@@ -369,32 +378,13 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 	p.paused = initiallyPaused
 	p.queueMetadata = initialMetadata
 
-	id := p.id.Load()
-	id, p.state, err = p.pilot.ProducerInit(fetchCtx, p.exec, &riverpilot.ProducerInitParams{
-		ClientID:   p.config.ClientID,
-		ProducerID: id,
-		Queue:      p.config.Queue,
-		Schema:     p.config.Schema,
-	})
-	if err != nil {
-		stopped()
-		if isExpectedShutdownError(err) {
-			return nil
-		}
-		p.Logger.ErrorContext(fetchCtx, p.Name+": Error initializing producer state", slog.String("err", err.Error()))
-		return err
-	}
-	p.id.Store(id)
-
-	p.fetchLimiter = chanutil.NewDebouncedChan(fetchCtx, p.config.FetchCooldown, true)
+	fetchLimiter := chanutil.NewDebouncedChan(fetchCtx, p.config.FetchCooldown, true)
 
 	var (
 		controlSub *notifier.Subscription
 		insertSub  *notifier.Subscription
 	)
 	if p.config.Notifier != nil {
-		var err error
-
 		handleInsertNotification := func(topic notifier.NotificationTopic, payload string) {
 			var decoded insertPayload
 			if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
@@ -405,26 +395,44 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 				return
 			}
 			p.Logger.DebugContext(workCtx, p.Name+": Received insert notification", slog.String("queue", decoded.Queue))
-			p.fetchLimiter.Call()
+			fetchLimiter.Call()
 		}
 		insertSub, err = p.config.Notifier.Listen(fetchCtx, notifier.NotificationTopicInsert, handleInsertNotification)
 		if err != nil {
-			stopped()
-			if strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled) {
-				return nil
-			}
-			return err
+			return startFailed(err)
 		}
 
 		controlSub, err = p.config.Notifier.Listen(fetchCtx, notifier.NotificationTopicControl, p.handleControlNotification(workCtx))
 		if err != nil {
-			stopped()
-			if strings.HasSuffix(err.Error(), "conn closed") || errors.Is(err, context.Canceled) {
-				return nil
-			}
-			return err
+			insertSub.Unlisten(fetchCtx)
+			return startFailed(err)
 		}
 	}
+
+	unlisten := func() {
+		if controlSub != nil {
+			controlSub.Unlisten(fetchCtx)
+		}
+		if insertSub != nil {
+			insertSub.Unlisten(fetchCtx)
+		}
+	}
+
+	// Initialize the pilot last so a failed subscription never leaves
+	// a producer registered without a run loop to shut it down.
+	id := p.id.Load()
+	id, p.state, err = p.pilot.ProducerInit(fetchCtx, p.exec, &riverpilot.ProducerInitParams{
+		ClientID:   p.config.ClientID,
+		ProducerID: id,
+		Queue:      p.config.Queue,
+		Schema:     p.config.Schema,
+	})
+	if err != nil {
+		unlisten()
+		return startFailed(err)
+	}
+	p.id.Store(id)
+	p.fetchLimiter = fetchLimiter
 
 	go func() {
 		started()
@@ -435,13 +443,7 @@ func (p *producer) StartWorkContext(fetchCtx, workCtx context.Context) error {
 			p.Logger.DebugContext(fetchCtx, p.Name+": Run loop stopped", slog.String("queue", p.config.Queue), slog.Uint64("num_completed_jobs", p.numJobsRan.Load()))
 		}()
 
-		if insertSub != nil {
-			defer insertSub.Unlisten(fetchCtx)
-		}
-
-		if controlSub != nil {
-			defer controlSub.Unlisten(fetchCtx)
-		}
+		defer unlisten()
 
 		var subroutineWG sync.WaitGroup
 		subroutineCtx, cancelSubroutines := context.WithCancelCause(context.WithoutCancel(fetchCtx))
@@ -575,12 +577,16 @@ func (p *producer) handleControlNotification(workCtx context.Context) func(notif
 }
 
 func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
-	// Prime the fetchLimiter so we can make an initial fetch without waiting for
-	// an insert notification or a fetch poll.
-	p.fetchLimiter.Call()
-
+	var fetchC <-chan struct{}
 	fetchResultCh := make(chan producerFetchResult)
 	for {
+		// Apply controls buffered during startup before the first fetch. A
+		// ready limiter could otherwise win the select ahead of a pause.
+		if fetchC == nil && len(p.queueControlCh) == 0 {
+			fetchC = p.fetchLimiter.C()
+			p.fetchLimiter.Call()
+		}
+
 		select {
 		case <-fetchCtx.Done():
 			return
@@ -630,7 +636,7 @@ func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
 			}
 		case jobID := <-p.cancelCh:
 			p.maybeCancelJob(workCtx, jobID)
-		case <-p.fetchLimiter.C():
+		case <-fetchC:
 			// The limiter can win the select even when shutdown is ready.
 			// Once dispatched, a fetch intentionally runs to completion.
 			if fetchCtx.Err() != nil {

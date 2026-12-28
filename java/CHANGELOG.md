@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve the previous queue configuration if a heartbeat fails during `addQueue` or `removeQueue`, so the operation can be retried. [PR #1637](https://github.com/riverqueue/river/pull/1637).
+
 ## [0.4.1] - 2026-11-09
 
 ### Fixed

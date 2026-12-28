@@ -2,6 +2,7 @@ package river
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
+	"github.com/riverqueue/river/internal/notifier"
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
@@ -21,6 +23,23 @@ import (
 	"github.com/riverqueue/river/rivertype"
 )
 
+type failingControlListener struct {
+	riverdriver.Listener
+
+	controlErr    error
+	insertListens int
+}
+
+func (l *failingControlListener) Listen(ctx context.Context, topic string) error {
+	if topic == string(notifier.NotificationTopicControl) && l.controlErr != nil {
+		return l.controlErr
+	}
+	if topic == string(notifier.NotificationTopicInsert) {
+		l.insertListens++
+	}
+	return l.Listener.Listen(ctx, topic)
+}
+
 type pilotSpy struct {
 	riverpilot.StandardPilot
 
@@ -31,6 +50,8 @@ type pilotSpy struct {
 	jobInsertManyCalls            atomic.Int64
 	jobRetryCalls                 atomic.Int64
 	pilotInitCalls                atomic.Int64
+	producerInitContinue          <-chan struct{}
+	producerInitErr               error
 
 	testSignals pilotSpyTestSignals
 }
@@ -124,6 +145,16 @@ func (p *pilotSpy) PilotInit(archetype *baseservice.Archetype, params *riverpilo
 
 func (p *pilotSpy) ProducerInit(ctx context.Context, exec riverdriver.Executor, params *riverpilot.ProducerInitParams) (int64, riverpilot.ProducerState, error) {
 	p.testSignals.ProducerInit.Signal(struct{}{})
+	if p.producerInitContinue != nil {
+		select {
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		case <-p.producerInitContinue:
+		}
+	}
+	if p.producerInitErr != nil {
+		return 0, nil, p.producerInitErr
+	}
 	return p.StandardPilot.ProducerInit(ctx, exec, params)
 }
 
@@ -448,5 +479,108 @@ func Test_Client_PilotUsage(t *testing.T) {
 		stopClient()
 
 		pilot.testSignals.ProducerShutdown.WaitOrTimeout()
+	})
+
+	t.Run("QueueAddHandlesPauseDuringProducerInit", func(t *testing.T) {
+		t.Parallel()
+
+		client, pilot := setup(t, func(config *Config) {
+			config.FetchPollInterval = time.Hour
+			config.queuePollInterval = time.Hour
+		})
+		client.driver = NewDriverWithoutListenNotify(riversharedtest.DBPool(ctx, t))
+		// Only the dynamically added queue should signal initialization or fetches.
+		require.NoError(t, client.Queues().Remove(ctx, QueueDefault))
+		startClient(ctx, t, client)
+
+		paused, unsubscribe := client.Subscribe(EventKindQueuePaused)
+		defer unsubscribe()
+
+		resumeInit := make(chan struct{})
+		pilot.producerInitContinue = resumeInit
+		var added testsignal.TestSignal[error]
+		added.Init(t)
+		go func() {
+			added.Signal(client.Queues().Add("dynamic_queue", QueueConfig{MaxWorkers: 1}))
+		}()
+
+		// The initial settings read has completed, but startup hasn't.
+		pilot.testSignals.ProducerInit.WaitOrTimeout()
+		err := client.QueuePause(ctx, "dynamic_queue", nil)
+		close(resumeInit)
+		require.NoError(t, err)
+		require.NoError(t, added.WaitOrTimeout())
+		require.Equal(t, "dynamic_queue", riversharedtest.WaitOrTimeout(t, paused).Queue.Name)
+		pilot.testSignals.JobGetAvailable.RequireEmpty()
+
+		require.NoError(t, client.QueueResume(ctx, "dynamic_queue", nil))
+		pilot.testSignals.JobGetAvailable.WaitOrTimeout()
+	})
+
+	t.Run("QueueAddReleasesPartialSubscription", func(t *testing.T) {
+		t.Parallel()
+
+		client, pilot := setup(t, nil)
+		startClient(ctx, t, client)
+
+		// Use a fresh notifier so the existing queue's subscriptions don't
+		// prevent Listen from reaching the driver.
+		listener := &failingControlListener{
+			Listener:   client.Driver().GetListener(&riverdriver.GetListenenerParams{Schema: client.config.Schema}),
+			controlErr: errors.New("control subscription failed"),
+		}
+		client.notifier = notifier.New(&client.baseService.Archetype, listener)
+		pilot.testSignals.ProducerInit.WaitOrTimeout() // default queue
+
+		err := client.Queues().Add("dynamic_queue", QueueConfig{MaxWorkers: 1})
+		require.ErrorIs(t, err, listener.controlErr)
+		pilot.testSignals.ProducerInit.RequireEmpty()
+		pilot.testSignals.ProducerShutdown.RequireEmpty()
+
+		// Fail the next step as well. Both subscriptions must be released.
+		listener.controlErr = nil
+		pilot.producerInitErr = errors.New("startup failed")
+		require.ErrorIs(t, client.Queues().Add("dynamic_queue", QueueConfig{MaxWorkers: 1}), pilot.producerInitErr)
+		pilot.testSignals.ProducerShutdown.RequireEmpty()
+
+		pilot.producerInitErr = nil
+		require.NoError(t, client.Queues().Add("dynamic_queue", QueueConfig{MaxWorkers: 1}))
+		require.Equal(t, 3, listener.insertListens)
+	})
+
+	t.Run("QueueAddWhileStoppingRegistersForRestart", func(t *testing.T) {
+		t.Parallel()
+
+		client, pilot := setup(t, nil)
+		require.NoError(t, client.Queues().Remove(ctx, QueueDefault))
+		startClient(ctx, t, client)
+
+		pilot.producerInitContinue = make(chan struct{})
+		var added testsignal.TestSignal[error]
+		added.Init(t)
+		go func() {
+			added.Signal(client.Queues().Add("dynamic_queue", QueueConfig{MaxWorkers: 1}))
+		}()
+		pilot.testSignals.ProducerInit.WaitOrTimeout()
+		require.NoError(t, client.Stop(ctx))
+		require.NoError(t, added.WaitOrTimeout())
+
+		pilot.producerInitContinue = nil
+		require.NoError(t, client.Start(ctx))
+		pilot.testSignals.JobGetAvailable.WaitOrTimeout()
+	})
+
+	t.Run("QueueAddWithConnectionErrorCanRetry", func(t *testing.T) {
+		t.Parallel()
+
+		client, pilot := setup(t, nil)
+		startClient(ctx, t, client)
+
+		pilot.producerInitErr = errors.New("conn closed")
+		require.ErrorIs(t, client.Queues().Add("dynamic_queue", QueueConfig{MaxWorkers: 1}), pilot.producerInitErr)
+		pilot.testSignals.ProducerShutdown.RequireEmpty()
+
+		pilot.producerInitErr = nil
+		require.NoError(t, client.Queues().Add("dynamic_queue", QueueConfig{MaxWorkers: 1}))
 	})
 }
