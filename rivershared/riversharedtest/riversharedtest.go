@@ -8,10 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,16 +99,6 @@ func DBPoolClone(ctx context.Context, tb testing.TB) *pgxpool.Pool {
 	return dbPool
 }
 
-// Gets an SQLite test directory at project root so it's invariant of which
-// package tests are being run in.
-var sqliteTestDir = sync.OnceValue(func() string { //nolint:gochecknoglobals
-	var (
-		_, filename, _, _ = runtime.Caller(0)
-		rootDir           = path.Join(path.Dir(filename), "..", "..")
-	)
-	return path.Join(rootDir, "sqlite")
-})
-
 // DBPoolLibSQL gets a database pool appropriate for use with libSQL (a SQLite
 // fork) in testing.
 func DBPoolLibSQL(ctx context.Context, tb testing.TB, schema string) *sql.DB {
@@ -134,55 +121,25 @@ func DBPoolTurso(ctx context.Context, tb testing.TB, schema string) *sql.DB {
 	return dbPoolSQLite(ctx, tb, schema, "turso")
 }
 
-func dbPoolSQLite(ctx context.Context, tb testing.TB, schema, driverName string) *sql.DB { //nolint:unparam
+func dbPoolSQLite(ctx context.Context, tb testing.TB, schema, driverName string) *sql.DB {
 	tb.Helper()
 
-	var databaseURLBuilder strings.Builder
-
-	databasePath := filepath.Join(sqliteTestDir(), schema+".sqlite3")
-	if driverName == "turso" {
-		databaseURLBuilder.WriteString(databasePath)
-	} else {
-		databaseURLBuilder.WriteString("file:" + databasePath)
-	}
-
-	// This innocuous line turns out to be quite important at the tail.
-	//
-	// When running the test suite via SQLite, most of the time everything goes
-	// well and we get no problems. But sometimes, especially when using `-race`
-	// or at higher iteration counts, SQLite will arbitrarily return the error
-	// "database is locked (5) (SQLITE_BUSY)". This is a death sentence because
-	// SQLite provides no tooling for figuring out _what_ is locking the
-	// database, so any further tests using TestSchema that try to reuse that
-	// schema will fail on the same error.
-	//
-	// I tried a number of techniques to fix this include doing a post-flight
-	// check on schema health before checking a schema back into the TestSchema
-	// pool, and while that also semed to the trick, a simpler alternative is to
-	// make sure that SQLite is doing its journaling via WAL:
-	//
-	// https://sqlite.org/pragma.html#pragma_journal_mode
-	// https://sqlite.org/wal.html
-	//
-	// There's a lot of potential reading to do on the subject of WAL, but the
-	// short answer is that it unlocks more concurrency, and it's faster anyway.
-	//
-	// My results in using WAL to decrease the prevalance of "database is
-	// locked" problems also seems to be mirrored by other peoples' findings:
-	//
-	// https://til.simonwillison.net/sqlite/enabling-wal-mode
-	//
-	// I write all this because this line is a little dangerous. Removing it
-	// will probably still allow a basic test run to pass so it might seem okay,
-	// but actually it opens the door to intermittency hell.
-	//
-	// Turso ignores `_pragma` so we don't bother passing it. Turso has better
-	// defaults and WAL is enabled out of the box.
+	// Keep file-backed WAL databases for locking, rollback, and persistence
+	// across pool opens. These disposable fixtures don't need power-loss
+	// durability. Syncing each commit and checkpoint can stall the whole
+	// suite on slow CI disks.
+	dir, err := testutil.SQLiteTestDir()
+	require.NoError(tb, err)
+	dsn := filepath.Join(dir, schema+".sqlite3")
 	if driverName != "turso" {
-		databaseURLBuilder.WriteString("?_pragma=journal_mode(WAL)")
+		// libSQL delegates file URLs to the registered SQLite driver. Apply
+		// both pragmas on every connection, including after cancellation.
+		// ModernC sorts _pragma values, then applies _journal_mode.
+		// Disable sync before the initial switch to WAL, which also writes.
+		dsn = "file:" + dsn + "?_pragma=synchronous(OFF)&_journal_mode=WAL"
 	}
 
-	dbPool, err := sql.Open(driverName, databaseURLBuilder.String())
+	dbPool, err := sql.Open(driverName, dsn)
 	require.NoError(tb, err)
 	tb.Cleanup(func() { require.NoError(tb, dbPool.Close()) })
 
@@ -203,6 +160,12 @@ func dbPoolSQLite(ctx context.Context, tb testing.TB, schema, driverName string)
 	// found that we still run into `SQLITE_BUSY` errors with that at higher
 	// iteration counts like `-run TestClientWithDriverRiverSQLite -count 100`.
 	dbPool.SetMaxOpenConns(1)
+
+	// Turso uses WAL by default but ignores _pragma in the DSN.
+	if driverName == "turso" {
+		_, err := dbPool.ExecContext(ctx, "PRAGMA synchronous = OFF")
+		require.NoError(tb, err)
+	}
 
 	return dbPool
 }

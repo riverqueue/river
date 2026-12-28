@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -13,6 +14,16 @@ import (
 	"github.com/riverqueue/river/rivershared/util/slogutil"
 	"github.com/riverqueue/river/rivershared/util/testutil"
 )
+
+func TestMain(m *testing.M) {
+	dir, err := testutil.SQLiteTestDir()
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+
+	m.Run()
+}
 
 // initTestConfig initializes properties on a given River config with defaults
 // suitable for example tests, including an isolated test schema and

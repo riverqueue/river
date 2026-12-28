@@ -37,7 +37,7 @@ func (w *SortWorker) Work(ctx context.Context, job *river.Job[SortArgs]) error {
 }
 
 // Example_sqlite demonstrates use of River's SQLite driver.
-func Example_sqlite() { //nolint:dupl
+func Example_sqlite() {
 	ctx := context.Background()
 
 	dbPool, err := sql.Open("sqlite", ":memory:")

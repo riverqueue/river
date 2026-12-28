@@ -89,7 +89,9 @@ ifeq ($(TEST_DATABASE),postgres)
     legacy_driver_test_flags += -skip '$(sqlite_test_pattern)'
 else ifeq ($(TEST_DATABASE),sqlite)
     test_submodules := $(filter %/riverdriver/riverdrivertest %/riverdriver/riversqlite,$(submodules))
-    driver_test_flags := -run '$(sqlite_test_pattern)'
+    # Let independent databases overlap real polling and retry intervals
+    # even on small runners. Leave Postgres connection limits unaffected.
+    driver_test_flags := -run '$(sqlite_test_pattern)' -parallel 16
     legacy_driver_test_flags := -run '$(sqlite_test_pattern)/WithTx$$'
 else ifneq ($(TEST_DATABASE),all)
     $(error TEST_DATABASE must be all, postgres, or sqlite)

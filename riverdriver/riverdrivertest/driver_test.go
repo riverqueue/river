@@ -25,6 +25,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/riverdriver/riversqlite"
 	"github.com/riverqueue/river/rivershared/riversharedtest"
+	"github.com/riverqueue/river/rivershared/util/randutil"
 	"github.com/riverqueue/river/rivershared/util/urlutil"
 	"github.com/riverqueue/river/rivertype"
 )
@@ -182,147 +183,140 @@ func dbPoolWithExecMode(ctx context.Context, t *testing.T, mode pgx.QueryExecMod
 	return dbPool
 }
 
-func TestDriverRiverLiteLibSQL(t *testing.T) { //nolint:dupl
+// TestSchema keys idle files by the ProcurePool function's code pointer.
+// Keep a distinct closure for each driver so Turso never opens another
+// driver's database. Bind cleanup to the subtest that checks out the file.
+type sqliteProcurePool = func(context.Context, string) (any, string)
+
+func TestDriverRiverLiteLibSQL(t *testing.T) {
 	t.Parallel()
 
-	var (
-		ctx         = context.Background()
-		procurePool = func(ctx context.Context, schema string) (any, string) {
-			return riversharedtest.DBPoolLibSQL(ctx, t, schema), "" // could also be `main` instead of empty string
+	exerciseSQLite(t, func(t *testing.T) sqliteProcurePool {
+		t.Helper()
+
+		return func(ctx context.Context, schema string) (any, string) {
+			return riversharedtest.DBPoolLibSQL(ctx, t, schema), ""
 		}
-	)
-
-	riverdrivertest.Exercise(ctx, t,
-		func(ctx context.Context, t *testing.T, opts *riverdbtest.TestSchemaOpts) (riverdriver.Driver[*sql.Tx], string) {
-			t.Helper()
-
-			if opts == nil {
-				opts = &riverdbtest.TestSchemaOpts{}
-			}
-			opts.ProcurePool = procurePool
-
-			var (
-				// Driver will have its pool set by TestSchema.
-				driver = riversqlite.New(nil)
-				schema = riverdbtest.TestSchema(ctx, t, driver, opts)
-			)
-			return driver, schema
-		},
-		func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[*sql.Tx]) {
-			t.Helper()
-
-			// Driver will have its pool set by TestSchema.
-			driver := riversqlite.New(nil)
-
-			tx, _ := riverdbtest.TestTx(ctx, t, driver, &riverdbtest.TestTxOpts{
-				// Unfortunately, the normal test transaction schema sharing has
-				// to be disabled for SQLite. When enabled, there's too much
-				// contention on the shared test databases and operations fail
-				// with `database is locked (5) (SQLITE_BUSY)`, which is a
-				// common concurrency error in SQLite whose recommended
-				// remediation is a backoff and retry. I tried various
-				// techniques like journal_mode=WAL, but it didn't seem to help
-				// enough. SQLite databases are just local files anyway, and
-				// test transactions can still reuse schemas freed by other
-				// tests through TestSchema, so this should be okay performance
-				// wise.
-				DisableSchemaSharing: true,
-
-				ProcurePool: procurePool,
-			})
-			return driver.UnwrapExecutor(tx), driver
-		})
+	})
 }
 
-func TestDriverRiverSQLiteModernC(t *testing.T) { //nolint:dupl
+func TestDriverRiverSQLiteModernC(t *testing.T) {
 	t.Parallel()
 
-	var (
-		ctx         = context.Background()
-		procurePool = func(ctx context.Context, schema string) (any, string) {
-			return riversharedtest.DBPoolSQLite(ctx, t, schema), "" // could also be `main` instead of empty string
+	exerciseSQLite(t, func(t *testing.T) sqliteProcurePool {
+		t.Helper()
+
+		return func(ctx context.Context, schema string) (any, string) {
+			return riversharedtest.DBPoolSQLite(ctx, t, schema), ""
 		}
-	)
-
-	riverdrivertest.Exercise(ctx, t,
-		func(ctx context.Context, t *testing.T, opts *riverdbtest.TestSchemaOpts) (riverdriver.Driver[*sql.Tx], string) {
-			t.Helper()
-
-			if opts == nil {
-				opts = &riverdbtest.TestSchemaOpts{}
-			}
-			opts.ProcurePool = procurePool
-
-			var (
-				// Driver will have its pool set by TestSchema.
-				driver = riversqlite.New(nil)
-				schema = riverdbtest.TestSchema(ctx, t, driver, opts)
-			)
-			return driver, schema
-		},
-		func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[*sql.Tx]) {
-			t.Helper()
-
-			// Driver will have its pool set by TestSchema.
-			driver := riversqlite.New(nil)
-
-			tx, _ := riverdbtest.TestTx(ctx, t, driver, &riverdbtest.TestTxOpts{
-				// Unfortunately, the normal test transaction schema sharing has
-				// to be disabled for SQLite. When enabled, there's too much
-				// contention on the shared test databases and operations fail
-				// with `database is locked (5) (SQLITE_BUSY)`, which is a
-				// common concurrency error in SQLite whose recommended
-				// remediation is a backoff and retry. I tried various
-				// techniques like journal_mode=WAL, but it didn't seem to help
-				// enough. SQLite databases are just local files anyway, and
-				// test transactions can still reuse schemas freed by other
-				// tests through TestSchema, so this should be okay performance
-				// wise.
-				DisableSchemaSharing: true,
-
-				ProcurePool: procurePool,
-			})
-			return driver.UnwrapExecutor(tx), driver
-		})
+	})
 }
 
 func TestDriverRiverTurso(t *testing.T) {
 	t.Parallel()
 
-	var (
-		ctx         = context.Background()
-		procurePool = func(ctx context.Context, schema string) (any, string) {
-			return riversharedtest.DBPoolTurso(ctx, t, schema), "" // could also be `main` instead of empty string
-		}
-	)
+	exerciseSQLite(t, func(t *testing.T) sqliteProcurePool {
+		t.Helper()
 
-	riverdrivertest.Exercise(ctx, t,
+		return func(ctx context.Context, schema string) (any, string) {
+			return riversharedtest.DBPoolTurso(ctx, t, schema), ""
+		}
+	})
+}
+
+func exerciseSQLite(t *testing.T, procurePool func(*testing.T) sqliteProcurePool) {
+	t.Helper()
+
+	riverdrivertest.Exercise(context.Background(), t,
 		func(ctx context.Context, t *testing.T, opts *riverdbtest.TestSchemaOpts) (riverdriver.Driver[*sql.Tx], string) {
 			t.Helper()
 
 			if opts == nil {
 				opts = &riverdbtest.TestSchemaOpts{}
 			}
-			opts.ProcurePool = procurePool
+			opts.ProcurePool = procurePool(t)
 
-			var (
-				// Driver will have its pool set by TestSchema.
-				driver = riversqlite.New(nil)
-				schema = riverdbtest.TestSchema(ctx, t, driver, opts)
-			)
+			driver := riversqlite.New(nil)
+			schema := riverdbtest.TestSchema(ctx, t, driver, opts)
 			return driver, schema
 		},
 		func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[*sql.Tx]) {
 			t.Helper()
 
-			// Driver will have its pool set by TestSchema.
 			driver := riversqlite.New(nil)
 
+			// SQLite allows only one writer per file. Give each transaction
+			// exclusive use of a migrated file until rollback and pool close,
+			// then return it to TestSchema for the next test to reuse.
 			tx, _ := riverdbtest.TestTx(ctx, t, driver, &riverdbtest.TestTxOpts{
-				ProcurePool: procurePool,
+				DisableSchemaSharing: true,
+				ProcurePool:          procurePool(t),
 			})
 			return driver.UnwrapExecutor(tx), driver
 		})
+}
+
+func TestSQLiteTestPool(t *testing.T) {
+	t.Parallel()
+
+	for _, testCase := range []struct {
+		name     string
+		openFunc func(context.Context, testing.TB, string) *sql.DB
+	}{
+		{"LibSQL", riversharedtest.DBPoolLibSQL},
+		{"ModernC", riversharedtest.DBPoolSQLite},
+		{"Turso", riversharedtest.DBPoolTurso},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			schema := "fixture_" + randutil.Hex(8)
+			open := func() *sql.DB {
+				t.Helper()
+
+				pool := testCase.openFunc(ctx, t, schema)
+				require.Equal(t, 1, pool.Stats().MaxOpenConnections)
+				var journalMode string
+				require.NoError(t, pool.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode))
+				require.Equal(t, "wal", journalMode)
+				var synchronous int
+				require.NoError(t, pool.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous))
+				require.Zero(t, synchronous)
+				return pool
+			}
+
+			requireCommittedOnly := func() {
+				t.Helper()
+
+				reader := open()
+				var sum int
+				require.NoError(t, reader.QueryRowContext(ctx, "SELECT sum(value) FROM fixture").Scan(&sum))
+				require.Equal(t, 1, sum)
+				require.NoError(t, reader.Close())
+			}
+
+			pool := open()
+			_, err := pool.ExecContext(ctx, "CREATE TABLE fixture (value INTEGER)")
+			require.NoError(t, err)
+			_, err = pool.ExecContext(ctx, "INSERT INTO fixture VALUES (1)")
+			require.NoError(t, err)
+			tx, err := pool.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			_, err = tx.ExecContext(ctx, "INSERT INTO fixture VALUES (2)")
+			require.NoError(t, err)
+
+			// An independent WAL reader can see the committed row even
+			// while the writer holds the transaction open.
+			requireCommittedOnly()
+			require.NoError(t, tx.Rollback())
+			require.NoError(t, pool.Close())
+
+			// Schema reuse opens a fresh pool on the same file.
+			requireCommittedOnly()
+		})
+	}
 }
 
 func BenchmarkDriverRiverDatabaseSQLLibPQ(b *testing.B) {
