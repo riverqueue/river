@@ -408,6 +408,50 @@ describe("producer claim timing", () => {
 });
 
 describe("pilot producer sessions", () => {
+  it("checks a pause notified during producer startup before claiming", async () => {
+    const claim = vi.fn(() => Promise.resolve({ jobs: [] }));
+    const { client, driver } = setup(async ({ queue }) => {
+      if (queue.name !== "extra") return {};
+      driver.queues.set(queue.name, {
+        ...queue,
+        pausedAt: Temporal.Now.instant(),
+      });
+      await client.queues.pause("*");
+      return { claim };
+    });
+    const run = await client.start();
+    await run.addQueue("extra", { maxWorkers: 1 });
+    await waitUntil(() => run.diagnostics.queues.extra?.paused === true);
+    await run.stop();
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it("shuts the session down before waiting for a blocked heartbeat", async () => {
+    const release = deferred();
+    const started = deferred();
+    const shutdown = vi.fn();
+    const { client, driver } = setup(() => ({ shutdown }), {
+      client: { queueHeartbeatInterval: { milliseconds: 10 } },
+    });
+    const run = await client.start();
+    const upsert = driver.runtimeQueueUpsert.bind(driver);
+    Object.defineProperty(driver, "runtimeQueueUpsert", {
+      value: async (name: string, at: Temporal.Instant) => {
+        started.resolve(undefined);
+        await release.promise;
+        return upsert(name, at);
+      },
+    });
+    await started.promise;
+    const stopping = run.stop();
+    try {
+      await waitUntil(() => shutdown.mock.calls.length > 0);
+    } finally {
+      release.resolve(undefined);
+      await stopping;
+    }
+  });
+
   it("claims through the session and finishes each handed-off job once", async () => {
     const finished: JobRow[] = [];
     const claimed: JobRow[] = [];
@@ -976,8 +1020,10 @@ describe("pilot queue generations", () => {
 
   it("releases a queue whose producer failed to start, leaving the others running", async () => {
     let fail = true;
+    let failedSignal: AbortSignal | undefined;
     const { client, log } = setup((context) => {
       if (context.queue.name === "flaky" && fail) {
+        failedSignal = context.signal;
         return Promise.reject(new Error("producer failed to start"));
       }
       return {};
@@ -987,6 +1033,7 @@ describe("pilot queue generations", () => {
     await expect(run.addQueue("flaky", { maxWorkers: 1 })).rejects.toThrow(
       "producer failed to start"
     );
+    expect(failedSignal?.aborted).toBe(true);
     expect(Object.keys(run.diagnostics.queues)).toEqual(["default"]);
     fail = false;
     await run.addQueue("flaky", { maxWorkers: 1 });

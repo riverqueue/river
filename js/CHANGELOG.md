@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a slow or failing heartbeat delaying other queues' heartbeats and pause or resume updates. [PR #1642](https://github.com/riverqueue/river/pull/1642).
 - Fixed a producer claiming another batch after its queue was paused during the fetch cooldown. [PR #1639](https://github.com/riverqueue/river/pull/1639).
 
 ## [0.3.2] - 2026-11-09

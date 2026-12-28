@@ -35,7 +35,9 @@ For example, 50 workers whose handlers each run one query at a time need
 about 55 connections, not counting anything else the process does with the
 same pool. Watch pool wait time (`pool.waitingCount`) before raising
 `maxWorkers`; a starved pool slows claims and completions for every queue.
-Producer-only processes need no extra connections for River.
+Each queue polls its controls and writes its heartbeat independently. If
+heartbeat writes wait on database locks, they can occupy multiple connections
+at once. Producer-only processes need no extra connections for River.
 
 For PgBouncer transaction mode, ordinary queries may use the pooled endpoint,
 but session-scoped notifications and leadership need a direct or session-mode

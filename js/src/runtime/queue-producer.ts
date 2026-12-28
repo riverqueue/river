@@ -1,8 +1,7 @@
 /**
  * The queue producer: one claim loop per configured queue that fills free
  * worker capacity while respecting the fetch cooldown and poll interval, and
- * a control loop that heartbeats configured queues and applies persisted
- * pause and resume commands.
+ * independent heartbeat and control loops for each queue.
  *
  * Each queue runs as a generation, `starting → running → draining →
  * stopped`, which reserves the queue's name until it has fully stopped: a
@@ -14,6 +13,7 @@ import { ExtensionError, LifecycleError, ValidationError } from "../errors.js";
 import { validateQueueName } from "../identifiers.js";
 import {
   abortableDelay,
+  interruptibleDelay,
   LinkedAbortSignal,
   raceWithAbort,
   unrefTimeout,
@@ -35,7 +35,7 @@ import {
   copyQueueMetadataText,
   queueMetadataText,
 } from "../internal/queue-metadata-text.js";
-import { describeError, isPermanentRuntimeError } from "./failures.js";
+import { describeError } from "./failures.js";
 import { ClaimHandoffError, ProducerSession } from "./producer-session.js";
 import type {
   QueueRuntimeDiagnostics,
@@ -67,6 +67,9 @@ interface QueueRuntime {
   /** Aborts once the generation stops claiming. */
   readonly abort: AbortController;
   config: Required<QueueSettings>;
+  controlRevision: number;
+  controls: Promise<unknown>;
+  controlWake: AbortController;
   /** Settles once the generation drained and its session shut down. */
   drained: Promise<void> | undefined;
   /** Serializes claims and configuration changes. */
@@ -90,6 +93,7 @@ interface QueueRuntime {
   /** The removal of this generation, once one began. */
   removal: Promise<boolean> | undefined;
   session: ProducerSession | undefined;
+  readonly signal: AbortSignal;
   /** Settles once the generation started, or failed to. */
   readonly started: Promise<void>;
   state: "draining" | "running" | "starting" | "stopped";
@@ -107,7 +111,6 @@ export class QueueProducer {
   /** Every generation, from the start of its start to the end of its drain. */
   readonly #queues = new Map<string, QueueRuntime>();
   readonly #runner: AttemptRunner;
-  #wakeControl: (() => void) | null = null;
 
   constructor(
     context: RuntimeContext,
@@ -150,6 +153,8 @@ export class QueueProducer {
     const runtime = this.#queues.get(queue.name);
     if (runtime === undefined) return;
     runtime.paused = queue.pausedAt !== null;
+    // Discard a read that started before this local commit.
+    runtime.controlRevision++;
     runtime.wake?.();
   }
 
@@ -172,31 +177,16 @@ export class QueueProducer {
     );
   }
 
-  /** Reload one queue's persisted controls after a control notification. */
-  async refresh(name: string): Promise<void> {
-    const runtime = this.#queues.get(name);
-    if (runtime === undefined) return;
-    let queue: QueueRow | null;
-    try {
-      queue = await this.#context.driver.queueGet(name);
-    } catch (error: unknown) {
-      if (isPermanentRuntimeError(error)) throw error;
-      // The queue control poll applies the change on its next pass.
-      this.#context.logger.warn("River queue control refresh failed", {
-        error: describeError(error),
-        queue: name,
-      });
-      return;
+  /** Coalesce control notifications, including those arriving during a read. */
+  wakeControl(name?: string): void {
+    const wake = (runtime: QueueRuntime) => {
+      runtime.controlWake.abort();
+    };
+    if (name === undefined) this.#queues.forEach(wake);
+    else {
+      const runtime = this.#queues.get(name);
+      if (runtime !== undefined) wake(runtime);
     }
-    if (queue === null) return;
-    await this.#applyQueueControl(runtime, queue);
-  }
-
-  /** Reload every queue's persisted controls. */
-  async refreshAll(): Promise<void> {
-    await Promise.all(
-      [...this.#queues.keys()].map((name) => this.refresh(name))
-    );
   }
 
   /**
@@ -234,65 +224,6 @@ export class QueueProducer {
   }
 
   /**
-   * Poll persisted queue controls until the runtime stops claiming,
-   * refreshing each configured queue's heartbeat row on its interval.
-   */
-  async runControlLoop(): Promise<void> {
-    const signal = this.#context.claimSignal;
-    const upsert = this.#context.driver.runtimeQueueUpsert?.bind(
-      this.#context.driver
-    );
-    if (upsert === undefined) {
-      throw new LifecycleError(
-        "runtime backend cannot persist configured queue heartbeats"
-      );
-    }
-    let nextHeartbeatAt = 0;
-    let failures = 0;
-    try {
-      while (!signal.aborted) {
-        const nowMs = this.#context.now().epochMilliseconds;
-        const heartbeat = nowMs >= nextHeartbeatAt;
-        try {
-          for (const [name, runtime] of this.#queues) {
-            if (runtime.state !== "running") continue;
-            // A stop ends the wait for a connection during an outage. A read
-            // is simply abandoned; a heartbeat only stops waiting to start,
-            // so it never commits after the runtime stopped.
-            const queue = heartbeat
-              ? await upsert(name, this.#context.now(), { signal })
-              : await raceWithAbort(
-                  this.#context.driver.queueGet(name),
-                  signal
-                );
-            if (queue === null) continue;
-            await this.#applyQueueControl(runtime, queue);
-          }
-        } catch (error: unknown) {
-          // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
-          if (signal.aborted) return;
-          failures += 1;
-          await backOffAfterFailure(
-            this.#context,
-            "queue control poll",
-            error,
-            failures,
-            signal
-          );
-          continue;
-        }
-        failures = 0;
-        if (heartbeat) {
-          nextHeartbeatAt = nowMs + this.#heartbeatIntervalMs;
-        }
-        await this.#waitForQueueControl(signal);
-      }
-    } catch (error: unknown) {
-      if (!signal.aborted) throw error;
-    }
-  }
-
-  /**
    * Persist a queue, load its controls, start its producer session, and
    * start its claim loop. Claims begin only after the controls load, so a
    * paused queue never claims. The name is reserved from the start; a
@@ -312,9 +243,19 @@ export class QueueProducer {
       };
     });
     void started.catch(() => undefined);
+    const abort = new AbortController();
+    // Shared by this generation's claims, control polls and heartbeat. The
+    // link detaches when either the queue or the whole runtime stops.
+    const link = new LinkedAbortSignal([
+      this.#context.claimSignal,
+      abort.signal,
+    ]);
     const runtime: QueueRuntime = {
-      abort: new AbortController(),
+      abort,
       config: resolved.config,
+      controlRevision: 0,
+      controls: Promise.resolve(),
+      controlWake: new AbortController(),
       drained: undefined,
       gate: Promise.resolve(),
       lastClaimStartedAtMs: Number.NEGATIVE_INFINITY,
@@ -325,6 +266,7 @@ export class QueueProducer {
       queue: undefined,
       removal: undefined,
       session: undefined,
+      signal: link.signal,
       started,
       state: "starting",
       task: Promise.resolve(),
@@ -338,13 +280,28 @@ export class QueueProducer {
       runtime.paused = queue.pausedAt !== null;
       runtime.session = await this.#startSession(name, runtime, queue);
     } catch (error: unknown) {
+      abort.abort(error);
       runtime.state = "stopped";
       if (this.#queues.get(name) === runtime) this.#queues.delete(name);
       settle(error);
       throw error;
     }
     runtime.state = "running";
-    runtime.task = this.#context.guard(this.#queueLoop(name, runtime));
+    // The registration row can predate a pause notified during startup.
+    // Only that queue's first claim waits for a fresh read.
+    const firstRead =
+      runtime.controlWake.signal.aborted && !runtime.signal.aborted
+        ? Promise.withResolvers<undefined>()
+        : undefined;
+    runtime.controls = Promise.allSettled([
+      this.#context.guard(this.#controlLoop(name, runtime, firstRead?.resolve)),
+      this.#context.guard(this.#heartbeatLoop(name, runtime)),
+    ]);
+    runtime.task = this.#context.guard(
+      firstRead === undefined
+        ? this.#queueLoop(name, runtime)
+        : firstRead.promise.then(() => this.#queueLoop(name, runtime))
+    );
     this.#context.trackTask(runtime.task);
     runtime.session?.startReports();
     settle();
@@ -397,6 +354,7 @@ export class QueueProducer {
       runtime.offered = queue.metadata;
       runtime.offeredText = queueMetadataText(queue);
       runtime.queue = queue;
+      runtime.controlRevision++;
       runtime.paused = queue.pausedAt !== null;
     });
     runtime.wake?.();
@@ -417,15 +375,91 @@ export class QueueProducer {
     for (const runtime of this.#queues.values()) runtime.wake?.();
   }
 
-  /** Wake the queue control poll, if it is waiting. */
-  wakeControl(): void {
-    this.#wakeControl?.();
+  // A heartbeat can wait on a row lock while a plain read can still see
+  // committed controls. Each operation has its own timer and retry budget.
+  async #heartbeatLoop(name: string, { signal }: QueueRuntime): Promise<void> {
+    let failures = 0;
+    try {
+      while (!signal.aborted) {
+        // Registration already wrote the first heartbeat.
+        if (failures === 0)
+          await abortableDelay(this.#heartbeatIntervalMs, signal);
+        try {
+          // Abort connection acquisition, but await a started write.
+          await this.#writeHeartbeat(name, signal);
+          failures = 0;
+        } catch (error: unknown) {
+          signal.throwIfAborted();
+          await backOffAfterFailure(
+            this.#context,
+            "queue heartbeat",
+            error,
+            ++failures,
+            signal,
+            { queue: name }
+          );
+        }
+      }
+    } catch (error: unknown) {
+      if (!signal.aborted) throw error;
+    }
   }
 
-  async #applyQueueControl(
+  async #controlLoop(
+    name: string,
     runtime: QueueRuntime,
-    queue: QueueRow
+    onFirstRead?: (value: undefined) => void
   ): Promise<void> {
+    const { signal } = runtime;
+    let failures = 0;
+    while (!signal.aborted) {
+      // Interrupt the wait, never the read. A notification during a read
+      // leaves the wait aborted so the next pass starts immediately.
+      runtime.controlWake = new AbortController();
+      const wait = new LinkedAbortSignal([signal, runtime.controlWake.signal]);
+      try {
+        try {
+          await this.#readControl(name, runtime).finally(() =>
+            onFirstRead?.(undefined)
+          );
+          failures = 0;
+        } catch (error: unknown) {
+          signal.throwIfAborted();
+          await backOffAfterFailure(
+            this.#context,
+            "queue control poll",
+            error,
+            ++failures,
+            wait.signal,
+            { queue: name }
+          );
+          continue;
+        }
+        await interruptibleDelay(this.#controlPollIntervalMs, wait.signal);
+      } catch (error: unknown) {
+        // A wake can abort the wait before shutdown aborts the read.
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- shutdown can race the read
+        if (signal.aborted) return;
+        if (!wait.signal.aborted || error !== wait.signal.reason) throw error;
+      } finally {
+        wait[Symbol.dispose]();
+        onFirstRead = undefined;
+      }
+    }
+  }
+
+  async #readControl(name: string, runtime: QueueRuntime): Promise<void> {
+    const revision = runtime.controlRevision;
+    const queue = await raceWithAbort(
+      this.#context.driver.queueGet(name),
+      runtime.signal
+    );
+    if (
+      queue === null ||
+      runtime.state !== "running" ||
+      revision !== runtime.controlRevision
+    )
+      return;
     this.#offerPersistedQueue(runtime, queue);
     const paused = queue.pausedAt !== null;
     if (paused === runtime.paused) return;
@@ -443,11 +477,7 @@ export class QueueProducer {
     const attempts = new Set<Promise<void>>();
     let claimFailures = 0;
     let databaseLikelyHasMore = false;
-    const link = new LinkedAbortSignal([
-      this.#context.claimSignal,
-      runtime.abort.signal,
-    ]);
-    const signal = link.signal;
+    const { signal } = runtime;
     try {
       while (!signal.aborted) {
         // Match River's producer: one claim may fill every currently
@@ -600,7 +630,6 @@ export class QueueProducer {
       // generation drains further; a failed attempt already failed the
       // runtime.
       await Promise.allSettled(attempts);
-      link[Symbol.dispose]();
     }
   }
 
@@ -626,6 +655,7 @@ export class QueueProducer {
         });
         await session.shutdown();
       }
+      await runtime.controls;
       runtime.state = "stopped";
     })();
     return runtime.drained;
@@ -706,12 +736,7 @@ export class QueueProducer {
         metadataText: queueMetadataText(queue),
         queue,
         settings: runtime.pilotSettings,
-        // One per queue generation, living as long as its session.
-        // eslint-disable-next-line no-restricted-properties
-        signal: AbortSignal.any([
-          this.#context.claimSignal,
-          runtime.abort.signal,
-        ]),
+        signal: runtime.signal,
       })
     );
     if (typeof producer !== "object" || producer === null) {
@@ -742,17 +767,23 @@ export class QueueProducer {
   }
 
   async #upsert(name: string) {
-    const upsert = this.#context.driver.runtimeQueueUpsert?.bind(
-      this.#context.driver
+    return retryDatabaseOperation(
+      () => this.#writeHeartbeat(name),
+      this.#context.claimSignal
     );
-    if (upsert === undefined) {
+  }
+
+  #writeHeartbeat(name: string, signal?: AbortSignal) {
+    const driver = this.#context.driver;
+    if (driver.runtimeQueueUpsert === undefined) {
       throw new LifecycleError(
         "runtime backend cannot persist configured queue heartbeats"
       );
     }
-    return retryDatabaseOperation(
-      () => upsert(name, this.#context.now()),
-      this.#context.claimSignal
+    return driver.runtimeQueueUpsert(
+      name,
+      this.#context.now(),
+      signal === undefined ? undefined : { signal }
     );
   }
 
@@ -812,29 +843,6 @@ export class QueueProducer {
     } finally {
       if (runtime.wake === wake) runtime.wake = null;
     }
-  }
-
-  /** Wait for the queue control poll interval or an explicit wake-up. */
-  #waitForQueueControl(signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return Promise.reject(signal.reason);
-    return new Promise((resolve, reject) => {
-      const cancel = unrefTimeout(done, this.#controlPollIntervalMs);
-      const onAbort = () => {
-        cleanup();
-        reject(signal.reason);
-      };
-      const cleanup = () => {
-        cancel();
-        signal.removeEventListener("abort", onAbort);
-        if (this.#wakeControl === done) this.#wakeControl = null;
-      };
-      function done() {
-        cleanup();
-        resolve();
-      }
-      this.#wakeControl = done;
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
   }
 }
 
