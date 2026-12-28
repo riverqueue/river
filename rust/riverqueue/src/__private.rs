@@ -1272,7 +1272,8 @@ impl ClaimedJob {
 
     /// Returns the claimed row, with any field that couldn't be decoded left
     /// empty, unless not even the row's identity could be decoded.
-    pub(crate) fn row(&self) -> Option<&JobRow> {
+    #[must_use]
+    pub fn row(&self) -> Option<&JobRow> {
         match &self.0 {
             Ok(job) => Some(job),
             Err(undecodable) => undecodable.row.as_deref(),
