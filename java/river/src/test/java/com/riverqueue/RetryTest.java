@@ -54,7 +54,7 @@ class RetryTest {
         });
     var before = client.jobs().get(inserted.id());
     var notifications = new AtomicInteger();
-    client.onInsertCommit(notifications::incrementAndGet);
+    client.onInsertCommit(queue -> notifications.incrementAndGet());
     var retried = client.jobs().retry(inserted.id());
     if (state == Job.State.AVAILABLE || state == Job.State.RUNNING) {
       assertEquals(before, retried);
@@ -182,11 +182,12 @@ class RetryTest {
                 "retry",
                 InsertOptions.builder().scheduledAt(Instant.now().plusSeconds(3600)).build())
             .job();
-    var notifications = new AtomicInteger();
-    client.onInsertCommit(notifications::incrementAndGet);
+    var notifications = new java.util.ArrayList<String>();
+    client.onInsertCommit(notifications::add);
     client.transaction(
         connection -> {
-          if (earlierInsert) client.insert(connection, TYPE, "kept");
+          if (earlierInsert)
+            client.insert(connection, TYPE, "kept", InsertOptions.builder().queue("kept").build());
           assertThrows(
               IllegalStateException.class,
               () ->
@@ -197,11 +198,11 @@ class RetryTest {
                         throw new IllegalStateException("roll back retry");
                       }));
           assertEquals(inserted, client.jobs().get(connection, inserted.id()));
-          assertEquals(0, notifications.get(), "Callbacks must wait for the outer commit");
+          assertTrue(notifications.isEmpty(), "Callbacks must wait for the outer commit");
           return null;
         });
     assertEquals(inserted, client.jobs().get(inserted.id()));
-    assertEquals(earlierInsert ? 1 : 0, notifications.get());
+    assertEquals(earlierInsert ? List.of("kept") : List.of(), notifications);
   }
 
   @Test
@@ -216,7 +217,7 @@ class RetryTest {
                 InsertOptions.builder().scheduledAt(Instant.now().plusSeconds(3600)).build())
             .job();
     var notifications = new AtomicInteger();
-    client.onInsertCommit(notifications::incrementAndGet);
+    client.onInsertCommit(queue -> notifications.incrementAndGet());
     client.transaction(
         connection -> {
           try (var statement = connection.createStatement()) {

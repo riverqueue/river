@@ -34,8 +34,7 @@ public final class Client {
   private final Builder config;
   private final String id;
   private final List<Consumer<Event>> subscribers = new CopyOnWriteArrayList<>();
-  private final java.util.concurrent.CopyOnWriteArrayList<Runnable> insertListeners =
-      new java.util.concurrent.CopyOnWriteArrayList<>();
+  private final List<Consumer<String>> insertListeners = new CopyOnWriteArrayList<>();
   private final ThreadLocal<Commit> ownedCommit = new ThreadLocal<>();
   private final Pilot pilot;
   private final Clock clock;
@@ -233,7 +232,7 @@ public final class Client {
     return new Client(database, clock, hooks, middleware, all, pilot, config);
   }
 
-  Runnable onInsertCommit(Runnable listener) {
+  Runnable onInsertCommit(Consumer<String> listener) {
     insertListeners.add(listener);
     return () -> insertListeners.remove(listener);
   }
@@ -537,7 +536,7 @@ public final class Client {
 
   private static final class Commit {
     final Connection connection;
-    boolean inserted;
+    final List<String> inserted = new ArrayList<>();
 
     Commit(Connection connection) {
       this.connection = connection;
@@ -941,9 +940,16 @@ public final class Client {
   }
 
   void notify(Connection connection, String topic, String payload) throws SQLException {
+    notify(connection, topic, payload, "*");
+  }
+
+  private void notify(Connection connection, String topic, String payload, String queue)
+      throws SQLException {
     var commit = ownedCommit.get();
-    if (commit != null && commit.connection == connection && topic.equals(Protocol.TOPIC_INSERT))
-      commit.inserted = true;
+    if (commit != null
+        && commit.connection == connection
+        && topic.equals(Protocol.TOPIC_INSERT)
+        && !insertListeners.isEmpty()) commit.inserted.add(queue);
     if (!database.supportsNotifications(connection)) return;
     try (var statement = Sql.prepare(connection, Sql.query(database, "notify"), topic, payload)) {
       statement.execute();
@@ -955,7 +961,8 @@ public final class Client {
   }
 
   void notifyInsert(Connection connection, String queue) throws SQLException {
-    notify(connection, Protocol.insert(queue));
+    var notice = Protocol.insert(queue);
+    notify(connection, notice.topic(), notice.payload(), queue);
   }
 
   private void reset() {
@@ -981,7 +988,9 @@ public final class Client {
         connection.commit();
         // JDBC batches incoming notifications. Wake this client's workers immediately after a
         // successful commit; cross-process and caller-owned transactions still use the database.
-        if (commit.inserted) insertListeners.forEach(Runnable::run);
+        if (!commit.inserted.isEmpty())
+          for (String queue : Set.copyOf(commit.inserted))
+            insertListeners.forEach(listener -> listener.accept(queue));
         return result;
       } catch (Throwable e) {
         try {
@@ -1015,14 +1024,14 @@ public final class Client {
       var savepoint = connection.setSavepoint();
       var commit = ownedCommit.get();
       if (commit != null && commit.connection != connection) commit = null;
-      boolean inserted = commit != null && commit.inserted;
+      int inserted = commit == null ? 0 : commit.inserted.size();
       try {
         T result = action.run(connection);
         connection.releaseSavepoint(savepoint);
         return result;
       } catch (Throwable e) {
         // Roll back local wake-ups along with the database notifications in this savepoint.
-        if (commit != null) commit.inserted = inserted;
+        if (commit != null) commit.inserted.subList(inserted, commit.inserted.size()).clear();
         try {
           connection.rollback(savepoint);
           connection.releaseSavepoint(savepoint);

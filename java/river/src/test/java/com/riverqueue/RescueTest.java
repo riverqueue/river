@@ -396,7 +396,9 @@ class RescueTest {
     if (mode.equals("peer_claim_retry")) {
       var error = errors.poll();
       assertNotNull(error);
+      assertTrue(error.getMessage().contains("default"));
       assertTrue(error.getMessage().contains("claim temporarily unavailable"));
+      assertInstanceOf(SQLException.class, error.getCause().getCause());
     }
     if (mode.equals("peer_notification_retry")) {
       var error = errors.poll();
