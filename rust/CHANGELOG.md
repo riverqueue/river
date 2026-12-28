@@ -14,7 +14,7 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 - Accept `sqlite:` URL hints in offline migration SQL export, matching migration commands and preserving the existing `sqlite://` forms. [PR #1588](https://github.com/riverqueue/river/pull/1588).
 - Reject empty SQLite paths in commands that connect to a database; bare prefixes remain valid for offline migration SQL export. [PR #1588](https://github.com/riverqueue/river/pull/1588).
-- Fetch more jobs when a job finishes during a fetch, so available jobs can use the freed worker slot without waiting for the next poll. [PR #1644](https://github.com/riverqueue/river/pull/1644).
+- Refill worker slots freed during a fetch or its cooldown so queued jobs don't have to wait for the next poll or an extra cooldown. [PR #1644](https://github.com/riverqueue/river/pull/1644).
 
 ## [0.6.0] - 2026-11-05
 

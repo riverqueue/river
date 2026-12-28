@@ -301,6 +301,44 @@ impl Hook for FetchGate {
     }
 }
 
+async fn wait_for_completions(completed: &mut riverqueue::EventReceiver, count: usize) {
+    for _ in 0..count {
+        tokio::time::timeout(WAIT, completed.recv())
+            .await
+            .expect("job completed")
+            .unwrap();
+    }
+}
+
+async fn assert_completion_during_cooldown_fills_both_slots(builder: riverqueue::ClientBuilder) {
+    let pilot = SessionPilot::new(Claim::Standard);
+    let client = builder
+        .pilot(pilot.clone())
+        .without_notifications()
+        .without_leader_election()
+        .queue(
+            "default",
+            QueueConfig::new(2)
+                .with_fetch_cooldown(Duration::from_secs(2))
+                .with_fetch_poll_interval(Duration::from_mins(1)),
+        )
+        .workers(workers())
+        .build()
+        .unwrap();
+    client
+        .insert_many((0..4).map(|_| SessionArgs { fail: false }))
+        .await
+        .unwrap();
+    let mut completed = client.subscribe(&[EventKind::JobCompleted]).unwrap();
+    let mut run = client.start().unwrap();
+
+    // The first completion requests another fetch. The other slot should
+    // be available to the same fetch when the cooldown ends.
+    wait_for_completions(&mut completed, 4).await;
+    run.stop().await.unwrap();
+    assert_eq!(&pilot.claims.snapshot()[..2], &[2, 2]);
+}
+
 async fn assert_completion_during_fetch_wakes_producer(
     builder: riverqueue::ClientBuilder,
     with_session: bool,
@@ -335,7 +373,7 @@ async fn assert_completion_during_fetch_wakes_producer(
         .workers(workers)
         .build()
         .unwrap();
-    let jobs = client
+    client
         .insert_many((0..4).map(|_| SessionArgs { fail: false }))
         .await
         .unwrap();
@@ -348,12 +386,7 @@ async fn assert_completion_during_fetch_wakes_producer(
         .await
         .expect("third job fetched");
     permits.add_permits(1);
-    for _ in 0..2 {
-        tokio::time::timeout(WAIT, completed.recv())
-            .await
-            .expect("initial job completed")
-            .unwrap();
-    }
+    wait_for_completions(&mut completed, 2).await;
     fetch.release.notify_one();
 
     // The third worker can't finish. Only the completion during the
@@ -363,13 +396,8 @@ async fn assert_completion_during_fetch_wakes_producer(
         .expect("fourth job fetched before the poll");
     fetch.release.notify_one();
     permits.add_permits(2);
+    wait_for_completions(&mut completed, 2).await;
     run.stop().await.unwrap();
-    for job in jobs {
-        assert_eq!(
-            client.jobs().get(job.id()).await.unwrap().state,
-            JobState::Completed
-        );
-    }
     if with_session {
         assert_eq!(pilot.finished.snapshot().len(), 4);
     }
@@ -914,6 +942,13 @@ mod postgres {
     }
 
     #[tokio::test]
+    async fn completion_during_cooldown_fills_both_slots() {
+        let schema = PostgresSchema::new("session_cooldown").await;
+        assert_completion_during_cooldown_fills_both_slots(builder(&schema)).await;
+        schema.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn completion_during_fetch_wakes_producer() {
         for with_session in [true, false] {
             let schema = PostgresSchema::new("session_fetch").await;
@@ -1028,6 +1063,13 @@ mod sqlite {
             .await;
             sqlite_cleanup(pool, path).await;
         }
+    }
+
+    #[tokio::test]
+    async fn completion_during_cooldown_fills_both_slots() {
+        let (pool, path) = sqlite_file_pool(4).await;
+        assert_completion_during_cooldown_fills_both_slots(Client::builder(pool.clone())).await;
+        sqlite_cleanup(pool, path).await;
     }
 
     #[tokio::test]

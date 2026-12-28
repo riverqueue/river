@@ -708,10 +708,15 @@ module River
         if capacity.positive?
           # Inserts, completions, and spurious condition wakes must not bypass
           # the minimum interval between database fetches.
+          waited = false
           while (sleep_for = cooldown - (monotonic_now - last_fetch)).positive? && !queue_stopping?(queue)
             wait(sleep_for)
+            waited = true
           end
           next if queue_stopping?(queue)
+
+          # Include any slots freed during the cooldown in this fetch.
+          capacity = queue_config.max_workers - running_count(queue) if waited
         end
 
         # Refresh controls even when every worker slot is occupied. A pause

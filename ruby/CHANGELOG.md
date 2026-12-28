@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Count worker slots freed during the fetch cooldown when sizing the next batch, avoiding an extra cooldown for queued jobs. [PR #1644](https://github.com/riverqueue/river/pull/1644).
+
 ## [0.16.1] - 2026-11-09
 
 ### Fixed
