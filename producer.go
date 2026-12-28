@@ -631,13 +631,14 @@ func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
 		case jobID := <-p.cancelCh:
 			p.maybeCancelJob(workCtx, jobID)
 		case <-p.fetchLimiter.C():
-			p.innerFetchLoop(workCtx, fetchResultCh)
-			// Ensure we can't start another fetch when fetchCtx is done, even if
-			// the fetchLimiter is also ready to fire:
-			select {
-			case <-fetchCtx.Done():
+			// The limiter can win the select even when shutdown is ready.
+			// Once dispatched, a fetch intentionally runs to completion.
+			if fetchCtx.Err() != nil {
 				return
-			default:
+			}
+			p.innerFetchLoop(workCtx, fetchResultCh)
+			if fetchCtx.Err() != nil {
+				return
 			}
 		case result := <-p.jobResultCh:
 			p.removeActiveJob(result)
