@@ -22,12 +22,12 @@ use riverqueue::__private::{
     ProducerClaimContext, ProducerClaimNext, ProducerConfiguration, ProducerStartContext,
 };
 use riverqueue::{
-    Client, Error, ExtensionPhase, InsertOpts, Job, JobArgs, JobRow, JobState, QueueConfig,
-    QueueUpdateParams, WorkContext, WorkOutcome, Workers,
+    Client, Error, EventKind, ExtensionPhase, Hook, InsertOpts, Job, JobArgs, JobRow, JobState,
+    Metric, QueueConfig, QueueUpdateParams, WorkContext, WorkOutcome, Workers,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -281,6 +281,98 @@ fn counts(ids: &[i64]) -> HashMap<i64, usize> {
         *counts.entry(*id).or_default() += 1;
     }
     counts
+}
+
+/// Hold each single-job fetch after the database returns but before the
+/// producer dispatches the job. Both fetch paths emit this metric.
+#[derive(Clone, Default)]
+struct FetchGate {
+    fetched: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Hook for FetchGate {
+    async fn metric_emit(&self, metric: Metric) -> Result<(), riverqueue::BoxError> {
+        if matches!(metric, Metric::JobGetAvailableCount(1)) {
+            self.fetched.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+async fn assert_completion_during_fetch_wakes_producer(
+    builder: riverqueue::ClientBuilder,
+    with_session: bool,
+) {
+    let fetch = FetchGate::default();
+    let permits = Arc::new(Semaphore::new(1));
+    let worker_permits = Arc::clone(&permits);
+    let mut workers = Workers::new();
+    workers
+        .add_fn(move |_context: WorkContext, _job: Job<SessionArgs>| {
+            let permits = Arc::clone(&worker_permits);
+            async move {
+                permits.acquire().await.unwrap().forget();
+                Ok::<_, Infallible>(WorkOutcome::Complete)
+            }
+        })
+        .unwrap();
+    let pilot = SessionPilot::new(Claim::Standard);
+    let builder = if with_session {
+        builder.pilot(pilot.clone())
+    } else {
+        builder
+    };
+    let client = builder
+        .without_notifications()
+        .without_leader_election()
+        .hook(fetch.clone())
+        .queue(
+            "default",
+            fast_queue(2).with_fetch_poll_interval(Duration::from_mins(1)),
+        )
+        .workers(workers)
+        .build()
+        .unwrap();
+    let jobs = client
+        .insert_many((0..4).map(|_| SessionArgs { fail: false }))
+        .await
+        .unwrap();
+    let mut completed = client.subscribe(&[EventKind::JobCompleted]).unwrap();
+    let mut run = client.start().unwrap();
+
+    // The first fetch fills both slots. Only one worker can finish, so
+    // its completion starts a fetch for just the third job.
+    tokio::time::timeout(WAIT, fetch.fetched.notified())
+        .await
+        .expect("third job fetched");
+    permits.add_permits(1);
+    for _ in 0..2 {
+        tokio::time::timeout(WAIT, completed.recv())
+            .await
+            .expect("initial job completed")
+            .unwrap();
+    }
+    fetch.release.notify_one();
+
+    // The third worker can't finish. Only the completion during the
+    // fetch can wake the producer for the fourth job before the poll.
+    tokio::time::timeout(WAIT, fetch.fetched.notified())
+        .await
+        .expect("fourth job fetched before the poll");
+    fetch.release.notify_one();
+    permits.add_permits(2);
+    run.stop().await.unwrap();
+    for job in jobs {
+        assert_eq!(
+            client.jobs().get(job.id()).await.unwrap().state,
+            JobState::Completed
+        );
+    }
+    if with_session {
+        assert_eq!(pilot.finished.snapshot().len(), 4);
+    }
 }
 
 /// Every accepted claimed row reaches `job_finished` exactly once, whatever
@@ -821,6 +913,15 @@ mod postgres {
         }
     }
 
+    #[tokio::test]
+    async fn completion_during_fetch_wakes_producer() {
+        for with_session in [true, false] {
+            let schema = PostgresSchema::new("session_fetch").await;
+            assert_completion_during_fetch_wakes_producer(builder(&schema), with_session).await;
+            schema.cleanup().await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn every_attempt_finishes_once() {
         let schema = PostgresSchema::new("session_finished").await;
@@ -923,6 +1024,19 @@ mod sqlite {
                     .await
                     .unwrap();
                 },
+            )
+            .await;
+            sqlite_cleanup(pool, path).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_during_fetch_wakes_producer() {
+        for with_session in [true, false] {
+            let (pool, path) = sqlite_file_pool(4).await;
+            assert_completion_during_fetch_wakes_producer(
+                Client::builder(pool.clone()),
+                with_session,
             )
             .await;
             sqlite_cleanup(pool, path).await;

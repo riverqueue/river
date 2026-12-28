@@ -734,9 +734,6 @@ pub(super) async fn run_queue(
     let mut last_queue_poll = tokio::time::Instant::now();
 
     let outcome = loop {
-        if let Some(failure) = attempts.failure.take() {
-            break Err(failure);
-        }
         let (mut should_fetch, refresh_queue_state) = tokio::select! {
             () = fetch_cancel.cancelled() => break Ok(()),
             changed = config_changes.changed() => {
@@ -782,6 +779,9 @@ pub(super) async fn run_queue(
             },
             Some(joined) = attempts.tasks.join_next_with_id(), if !attempts.tasks.is_empty() => {
                 attempts.exited(joined.map(|(task_id, ())| task_id), false);
+                if let Some(failure) = attempts.failure.take() {
+                    break Err(failure);
+                }
                 (true, false)
             },
             notification = notifications.recv() => match notification {
@@ -854,6 +854,15 @@ pub(super) async fn run_queue(
                 () = fetch_cancel.cancelled() => break Ok(()),
                 () = tokio::time::sleep(remaining) => {}
             }
+        }
+        // Count slots freed during the cooldown in this fetch. Leave jobs
+        // that finish during the fetch for the select above so they trigger
+        // another fetch.
+        while let Some(joined) = attempts.tasks.try_join_next_with_id() {
+            attempts.exited(joined.map(|(task_id, ())| task_id), false);
+        }
+        if let Some(failure) = attempts.failure.take() {
+            break Err(failure);
         }
         // A stop can be requested while another branch above was selected or
         // during the cooldown. Go's fetch query fails once its context is
@@ -931,9 +940,6 @@ pub(super) async fn run_queue(
             });
         }
         drop(registration_guard);
-        while let Some(joined) = attempts.tasks.try_join_next_with_id() {
-            attempts.exited(joined.map(|(task_id, ())| task_id), false);
-        }
     };
 
     if outcome.is_err() {
@@ -943,6 +949,10 @@ pub(super) async fn run_queue(
     }
     while let Some(joined) = attempts.tasks.join_next_with_id().await {
         attempts.exited(joined.map(|(task_id, ())| task_id), true);
+        // A graceful stop can win the select before a job_finished panic.
+        if attempts.failure.is_some() {
+            work_cancel.cancel();
+        }
     }
     let outcome = match (outcome, attempts.failure.take()) {
         (Ok(()), Some(failure)) => Err(failure),

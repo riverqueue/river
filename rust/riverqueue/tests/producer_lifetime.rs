@@ -436,6 +436,44 @@ async fn assert_callback_panics_stop_the_client_in_order(
     );
 }
 
+/// A graceful stop can win the select before a finished job is reported.
+/// If reporting it panics during the drain, cancel the other job too.
+async fn assert_callback_panic_during_drain_cancels_remaining_jobs(
+    builder: riverqueue::ClientBuilder,
+) {
+    let pilot = LifetimePilot {
+        panic_in: Some("job_finished"),
+        ..LifetimePilot::new(ShutdownBehavior::Succeed)
+    };
+    let gate = Gate::new();
+    let client = builder_with(builder, &pilot, &gate)
+        .job_stuck_threshold(Duration::from_millis(50))
+        .queue("default", fast_queue(2))
+        .build()
+        .unwrap();
+    client
+        .insert_many([GatedArgs {}, GatedArgs {}])
+        .await
+        .unwrap();
+    let mut run = client.start().unwrap();
+    gate.started
+        .wait_until("both jobs to start", |ids| ids.len() == 2)
+        .await;
+
+    run.stopper().stop();
+    gate.release(1);
+    let error = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .expect("the callback failure cancels the remaining job")
+        .unwrap_err();
+    assert!(matches!(error, Error::Extension { .. }), "{error}");
+    let calls = pilot.calls.snapshot();
+    for id in gate.started.snapshot() {
+        assert!(calls.contains(&Call::Finished(id)), "{calls:?}");
+    }
+    assert!(matches!(calls.last(), Some(Call::Shutdown { .. })));
+}
+
 /// Like Go's `QueueBundle.Remove`, removing a queue waits for its producer
 /// to drain and shut its session down, and the name stays reserved until
 /// then. Adding the queue again starts a new session.
@@ -655,6 +693,13 @@ mod postgres {
         )
     }
 
+    #[tokio::test]
+    async fn callback_panic_during_drain_cancels_remaining_jobs() {
+        let schema = PostgresSchema::new("lifetime_drain_panic").await;
+        assert_callback_panic_during_drain_cancels_remaining_jobs(builder(&schema)).await;
+        schema.cleanup().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn callback_panics_stop_the_client_in_order() {
         for callback in ["configuration_changed", "job_finished"] {
@@ -711,6 +756,14 @@ mod postgres {
 mod sqlite {
     use super::*;
     use crate::support::{sqlite_cleanup, sqlite_file_pool};
+
+    #[tokio::test]
+    async fn callback_panic_during_drain_cancels_remaining_jobs() {
+        let (pool, path) = sqlite_file_pool(4).await;
+        assert_callback_panic_during_drain_cancels_remaining_jobs(Client::builder(pool.clone()))
+            .await;
+        sqlite_cleanup(pool, path).await;
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn callback_panics_stop_the_client_in_order() {
