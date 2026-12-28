@@ -23,13 +23,9 @@ use crate::{
 
 /// Runs one claimed job's attempt and persists its result.
 ///
-/// `decode_error` is set for a job whose row couldn't be fully decoded, in
-/// which case `row` holds only the fields that could be. Like River Go, such a
-/// job isn't worked: its attempt fails with the decode error before hooks or
-/// middleware run, the same way as an unknown job kind, and goes through
-/// ordinary error handling. The error handler sees the partial row, and the
-/// job is retried with the client's retry policy or discarded at its maximum
-/// attempts.
+/// A rejected or partially decoded claim fails before hooks or middleware
+/// run. Ordinary error handling sees the original row (partial on decode
+/// failure), and River retries or discards it using the client's policy.
 #[expect(
     clippy::too_many_lines,
     reason = "one attempt's decode, work, error handling, and persistence share its state"
@@ -37,7 +33,7 @@ use crate::{
 pub(super) async fn execute_job(
     inner: Arc<ClientInner>,
     row: JobRow,
-    decode_error: Option<String>,
+    rejection: Option<BoxError>,
     hard_cancel: CancellationToken,
     cancellation: CancellationToken,
     completion_sender: mpsc::Sender<CompletionUpdate>,
@@ -71,13 +67,11 @@ pub(super) async fn execute_job(
         .with_peers(Arc::clone(&peers));
         let work_started = std::time::Instant::now();
         let mut cancellation_cause = None;
-        let worked = decode_error.is_none();
-        let result = match decode_error {
-            Some(decode_error) => {
-                error!(error = %decode_error, "River job row couldn't be decoded; failing attempt without working it");
-                Some(Err(worker_failure_from_source(
-                    format!("job row couldn't be decoded: {decode_error}").into(),
-                )))
+        let worked = rejection.is_none();
+        let result = match rejection {
+            Some(error) => {
+                error!(error = %Chain(error.as_ref()), "River claim rejected; failing attempt without working it");
+                Some(Err(worker_failure_from_source(error)))
             }
             None => {
                 run_worker(

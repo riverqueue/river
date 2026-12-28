@@ -412,13 +412,7 @@ impl<'a> ProducerClaimNext<'a> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        Ok(
-            crate::client::standard_claim(self.inner, connection, self.queue, limit)
-                .await?
-                .into_iter()
-                .map(ClaimedJob::from_decoded)
-                .collect(),
-        )
+        crate::client::standard_claim(self.inner, connection, self.queue, limit).await
     }
 }
 

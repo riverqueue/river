@@ -1738,9 +1738,13 @@ impl PilotProducer for ClaimingPilot {
             .fetch_one(&mut *connection)
             .await?;
             assert_eq!(row.get::<i64, _>("id"), id);
-            let claim = riverqueue::__private::claimed_sqlite_job(&row);
+            let mut claim = riverqueue::__private::claimed_sqlite_job(&row);
             // Identity remains available even when tags fail to decode.
             assert_eq!(claim.row().unwrap().id, id);
+            if claim.decode_error().is_some() {
+                // The original decode failure must take precedence.
+                claim.reject("rejected by pilot".into());
+            }
             claimed.push(claim);
         }
         transaction.commit().await?;

@@ -110,6 +110,8 @@ enum Claim {
     Standard,
     /// River's claim with an extension's smaller maximum.
     Capped(usize),
+    /// River's claim, rejecting its first attempt before work.
+    Reject,
     /// River's claim, returning its first job twice.
     Duplicate,
     /// River's claim, reporting its first job as still available.
@@ -188,6 +190,7 @@ impl PilotProducer for SessionPilot {
         self.claims.push(jobs.len());
         let first = jobs.first().and_then(ClaimedJob::job).cloned();
         match (self.claim, first) {
+            (Claim::Reject, Some(_)) => jobs[0].reject("rejected by session".into()),
             (Claim::Duplicate, Some(first)) => jobs.push(first.into()),
             (Claim::NotRunning, Some(mut first)) => {
                 first.state = JobState::Available;
@@ -674,6 +677,33 @@ async fn assert_cancellation_during_claim_reaches_the_attempt(builder: riverqueu
     );
 }
 
+async fn assert_rejected_attempt_finishes(builder: riverqueue::ClientBuilder) {
+    let pilot = SessionPilot::new(Claim::Reject);
+    let client = builder
+        .pilot(pilot.clone())
+        .queue("default", fast_queue(1))
+        .workers(workers())
+        .build()
+        .unwrap();
+    let id = client
+        .insert(SessionArgs { fail: false })
+        .opts(InsertOpts::default().with_max_attempts(1))
+        .await
+        .unwrap()
+        .id();
+    let mut run = client.start().unwrap();
+    pilot
+        .finished
+        .wait_until("the rejected attempt to finish", |ids| ids.contains(&id))
+        .await;
+    run.stop().await.unwrap();
+
+    assert_eq!(pilot.finished.snapshot(), [id]);
+    let job = client.jobs().get(id).await.unwrap();
+    assert_eq!(job.state, JobState::Discarded);
+    assert_eq!(job.errors[0].error, "rejected by session");
+}
+
 /// The session gets the queue metadata's stored text, as the database
 /// renders it, at start and whenever it changes, including a change the
 /// parsed metadata can't show. `store` writes the stored metadata from JSON
@@ -807,6 +837,13 @@ mod postgres {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_attempt_finishes() {
+        let schema = PostgresSchema::new("session_rejected").await;
+        assert_rejected_attempt_finishes(builder(&schema)).await;
+        schema.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn sessions_see_metadata_text() {
         let schema = PostgresSchema::new("session_metadata_text").await;
         let table = schema.table("river_queue");
@@ -911,6 +948,13 @@ mod sqlite {
         let (pool, path) = sqlite_file_pool(4).await;
         assert_queue_changes_reach_the_session(|| Client::builder(pool.clone()), false).await;
         assert_queue_changes_reach_the_session(|| Client::builder(pool.clone()), true).await;
+        sqlite_cleanup(pool, path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_attempt_finishes() {
+        let (pool, path) = sqlite_file_pool(4).await;
+        assert_rejected_attempt_finishes(Client::builder(pool.clone())).await;
         sqlite_cleanup(pool, path).await;
     }
 
