@@ -20,6 +20,7 @@ import (
 	"github.com/riverqueue/river/internal/rivercommon"
 	"github.com/riverqueue/river/internal/riverinternaltest"
 	"github.com/riverqueue/river/internal/riverinternaltest/sharedtx"
+	"github.com/riverqueue/river/internal/util/chanutil"
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
@@ -345,6 +346,38 @@ func TestProducer_PollOnly(t *testing.T) {
 			Workers:                      NewWorkers(),
 		}), jobUpdates
 	})
+}
+
+type fetchTimingPilot struct {
+	riverpilot.Pilot
+
+	fetched testsignal.TestSignal[time.Time]
+}
+
+func (p *fetchTimingPilot) JobGetAvailable(context.Context, riverdriver.Executor, riverpilot.ProducerState, *riverdriver.JobGetAvailableParams) (*riverdriver.JobGetAvailableResult, error) {
+	p.fetched.Signal(time.Now())
+	return &riverdriver.JobGetAvailableResult{}, nil
+}
+
+func TestProducer_StoppedWithReadyFetchLimiter(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	pilot := &fetchTimingPilot{}
+	pilot.fetched.Init(t)
+	// The initial wake primes the limiter. Both the
+	// wake and cancellation are ready, so exercise both select outcomes.
+	for range 32 {
+		prod := baseservice.Init(riversharedtest.BaseServiceArchetype(t), &producer{
+			config:       &producerConfig{MaxWorkers: 1},
+			fetchLimiter: chanutil.NewDebouncedChan(ctx, time.Hour, true),
+			pilot:        pilot,
+		})
+		prod.fetchAndRunLoop(ctx, t.Context())
+	}
+	pilot.fetched.RequireEmpty()
 }
 
 func TestProducer_WithNotifier(t *testing.T) {
