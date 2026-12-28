@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   JobClaimParams,
@@ -362,6 +362,50 @@ function setup(
   overrideRuntimeTiming(client, { random: () => 0.5, timer });
   return { client, driver, errors, log, timer };
 }
+
+describe("producer claim timing", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["clearTimeout", "performance", "setTimeout"] });
+    return () => {
+      vi.useRealTimers();
+    };
+  });
+
+  const queue = {
+    fetchCooldown: { milliseconds: 100 },
+    maxWorkers: 2,
+    pollInterval: { minutes: 1 },
+  };
+
+  it("respects a pause during cooldown", async () => {
+    const claims: number[] = [];
+    const { client, driver } = setup(
+      () => ({
+        claim() {
+          claims.push(performance.now());
+          return Promise.resolve({ jobs: [] });
+        },
+      }),
+      { queues: { default: queue } }
+    );
+
+    const run = await client.start();
+    await vi.advanceTimersByTimeAsync(10);
+    await run.updateQueue("default", queue);
+    await vi.advanceTimersByTimeAsync(40);
+    const row = driver.queues.get("default") as QueueRow;
+    driver.queues.set("default", { ...row, pausedAt: Temporal.Now.instant() });
+    await run.updateQueue("default", queue);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(claims).toEqual([0]);
+
+    driver.queues.set("default", row);
+    await run.updateQueue("default", queue);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(claims).toEqual([0, 200]);
+    await run.stop();
+  });
+});
 
 describe("pilot producer sessions", () => {
   it("claims through the session and finishes each handed-off job once", async () => {
