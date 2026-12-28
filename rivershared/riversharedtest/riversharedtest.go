@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -104,24 +106,24 @@ func DBPoolClone(ctx context.Context, tb testing.TB) *pgxpool.Pool {
 func DBPoolLibSQL(ctx context.Context, tb testing.TB, schema string) *sql.DB {
 	tb.Helper()
 
-	return dbPoolSQLite(ctx, tb, schema, "libsql")
+	return dbPoolSQLite(tb, schema, "libsql")
 }
 
 // DBPoolSQLite gets a database pool appropriate for use with SQLite in testing.
 func DBPoolSQLite(ctx context.Context, tb testing.TB, schema string) *sql.DB {
 	tb.Helper()
 
-	return dbPoolSQLite(ctx, tb, schema, "sqlite")
+	return dbPoolSQLite(tb, schema, "sqlite")
 }
 
 // DBPoolTurso gets a database pool appropriate for use with Turso in testing.
 func DBPoolTurso(ctx context.Context, tb testing.TB, schema string) *sql.DB {
 	tb.Helper()
 
-	return dbPoolSQLite(ctx, tb, schema, "turso")
+	return dbPoolSQLite(tb, schema, "turso")
 }
 
-func dbPoolSQLite(ctx context.Context, tb testing.TB, schema, driverName string) *sql.DB {
+func dbPoolSQLite(tb testing.TB, schema, driverName string) *sql.DB {
 	tb.Helper()
 
 	// Keep file-backed WAL databases for locking, rollback, and persistence
@@ -136,11 +138,19 @@ func dbPoolSQLite(ctx context.Context, tb testing.TB, schema, driverName string)
 		// both pragmas on every connection, including after cancellation.
 		// ModernC sorts _pragma values, then applies _journal_mode.
 		// Disable sync before the initial switch to WAL, which also writes.
-		dsn = "file:" + dsn + "?_pragma=synchronous(OFF)&_journal_mode=WAL"
+		fileURL := url.URL{Path: filepath.ToSlash(dsn), RawQuery: "_pragma=synchronous(OFF)&_journal_mode=WAL", Scheme: "file"}
+		dsn = fileURL.String()
 	}
 
 	dbPool, err := sql.Open(driverName, dsn)
 	require.NoError(tb, err)
+	if driverName == "turso" {
+		// Turso ignores DSN pragmas. Use the registered driver so this
+		// package doesn't need to import the native Turso bindings.
+		connector := &tursoTestConnector{driver: dbPool.Driver(), dsn: dsn}
+		require.NoError(tb, dbPool.Close())
+		dbPool = sql.OpenDB(connector)
+	}
 	tb.Cleanup(func() { require.NoError(tb, dbPool.Close()) })
 
 	// River does enough concurrent work that given multiple active SQLite
@@ -161,14 +171,34 @@ func dbPoolSQLite(ctx context.Context, tb testing.TB, schema, driverName string)
 	// iteration counts like `-run TestClientWithDriverRiverSQLite -count 100`.
 	dbPool.SetMaxOpenConns(1)
 
-	// Turso uses WAL by default but ignores _pragma in the DSN.
-	if driverName == "turso" {
-		_, err := dbPool.ExecContext(ctx, "PRAGMA synchronous = OFF")
-		require.NoError(tb, err)
-	}
-
 	return dbPool
 }
+
+// Turso can discard a connection after a canceled BEGIN. Apply the fixture
+// setting to each replacement before database/sql can hand it to a test.
+type tursoTestConnector struct {
+	driver driver.Driver
+	dsn    string
+}
+
+func (c *tursoTestConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.driver.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	exec, ok := conn.(driver.ExecerContext)
+	if !ok {
+		_ = conn.Close()
+		return nil, errors.New("test connection for Turso does not support ExecContext")
+	}
+	if _, err := exec.ExecContext(ctx, "PRAGMA synchronous = OFF", nil); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (c *tursoTestConnector) Driver() driver.Driver { return c.driver }
 
 // Logger returns a logger suitable for use in tests.
 //

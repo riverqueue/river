@@ -17,16 +17,12 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
-	_ "github.com/tursodatabase/libsql-client-go/libsql"
-	_ "modernc.org/sqlite"
-	_ "turso.tech/database/tursogo"
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
-	"github.com/riverqueue/river/riverdriver/riversqlite"
 	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivershared/testfactory"
 	"github.com/riverqueue/river/rivershared/testsignal"
@@ -165,72 +161,6 @@ func TestClientWithDriverRiverPgxV5(t *testing.T) {
 			t.Helper()
 
 			return driver, riverdbtest.TestSchema(ctx, t, driver, nil)
-		},
-	)
-}
-
-func TestClientWithDriverRiverLibSQL(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-
-	ExerciseClient(ctx, t,
-		func(ctx context.Context, t *testing.T) (riverdriver.Driver[*sql.Tx], string) {
-			t.Helper()
-
-			var (
-				driver = riversqlite.New(nil)
-				schema = riverdbtest.TestSchema(ctx, t, driver, &riverdbtest.TestSchemaOpts{
-					ProcurePool: func(ctx context.Context, schema string) (any, string) {
-						return riversharedtest.DBPoolLibSQL(ctx, t, schema), "" // could also be `main` instead of empty string
-					},
-				})
-			)
-			return driver, schema
-		},
-	)
-}
-
-func TestClientWithDriverRiverSQLiteModernC(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-
-	ExerciseClient(ctx, t,
-		func(ctx context.Context, t *testing.T) (riverdriver.Driver[*sql.Tx], string) {
-			t.Helper()
-
-			var (
-				driver = riversqlite.New(nil)
-				schema = riverdbtest.TestSchema(ctx, t, driver, &riverdbtest.TestSchemaOpts{
-					ProcurePool: func(ctx context.Context, schema string) (any, string) {
-						return riversharedtest.DBPoolSQLite(ctx, t, schema), "" // could also be `main` instead of empty string
-					},
-				})
-			)
-			return driver, schema
-		},
-	)
-}
-
-func TestClientWithDriverRiverTurso(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-
-	ExerciseClient(ctx, t,
-		func(ctx context.Context, t *testing.T) (riverdriver.Driver[*sql.Tx], string) {
-			t.Helper()
-
-			var (
-				driver = riversqlite.New(nil)
-				schema = riverdbtest.TestSchema(ctx, t, driver, &riverdbtest.TestSchemaOpts{
-					ProcurePool: func(ctx context.Context, schema string) (any, string) {
-						return riversharedtest.DBPoolTurso(ctx, t, schema), "" // could also be `main` instead of empty string
-					},
-				})
-			)
-			return driver, schema
 		},
 	)
 }

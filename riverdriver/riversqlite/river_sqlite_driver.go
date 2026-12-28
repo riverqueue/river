@@ -1410,7 +1410,7 @@ func (e *Executor) SchemaDrop(ctx context.Context, params *riverdriver.SchemaDro
 	}
 
 	for _, possibleExtension := range possibleExtensions {
-		if err := os.Remove(filepath.Join(dir, params.Schema+"."+possibleExtension)); !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(dir, params.Schema+"."+possibleExtension)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}

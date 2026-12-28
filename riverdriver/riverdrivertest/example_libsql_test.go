@@ -3,6 +3,7 @@ package riverdrivertest_test
 import (
 	"context"
 	"database/sql"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -25,7 +26,8 @@ func Example_libSQL() {
 	}
 	defer os.RemoveAll(tempDir)
 
-	dbPool, err := sql.Open("libsql", "file:"+filepath.Join(tempDir, "example.libsql"))
+	fileURL := url.URL{Path: filepath.ToSlash(filepath.Join(tempDir, "example.libsql")), Scheme: "file"}
+	dbPool, err := sql.Open("libsql", fileURL.String())
 	if err != nil {
 		panic(err)
 	}
