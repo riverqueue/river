@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -348,15 +349,128 @@ func TestProducer_PollOnly(t *testing.T) {
 	})
 }
 
+type timedFetch struct {
+	duration   time.Duration
+	retryAfter time.Duration
+}
+
 type fetchTimingPilot struct {
 	riverpilot.Pilot
 
 	fetched testsignal.TestSignal[time.Time]
+	fetches []timedFetch
 }
 
 func (p *fetchTimingPilot) JobGetAvailable(context.Context, riverdriver.Executor, riverpilot.ProducerState, *riverdriver.JobGetAvailableParams) (*riverdriver.JobGetAvailableResult, error) {
 	p.fetched.Signal(time.Now())
-	return &riverdriver.JobGetAvailableResult{}, nil
+	if len(p.fetches) == 0 {
+		return &riverdriver.JobGetAvailableResult{}, nil
+	}
+	fetch := p.fetches[0]
+	p.fetches = p.fetches[1:]
+	time.Sleep(fetch.duration)
+	return &riverdriver.JobGetAvailableResult{RetryAfter: fetch.retryAfter}, nil
+}
+
+func TestProducer_RetryAfter(t *testing.T) {
+	t.Parallel()
+
+	const cooldown = 100 * time.Millisecond
+
+	setup := func(t *testing.T, fetches ...timedFetch) (*producer, *fetchTimingPilot, context.CancelFunc) {
+		t.Helper()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		pilot := &fetchTimingPilot{fetches: fetches}
+		pilot.fetched.Init(t)
+		prod := baseservice.Init(riversharedtest.BaseServiceArchetype(t), &producer{
+			config:       &producerConfig{MaxWorkers: 1},
+			fetchLimiter: chanutil.NewDebouncedChan(ctx, cooldown, true),
+			pilot:        pilot,
+		})
+		go prod.fetchAndRunLoop(ctx, t.Context())
+		return prod, pilot, cancel
+	}
+
+	t.Run("CooldownAndShutdown", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			_, pilot, cancel := setup(t, timedFetch{retryAfter: cooldown / 2}, timedFetch{retryAfter: time.Second})
+			defer cancel()
+
+			first := pilot.fetched.WaitOrTimeout()
+			require.Equal(t, cooldown, pilot.fetched.WaitOrTimeout().Sub(first))
+
+			synctest.Wait()
+			cancel()
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			pilot.fetched.RequireEmpty()
+		})
+	})
+
+	for _, testCase := range []struct {
+		name   string
+		notify bool
+	}{
+		{name: "DuringFetch"},
+		{name: "DuringFetchWithNotification", notify: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				prod, pilot, cancel := setup(t,
+					timedFetch{retryAfter: 3 * cooldown},
+					timedFetch{duration: 2 * cooldown, retryAfter: time.Hour},
+					timedFetch{retryAfter: time.Second},
+				)
+				defer cancel()
+
+				// The second fetch spans the retry deadline. Even if a notification
+				// arrives too, exactly one fetch should run when it returns.
+				first := pilot.fetched.WaitOrTimeout()
+				time.Sleep(2 * cooldown)
+				prod.TriggerJobFetch()
+				pilot.fetched.WaitOrTimeout()
+				if testCase.notify {
+					time.Sleep(3 * cooldown / 2)
+					prod.TriggerJobFetch()
+				}
+				third := pilot.fetched.WaitOrTimeout()
+				require.Equal(t, 4*cooldown, third.Sub(first))
+				require.Equal(t, time.Second, pilot.fetched.WaitOrTimeout().Sub(third))
+			})
+		})
+	}
+
+	for _, testCase := range []struct {
+		name       string
+		retryAfter time.Duration
+		wantDelay  time.Duration
+	}{
+		{name: "EarlierDeadline", retryAfter: 2 * cooldown, wantDelay: 4 * cooldown},
+		{name: "LaterDeadline", retryAfter: time.Second, wantDelay: time.Second},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				prod, pilot, cancel := setup(t, timedFetch{retryAfter: time.Second}, timedFetch{retryAfter: testCase.retryAfter})
+				defer cancel()
+
+				first := pilot.fetched.WaitOrTimeout()
+				time.Sleep(2 * cooldown)
+				prod.TriggerJobFetch()
+				require.Equal(t, 2*cooldown, pilot.fetched.WaitOrTimeout().Sub(first))
+				require.Equal(t, testCase.wantDelay, pilot.fetched.WaitOrTimeout().Sub(first))
+				time.Sleep(time.Second)
+				synctest.Wait()
+				pilot.fetched.RequireEmpty()
+			})
+		})
+	}
 }
 
 func TestProducer_StoppedWithReadyFetchLimiter(t *testing.T) {
@@ -518,6 +632,37 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		producer, _ := setup(t)
 
 		startProducer(t, ctx, ctx, producer)
+	})
+
+	t.Run("RetryAfterPartialBatch", func(t *testing.T) {
+		t.Parallel()
+
+		producer, bundle := setup(t)
+
+		producer.config.FetchPollInterval = time.Hour
+		AddWorker(bundle.workers, &noOpWorker{})
+		mustInsert(ctx, t, producer, bundle, &noOpArgs{})
+
+		var fetched testsignal.TestSignal[int]
+		fetched.Init(t)
+		producer.pilot = &afterJobGetAvailablePilot{
+			Pilot: producer.pilot,
+			afterJobGetAvailableFunc: func(res *riverdriver.JobGetAvailableResult, err error) {
+				if err != nil || res == nil {
+					fetched.Signal(-1)
+					return
+				}
+				if len(res.Jobs) > 0 {
+					res.RetryAfter = time.Millisecond
+				}
+				fetched.Signal(len(res.Jobs))
+			},
+		}
+
+		startProducer(t, ctx, ctx, producer)
+		require.Equal(t, 1, fetched.WaitOrTimeout())
+		require.Equal(t, 0, fetched.WaitOrTimeout())
+		require.Equal(t, rivertype.JobStateCompleted, riversharedtest.WaitOrTimeout(t, bundle.jobUpdates).Job.State)
 	})
 
 	t.Run("SimpleJob", func(t *testing.T) {

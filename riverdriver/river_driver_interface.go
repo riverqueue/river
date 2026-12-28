@@ -483,6 +483,12 @@ type JobGetAvailableResult struct {
 	// decoded. Fields that couldn't be decoded are left empty, with the error
 	// recorded in DecodeErrors. Every job has been moved to `running`.
 	Jobs []*rivertype.JobRow
+
+	// RetryAfter, when positive, requests another debounced fetch after this
+	// delay, even if no jobs were locked. It doesn't delay other fetches.
+	// Only the earliest pending retry is kept. A fetch starting at or after
+	// the deadline satisfies it, so request a new delay if still needed.
+	RetryAfter time.Duration
 }
 
 type JobGetByIDParams struct {

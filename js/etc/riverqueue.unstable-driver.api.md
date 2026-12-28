@@ -608,6 +608,13 @@ export interface JobClaimResult {
    * `[]`) and their errors in `decodeErrors`.
    */
   readonly jobs: readonly JobRow[];
+  /**
+   * Request another claim on this queue after this many milliseconds, even
+   * if no jobs were claimed. Only positive, finite delays count. River keeps
+   * the earliest pending retry, without delaying other wakeups or bypassing
+   * the fetch cooldown.
+   */
+  readonly retryAfterMs?: number;
 }
 ```
 

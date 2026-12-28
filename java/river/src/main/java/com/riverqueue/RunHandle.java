@@ -258,6 +258,14 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
+  static Long nextRetryAt(Long retryAt, Duration delay, long now) {
+    if (!delay.isPositive()) return retryAt;
+    long nanos = TimeUnit.NANOSECONDS.convert(delay);
+    // Compare remaining delays, since nanoTime deadlines can wrap or expire during a claim.
+    if (retryAt != null && retryAt - now <= nanos) return retryAt;
+    return now + nanos;
+  }
+
   // A queue serializes its own claims, registration changes and heartbeats. Never
   // wait for its lock to notify it: the listener serves every queue.
   private final class QueueProducer implements Runnable {
@@ -362,6 +370,7 @@ public final class RunHandle implements AutoCloseable {
     public void run() {
       long nextPoll = System.nanoTime();
       long nextReport = nextPoll + config.serviceInterval.toNanos();
+      Long retryAt = null;
       boolean notified = false;
       while (running.get()) {
         RuntimeException claimFailure = null;
@@ -372,11 +381,16 @@ public final class RunHandle implements AutoCloseable {
           long now = System.nanoTime();
           if (draining) {
             nextPoll = nextReport;
-          } else if (notified || now - nextPoll >= 0) {
+            retryAt = null;
+          } else if (notified || now - nextPoll >= 0 || (retryAt != null && now - retryAt >= 0)) {
+            if (retryAt != null && now - retryAt >= 0) retryAt = null;
             nextPoll = now + config.pollInterval.toNanos();
             try {
               int available = river.pilot().workerLimit(name, maxWorkers) - (int) activeCount();
-              if (available > 0) claim(name, available);
+              if (available > 0) {
+                claim(name, available);
+                retryAt = nextRetryAt(retryAt, river.pilot().retryAfter(name), System.nanoTime());
+              }
             } catch (Throwable error) {
               nextPoll = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100);
               claimFailure =
@@ -400,6 +414,7 @@ public final class RunHandle implements AutoCloseable {
         if (reportFailure != null) report(reportFailure);
         long now = System.nanoTime();
         long wait = Math.min(nextPoll - now, nextReport - now);
+        if (retryAt != null) wait = Math.min(wait, retryAt - now);
         try {
           notified =
               wake.tryAcquire(

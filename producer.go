@@ -577,6 +577,9 @@ func (p *producer) handleControlNotification(workCtx context.Context) func(notif
 }
 
 func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
+	var retry fetchRetry
+	defer retry.stop()
+
 	var fetchC <-chan struct{}
 	fetchResultCh := make(chan producerFetchResult)
 	for {
@@ -636,16 +639,24 @@ func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
 			}
 		case jobID := <-p.cancelCh:
 			p.maybeCancelJob(workCtx, jobID)
+		case <-retry.C():
+			// A buffered fetch already covers this retry. Calling the limiter
+			// again during cooldown would schedule an extra fetch.
+			if len(fetchC) == 0 {
+				p.fetchLimiter.Call()
+			}
 		case <-fetchC:
 			// The limiter can win the select even when shutdown is ready.
 			// Once dispatched, a fetch intentionally runs to completion.
 			if fetchCtx.Err() != nil {
 				return
 			}
-			p.innerFetchLoop(workCtx, fetchResultCh)
+			retry.consumeIfDue()
+			retryAfter := p.innerFetchLoop(workCtx, fetchResultCh)
 			if fetchCtx.Err() != nil {
 				return
 			}
+			retry.schedule(retryAfter)
 		case result := <-p.jobResultCh:
 			p.removeActiveJob(result)
 			if p.fetchWhenSlotsAreAvailable {
@@ -692,7 +703,7 @@ func (p *producer) jitteredFetchPollInterval() time.Duration {
 	return randutil.DurationBetween(p.config.FetchPollInterval, p.config.FetchPollInterval+jitterRange)
 }
 
-func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan producerFetchResult) {
+func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan producerFetchResult) time.Duration {
 	var limit int
 	if p.paused {
 		limit = 0
@@ -703,7 +714,7 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 			// we knew it was time to fetch, we keep track of what happened so we can
 			// trigger another fetch as soon as we have open slots.
 			p.fetchWhenSlotsAreAvailable = true
-			return
+			return 0
 		}
 	}
 
@@ -730,7 +741,7 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 					}
 				}
 			}
-			return
+			return result.retryAfter
 		case result := <-p.jobResultCh:
 			p.removeActiveJob(result)
 		case jobID := <-p.cancelCh:
@@ -951,7 +962,11 @@ func (p *producer) dispatchWork(workCtx context.Context, count int, fetchResultC
 		})
 	}
 
-	fetchResultCh <- producerFetchResult{decodeErrors: res.DecodeErrors, jobs: res.Jobs}
+	fetchResultCh <- producerFetchResult{
+		decodeErrors: res.DecodeErrors,
+		jobs:         res.Jobs,
+		retryAfter:   res.RetryAfter,
+	}
 }
 
 func (p *producer) emitMetric(ctx context.Context, params *rivertype.HookMetricEmitParams) {
@@ -1263,10 +1278,56 @@ func (p *producer) reportQueueStatusOnce(ctx context.Context) {
 	p.testSignals.ReportedQueueStatus.Signal(struct{}{})
 }
 
+// fetchRetry tracks the earliest retry not yet satisfied by a fetch. Only
+// fetchAndRunLoop uses it, and only for the lifetime of one producer run.
+type fetchRetry struct {
+	at    time.Time
+	timer *time.Timer
+}
+
+func (r *fetchRetry) C() <-chan time.Time {
+	if r.timer == nil {
+		return nil
+	}
+	return r.timer.C
+}
+
+// A notification or poll can win the select against an expired timer. Only a
+// fetch that starts at or after the deadline satisfies the retry.
+func (r *fetchRetry) consumeIfDue() {
+	if !r.at.IsZero() && !time.Now().Before(r.at) {
+		r.timer.Stop()
+		r.at = time.Time{}
+	}
+}
+
+func (r *fetchRetry) schedule(after time.Duration) {
+	if after <= 0 {
+		return
+	}
+	at := time.Now().Add(after)
+	if !r.at.IsZero() && !at.Before(r.at) {
+		return
+	}
+	r.at = at
+	if r.timer == nil {
+		r.timer = time.NewTimer(after)
+	} else {
+		r.timer.Reset(after)
+	}
+}
+
+func (r *fetchRetry) stop() {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+}
+
 type producerFetchResult struct {
 	decodeErrors map[int64]error
 	err          error
 	jobs         []*rivertype.JobRow
+	retryAfter   time.Duration
 }
 
 type errorHandlerAdapter struct {

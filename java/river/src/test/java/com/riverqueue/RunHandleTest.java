@@ -844,6 +844,28 @@ class RunHandleTest {
   }
 
   @ParameterizedTest
+  @ValueSource(ints = {10, 12})
+  void pilotRetrySurvivesAnInterveningNotification(int seconds) {
+    // A notification at 5s moves a 10s poll to 15s, but not the pilot's deadline.
+    var retryAt = RunHandle.nextRetryAt(null, Duration.ofSeconds(seconds), 0);
+    long now = TimeUnit.SECONDS.toNanos(5);
+    assertEquals(
+        TimeUnit.SECONDS.toNanos(seconds), RunHandle.nextRetryAt(retryAt, Duration.ZERO, now));
+    assertEquals(retryAt, RunHandle.nextRetryAt(retryAt, Duration.ofSeconds(10), now));
+    assertEquals(now + 1, RunHandle.nextRetryAt(retryAt, Duration.ofNanos(1), now));
+  }
+
+  @Test
+  void pilotRetryHandlesOverflowAndAnExpiredDeadline() {
+    var delay = Duration.ofSeconds(Long.MAX_VALUE);
+    long now = 42;
+    var retryAt = RunHandle.nextRetryAt(null, delay, now);
+    assertEquals(Long.MAX_VALUE, retryAt - now);
+    assertEquals(now + 1, RunHandle.nextRetryAt(retryAt, Duration.ofNanos(1), now));
+    assertEquals(now - 1, RunHandle.nextRetryAt(now - 1, delay, now));
+  }
+
+  @ParameterizedTest
   @CsvSource({"false,1,5000", "true,1,5000", "false,3600,1", "true,3600,1"})
   @SuppressWarnings("try") // Resources intentionally scope background activity.
   void shortDelaysWakeFetchingBeforeThePollInterval(
