@@ -118,9 +118,10 @@ logged through the client's `logger` and retried; it never stops the runtime.
 `run.completed` rejects only for configuration errors and internal invariant
 violations.
 
-Claims, queue control polling, and notification streams retry after exponential
-backoff with jitter, from 250 milliseconds up to 30 seconds, and reset after a
-success. A notification stream that fails is resubscribed, and every successful
+Claims, queue heartbeats, queue control polls, and notification streams retry
+after exponential backoff with jitter, from 250 milliseconds up to 30 seconds,
+and reset after a success. A control notification interrupts the affected
+queue's poll backoff. A failed notification stream is resubscribed, and every successful
 resubscription polls all queues and their controls so work inserted while the
 listener was down is not left waiting for the next poll interval. It also reads
 the client's running jobs and cancels any that were cancelled while the listener

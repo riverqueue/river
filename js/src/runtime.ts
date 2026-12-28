@@ -702,7 +702,6 @@ export class RuntimeController {
       await this.#producer.drainAll();
       throw error;
     }
-    this.#trackTask(this.#guard(this.#producer.runControlLoop()));
     if (this.#services !== null) {
       // Leadership and maintenance end as a stop begins, like River for Go.
       this.#trackLateTask(

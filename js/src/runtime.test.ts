@@ -732,17 +732,20 @@ describe("Client runtime", () => {
     const client = new Client(driver, {
       clientId: "runtime-test",
       leaderElectionDisabled: true,
+      queueControlPollInterval: { milliseconds: 5 },
       queues: { default: { maxWorkers: 50 } },
       workers: new Workers().add(definition, () => undefined),
     });
     const run = await client.start();
 
     await waitUntil(() => driver.completions.length === 200);
+    await waitUntil(() => driver.queueGetCalls >= 5);
     const working = live.size;
     await run.stop();
 
-    // Only the queue loop's link, on the claim signal and its generation's.
-    expect(working).toBe(2);
+    // The generation links the runtime and queue signals. Only the current
+    // control poll links the generation and its wake signal.
+    expect(working).toBe(4);
     expect(live.size).toBe(0);
     // Nothing per attempt or completion uses `AbortSignal.any`.
     expect(any).not.toHaveBeenCalled();
@@ -4360,6 +4363,184 @@ describe("Client runtime database faults", () => {
     await expect(run.completed).rejects.toThrow("River background task failed");
     expect(run.state).toBe("failed");
     await expect(run.stop()).rejects.toThrow("River background task failed");
+  });
+
+  it("isolates failed and blocked heartbeats from other queues", async () => {
+    const driver = new FakeRuntimeDriver();
+    const upsert = driver.runtimeQueueUpsert.bind(driver);
+    const now = Temporal.Now.instant();
+    for (const name of ["broken", "healthy"])
+      driver.queues.set(name, { ...upsert(name, now), pausedAt: now });
+    const release = Promise.withResolvers<undefined>();
+    let attempts = 0;
+    let healthyHeartbeats = 0;
+    Object.defineProperty(driver, "runtimeQueueUpsert", {
+      value: async (
+        name: string,
+        at: Temporal.Instant,
+        options?: { signal?: AbortSignal }
+      ) => {
+        if (name === "broken" && options?.signal !== undefined) {
+          attempts++;
+          if (attempts === 1) throw retryable();
+          await release.promise;
+        }
+        if (name === "healthy") healthyHeartbeats++;
+        return upsert(name, at);
+      },
+    });
+    const logs: LogEntry[] = [];
+    const { client } = faultClient(driver, logs, {
+      pollOnly: true,
+      queueControlPollInterval: { milliseconds: 5 },
+      queueHeartbeatInterval: { milliseconds: 10 },
+      queues: { broken: { maxWorkers: 1 }, healthy: { maxWorkers: 1 } },
+    });
+    const run = await client.start();
+    try {
+      await waitUntil(() => attempts === 2);
+      const before = healthyHeartbeats;
+      for (const [name, row] of driver.queues)
+        driver.queues.set(name, { ...row, pausedAt: null });
+      await waitUntil(
+        () =>
+          healthyHeartbeats > before &&
+          driver.claimQueues.includes("healthy") &&
+          driver.claimQueues.includes("broken")
+      );
+      expect(attempts).toBe(2);
+      expect(logs[0]?.attributes?.queue).toBe("broken");
+      const removal = run.removeQueue("broken");
+      await waitUntil(() => healthyHeartbeats > before + 1);
+      expect(run.diagnostics.queues.broken).toBeDefined();
+      release.resolve(undefined);
+      expect(await removal).toBe(true);
+      expect(run.diagnostics.queues.broken).toBeUndefined();
+      await run.addQueue("broken", { maxWorkers: 1 });
+      await waitUntil(() => attempts > 2);
+    } finally {
+      release.resolve(undefined);
+      await run.stop();
+    }
+  });
+
+  it("interrupts control backoff for a new notification", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.queueGetFaults.push(retryable());
+    const { client, timer } = faultClient(driver, [], { pollOnly: true });
+    const waiting = Promise.withResolvers<AbortSignal>();
+    timer.delay = (_, signal) => {
+      waiting.resolve(signal);
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    };
+    const run = await client.start();
+    try {
+      const backoff = await waiting.promise;
+      const row = driver.queues.get("default")!;
+      driver.queues.set("default", {
+        ...row,
+        pausedAt: Temporal.Now.instant(),
+      });
+      await client.queues.pause("*");
+      expect(backoff.aborted).toBe(true);
+      await waitUntil(() => run.diagnostics.queues.default?.paused === true);
+    } finally {
+      await run.stop();
+    }
+  });
+
+  it("does not undo a local pause with an earlier control read", async () => {
+    const driver = new FakeRuntimeDriver();
+    const release = Promise.withResolvers<undefined>();
+    const get = driver.queueGet.bind(driver);
+    Object.defineProperty(driver, "queueGet", {
+      value: async (name: string) => {
+        const row = get(name);
+        await release.promise;
+        return row;
+      },
+    });
+    driver.queuePause = (name) => ({
+      ...driver.queues.get(name)!,
+      pausedAt: Temporal.Now.instant(),
+    });
+    const { client } = faultClient(driver, [], {
+      pollOnly: true,
+      queueControlPollInterval: { minutes: 1 },
+    });
+    const run = await client.start();
+    try {
+      await client.queues.pause("default");
+      release.resolve(undefined);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(run.diagnostics.queues.default?.paused).toBe(true);
+    } finally {
+      release.resolve(undefined);
+      await run.stop();
+    }
+  });
+
+  it.each(["remove", "stop"])(
+    "handles %s after a wake during a blocked control read",
+    async (operation) => {
+      const driver = new FakeRuntimeDriver();
+      const read = Promise.withResolvers<null>();
+      const get = vi.fn(() => read.promise);
+      Object.defineProperty(driver, "queueGet", { value: get });
+      const { client } = faultClient(driver, [], { pollOnly: true });
+      const run = await client.start();
+      try {
+        expect(get).toHaveBeenCalledOnce();
+        await client.queues.pause("*");
+        if (operation === "remove") {
+          expect(await run.removeQueue("default")).toBe(true);
+          expect(run.state).toBe("running");
+        }
+        await run.stop();
+      } finally {
+        read.resolve(null);
+      }
+    }
+  );
+
+  it("keeps a wake received during a blocked control read", async () => {
+    const driver = new FakeRuntimeDriver();
+    const release = Promise.withResolvers<undefined>();
+    const get = driver.queueGet.bind(driver);
+    Object.defineProperty(driver, "queueGet", {
+      value: async (name: string) => {
+        const row = get(name);
+        if (driver.queueGetCalls === 1) await release.promise;
+        return row;
+      },
+    });
+    const { client } = faultClient(driver, [], {
+      pollOnly: true,
+      queueControlPollInterval: { minutes: 1 },
+    });
+    const run = await client.start();
+    try {
+      driver.queuePause = () => {
+        const row = driver.queues.get("default")!;
+        driver.queues.set("default", {
+          ...row,
+          pausedAt: Temporal.Now.instant(),
+        });
+        return null;
+      };
+      await client.queues.pause("*");
+      expect(driver.queueGetCalls).toBe(1);
+      release.resolve(undefined);
+      await waitUntil(() => run.diagnostics.queues.default?.paused === true);
+      expect(driver.queueGetCalls).toBe(2);
+    } finally {
+      release.resolve(undefined);
+      await run.stop();
+    }
   });
 
   it("keeps polling queue controls through database failures", async () => {

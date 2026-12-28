@@ -92,11 +92,10 @@ describe.each(["postgres", "sqlite"] as const)(
 
         const effects: unknown[][] = [];
         const producer = {
-          refresh: (queue: string) => {
-            effects.push(["refresh", queue]);
-          },
-          refreshAll: () => {
-            effects.push(["refreshAll"]);
+          wakeControl: (queue?: string) => {
+            effects.push(
+              queue === undefined ? ["refreshAll"] : ["refresh", queue]
+            );
           },
           wake: (queue: string) => {
             effects.push(["wake", queue]);

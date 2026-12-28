@@ -94,11 +94,8 @@ export class NotificationPump {
           this.#runner.cancelAttempt(cancellation, this.#context.clientId);
         }
         const queueName = notificationQueue(notification.payload);
-        if (queueName === "*") {
-          await this.#producer.refreshAll();
-        } else if (queueName !== null) {
-          await this.#producer.refresh(queueName);
-        }
+        if (queueName !== null)
+          this.#producer.wakeControl(queueName === "*" ? undefined : queueName);
         return;
       }
       case "leadership": {
