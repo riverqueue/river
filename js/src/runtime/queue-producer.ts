@@ -95,6 +95,11 @@ interface QueueRuntime {
   state: "draining" | "running" | "starting" | "stopped";
   task: Promise<void>;
   wake: (() => void) | null;
+  /**
+   * Whether a wake-up arrived while the claim loop wasn't waiting, such as
+   * during a claim that can't have seen the jobs it announces.
+   */
+  wakePending: boolean;
 }
 
 /** Claims jobs for the configured queues and hands them to the runner. */
@@ -150,7 +155,7 @@ export class QueueProducer {
     const runtime = this.#queues.get(queue.name);
     if (runtime === undefined) return;
     runtime.paused = queue.pausedAt !== null;
-    runtime.wake?.();
+    wakeClaimLoop(runtime);
   }
 
   /** Each running queue's effective configuration and pause state. */
@@ -329,6 +334,7 @@ export class QueueProducer {
       state: "starting",
       task: Promise.resolve(),
       wake: null,
+      wakePending: false,
     };
     this.#queues.set(name, runtime);
     let queue: QueueRow;
@@ -399,7 +405,7 @@ export class QueueProducer {
       runtime.queue = queue;
       runtime.paused = queue.pausedAt !== null;
     });
-    runtime.wake?.();
+    wakeClaimLoop(runtime);
     await this.#context.emit({
       at: this.#context.now(),
       kind: "queue_reconfigured",
@@ -407,14 +413,15 @@ export class QueueProducer {
     });
   }
 
-  /** Wake one queue's claim loop, if it is waiting. */
+  /** Wake one queue's claim loop. */
   wake(name: string): void {
-    this.#queues.get(name)?.wake?.();
+    const runtime = this.#queues.get(name);
+    if (runtime !== undefined) wakeClaimLoop(runtime);
   }
 
   /** Wake every queue's claim loop. */
   wakeAll(): void {
-    for (const runtime of this.#queues.values()) runtime.wake?.();
+    for (const runtime of this.#queues.values()) wakeClaimLoop(runtime);
   }
 
   /** Wake the queue control poll, if it is waiting. */
@@ -430,7 +437,7 @@ export class QueueProducer {
     const paused = queue.pausedAt !== null;
     if (paused === runtime.paused) return;
     runtime.paused = paused;
-    runtime.wake?.();
+    wakeClaimLoop(runtime);
     await this.#context.emit({
       at: this.#context.now(),
       kind: paused ? "queue_paused" : "queue_resumed",
@@ -468,6 +475,8 @@ export class QueueProducer {
           const limit = runtime.config.maxWorkers - active.size;
           if (limit <= 0) continue;
           runtime.lastClaimStartedAtMs = performance.now();
+          // This claim sees whatever earlier wake-ups announced.
+          runtime.wakePending = false;
           const claimStartedAtMs = runtime.lastClaimStartedAtMs;
           // Cancellations of jobs not yet worked here that arrive while
           // this claim runs apply to the attempts it starts.
@@ -765,8 +774,13 @@ export class QueueProducer {
     if (remaining > 0) await abortableDelay(Math.ceil(remaining), signal);
   }
 
+  /** Wait for the poll interval or a wake-up, including a pending one. */
   #waitForQueue(runtime: QueueRuntime, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return Promise.reject(signal.reason);
+    if (runtime.wakePending) {
+      runtime.wakePending = false;
+      return Promise.resolve();
+    }
     return new Promise((resolve, reject) => {
       const cancel = unrefTimeout(
         done,
@@ -862,4 +876,14 @@ function frozenQueueRow(queue: QueueRow): QueueRow {
 /** Whether a queue row was written before another. */
 function isOlderRow(queue: QueueRow, than: QueueRow): boolean {
   return Temporal.Instant.compare(queue.updatedAt, than.updatedAt) < 0;
+}
+
+/**
+ * Wake a queue's claim loop. If it isn't waiting, it claims once more before
+ * it waits again, like River for Go's producer, whose fetch limiter keeps a
+ * call made during a fetch.
+ */
+function wakeClaimLoop(runtime: QueueRuntime): void {
+  if (runtime.wake === null) runtime.wakePending = true;
+  else runtime.wake();
 }

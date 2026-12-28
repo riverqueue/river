@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed jobs waiting for the next poll when their insert notification arrived while the queue's claim was still running. The client now claims again as soon as the fetch cooldown allows, like River for Go. [PR #1630](https://github.com/riverqueue/river/pull/1630).
+
 ## [0.3.2] - 2026-11-09
 
 ### Fixed
