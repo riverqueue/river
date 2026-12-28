@@ -123,6 +123,7 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 		t.Run("MissingValuesDefaultAsExpected", func(t *testing.T) {
 			t.Parallel()
 
+			before := time.Now()
 			exec, _ := setup(ctx, t)
 
 			insertParams := make([]*riverdriver.JobInsertFastParams, 10)
@@ -175,8 +176,8 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 			require.Len(t, jobsAfter, len(insertParams))
 			for _, job := range jobsAfter {
 				require.NotZero(t, job.ID)
-				require.WithinDuration(t, time.Now().UTC(), job.CreatedAt, 2*time.Second)
-				require.WithinDuration(t, time.Now().UTC(), job.ScheduledAt, 2*time.Second)
+				requireDatabaseTime(t, before, job.CreatedAt)
+				requireDatabaseTime(t, before, job.ScheduledAt)
 
 				// UniqueKey and UniqueStates are not set in the insert params, so they should
 				// be nil and an empty slice respectively.
@@ -452,6 +453,7 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 		t.Run("MissingValuesDefaultAsExpected", func(t *testing.T) {
 			t.Parallel()
 
+			before := time.Now()
 			exec, _ := setup(ctx, t)
 
 			insertParams := make([]*riverdriver.JobInsertFastParams, 10)
@@ -503,8 +505,8 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 			require.NoError(t, err)
 			require.Len(t, jobsAfter, len(insertParams))
 			for _, job := range jobsAfter {
-				require.WithinDuration(t, time.Now().UTC(), job.CreatedAt, 2*time.Second)
-				require.WithinDuration(t, time.Now().UTC(), job.ScheduledAt, 2*time.Second)
+				requireDatabaseTime(t, before, job.CreatedAt)
+				requireDatabaseTime(t, before, job.ScheduledAt)
 
 				// UniqueKey and UniqueStates are not set in the insert params, so they should
 				// be nil and an empty slice respectively.
@@ -582,6 +584,7 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 		t.Run("MissingCreatedAtDefaultsToNow", func(t *testing.T) {
 			t.Parallel()
 
+			before := time.Now()
 			exec, _ := setup(ctx, t)
 
 			insertParams := make([]*riverdriver.JobInsertFastParams, 10)
@@ -614,13 +617,14 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 			require.NoError(t, err)
 			require.Len(t, jobsAfter, len(insertParams))
 			for _, job := range jobsAfter {
-				require.WithinDuration(t, time.Now().UTC(), job.CreatedAt, 2*time.Second)
+				requireDatabaseTime(t, before, job.CreatedAt)
 			}
 		})
 
 		t.Run("MissingScheduledAtDefaultsToNow", func(t *testing.T) {
 			t.Parallel()
 
+			before := time.Now()
 			exec, _ := setup(ctx, t)
 
 			insertParams := make([]*riverdriver.JobInsertFastParams, 10)
@@ -652,7 +656,7 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 			require.NoError(t, err)
 			require.Len(t, jobsAfter, len(insertParams))
 			for _, job := range jobsAfter {
-				require.WithinDuration(t, time.Now().UTC(), job.ScheduledAt, 2*time.Second)
+				requireDatabaseTime(t, before, job.ScheduledAt)
 			}
 		})
 
@@ -724,6 +728,7 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 		t.Run("MinimalArgsWithDefaults", func(t *testing.T) {
 			t.Parallel()
 
+			before := time.Now()
 			exec, _ := setup(ctx, t)
 
 			job, err := exec.JobInsertFull(ctx, &riverdriver.JobInsertFullParams{
@@ -737,7 +742,7 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 			require.NoError(t, err)
 			require.Equal(t, 0, job.Attempt)
 			require.Nil(t, job.AttemptedAt)
-			require.WithinDuration(t, time.Now().UTC(), job.CreatedAt, 2*time.Second)
+			requireDatabaseTime(t, before, job.CreatedAt)
 			require.JSONEq(t, `{"encoded": "args"}`, string(job.EncodedArgs))
 			require.NotNil(t, job.Errors)
 			require.Empty(t, job.Errors)
