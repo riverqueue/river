@@ -251,6 +251,7 @@ func exerciseJobRead[TTx any](ctx context.Context, t *testing.T, executorWithTx 
 			require.NoError(t, err)
 			require.Nil(t, res.DecodeErrors)
 			require.Zero(t, res.RetryAfter)
+			require.False(t, res.RetryOnJobFinish)
 			return res.Jobs
 		}
 

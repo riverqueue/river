@@ -480,6 +480,9 @@ export class QueueProducer {
     const attempts = new Set<Promise<void>>();
     let claimFailures = 0;
     let databaseLikelyHasMore = false;
+    let finishes = 0;
+    let finishesBeforeClaim = 0;
+    let retryOnFinish = false;
     const { signal } = runtime;
     try {
       while (!signal.aborted) {
@@ -503,6 +506,9 @@ export class QueueProducer {
           if (limit <= 0 || runtime.paused) continue;
           runtime.lastClaimStartedAtMs = performance.now();
           const claimStartedAtMs = runtime.lastClaimStartedAtMs;
+          // Only a claim started after a finish satisfies a pending hint.
+          if (finishes !== finishesBeforeClaim) retryOnFinish = false;
+          finishesBeforeClaim = finishes;
           // A retry may have come due while waiting for cooldown or capacity.
           if (claimStartedAtMs >= runtime.retryAtMs) {
             runtime.retryAtMs = Number.POSITIVE_INFINITY;
@@ -561,6 +567,7 @@ export class QueueProducer {
               continue;
             }
             claimFailures = 0;
+            retryOnFinish ||= claim.retryOnJobFinish === true;
             const { retryAfterMs } = claim;
             if (
               retryAfterMs !== undefined &&
@@ -613,6 +620,9 @@ export class QueueProducer {
                 releaseCapacity();
                 // The attempt ended and its outcome went to the completer.
                 runtime.session?.jobFinished(job);
+                if (retryOnFinish && finishes === finishesBeforeClaim)
+                  runtime.wake?.();
+                finishes++;
               });
               attempts.add(attempt);
               void attempt.catch((error: unknown) => this.#context.fail(error));
@@ -629,7 +639,11 @@ export class QueueProducer {
           } finally {
             cancellations.end();
           }
-          if (databaseLikelyHasMore) continue;
+          if (
+            databaseLikelyHasMore ||
+            (retryOnFinish && finishes !== finishesBeforeClaim)
+          )
+            continue;
           if (claimedCount > 0) {
             await this.#waitForQueue(runtime, signal);
             continue;

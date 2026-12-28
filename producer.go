@@ -233,10 +233,9 @@ type producer struct {
 	// from the main goroutine.
 	cancelCh chan int64
 
-	// Set to true when the producer thinks it should trigger another fetch as
-	// soon as slots are available. This is written and read by the main
-	// goroutine.
-	fetchWhenSlotsAreAvailable bool
+	// Fetch again when a local job finishes, either because all worker slots
+	// were full or because the pilot requested it. Only the main loop uses it.
+	fetchOnJobFinish bool
 
 	// Receives completed jobs from workers. Written by completed workers, only
 	// read from main goroutine.
@@ -577,6 +576,8 @@ func (p *producer) handleControlNotification(workCtx context.Context) func(notif
 }
 
 func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
+	p.fetchOnJobFinish = false
+
 	var retry fetchRetry
 	defer retry.stop()
 
@@ -659,14 +660,7 @@ func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
 			retry.schedule(retryAfter)
 		case result := <-p.jobResultCh:
 			p.removeActiveJob(result)
-			if p.fetchWhenSlotsAreAvailable {
-				// If we missed a fetch because all worker slots were full, or if we
-				// fetched the maximum number of jobs on the last attempt, get a little
-				// more aggressive triggering the fetch limiter now that we have a slot
-				// available.
-				p.fetchWhenSlotsAreAvailable = false
-				p.fetchLimiter.Call()
-			}
+			p.maybeFetchOnJobFinish()
 		}
 	}
 }
@@ -713,7 +707,7 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 			// We have no slots for new jobs, so don't bother fetching. However, since
 			// we knew it was time to fetch, we keep track of what happened so we can
 			// trigger another fetch as soon as we have open slots.
-			p.fetchWhenSlotsAreAvailable = true
+			p.fetchOnJobFinish = true
 			return 0
 		}
 	}
@@ -721,6 +715,7 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 	// A fetched job may not have an executor yet. Keep unmatched cancellations
 	// only for this fetch so unrelated IDs cannot affect later fetches.
 	pendingCancelJobs := make(map[int64]struct{})
+	jobFinishedDuringFetch := false
 	go p.dispatchWork(workCtx, limit, fetchResultCh)
 
 	for {
@@ -728,22 +723,22 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 		case result := <-fetchResultCh:
 			if result.err != nil {
 				p.Logger.ErrorContext(workCtx, p.Name+": Error fetching jobs", slog.String("err", result.err.Error()), slog.String("queue", p.config.Queue))
-			} else if numLocked := len(result.jobs); numLocked > 0 {
+			} else if len(result.jobs) > 0 {
 				p.startNewExecutors(workCtx, result.jobs, result.decodeErrors, pendingCancelJobs)
+			}
 
-				if numLocked == limit {
-					// A full fetch suggests more jobs are waiting. A job may have
-					// finished while we were fetching, so check for a free slot
-					// before waiting for another completion.
-					p.fetchWhenSlotsAreAvailable = p.maxJobsToFetch() <= 0
-					if !p.fetchWhenSlotsAreAvailable {
-						p.fetchLimiter.Call()
-					}
-				}
+			// A full batch suggests more work is available. The pilot can
+			// also request a wakeup for an empty or partial batch.
+			if result.retryOnJobFinish || (limit > 0 && len(result.jobs) == limit) {
+				p.fetchOnJobFinish = true
+			}
+			if jobFinishedDuringFetch {
+				p.maybeFetchOnJobFinish()
 			}
 			return result.retryAfter
 		case result := <-p.jobResultCh:
 			p.removeActiveJob(result)
+			jobFinishedDuringFetch = true
 		case jobID := <-p.cancelCh:
 			if !p.maybeCancelJob(workCtx, jobID) {
 				pendingCancelJobs[jobID] = struct{}{}
@@ -884,6 +879,13 @@ func (p *producer) maybeCancelJob(ctx context.Context, id int64) bool {
 	return true
 }
 
+func (p *producer) maybeFetchOnJobFinish() {
+	if p.fetchOnJobFinish {
+		p.fetchOnJobFinish = false
+		p.fetchLimiter.Call()
+	}
+}
+
 func (p *producer) metricEmitHooksFromLookup() []rivertype.HookMetricEmit {
 	pluginLookup := p.config.PluginLookupGlobal
 	if pluginLookup == nil {
@@ -963,9 +965,10 @@ func (p *producer) dispatchWork(workCtx context.Context, count int, fetchResultC
 	}
 
 	fetchResultCh <- producerFetchResult{
-		decodeErrors: res.DecodeErrors,
-		jobs:         res.Jobs,
-		retryAfter:   res.RetryAfter,
+		decodeErrors:     res.DecodeErrors,
+		jobs:             res.Jobs,
+		retryAfter:       res.RetryAfter,
+		retryOnJobFinish: res.RetryOnJobFinish,
 	}
 }
 
@@ -1324,10 +1327,11 @@ func (r *fetchRetry) stop() {
 }
 
 type producerFetchResult struct {
-	decodeErrors map[int64]error
-	err          error
-	jobs         []*rivertype.JobRow
-	retryAfter   time.Duration
+	decodeErrors     map[int64]error
+	err              error
+	jobs             []*rivertype.JobRow
+	retryAfter       time.Duration
+	retryOnJobFinish bool
 }
 
 type errorHandlerAdapter struct {

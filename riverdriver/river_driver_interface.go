@@ -489,6 +489,12 @@ type JobGetAvailableResult struct {
 	// Only the earliest pending retry is kept. A fetch starting at or after
 	// the deadline satisfies it, so request a new delay if still needed.
 	RetryAfter time.Duration
+
+	// RetryOnJobFinish requests another debounced fetch when a job finishes
+	// on this producer, even if no jobs were locked. A job that finished
+	// during this fetch counts. The request survives intervening fetches
+	// until the next local completion, which may not yet be persisted.
+	RetryOnJobFinish bool
 }
 
 type JobGetByIDParams struct {

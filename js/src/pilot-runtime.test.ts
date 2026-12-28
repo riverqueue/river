@@ -496,6 +496,84 @@ describe("producer claim timing", () => {
     await run.stop();
   });
 
+  it("rearms a partial claim on completion when requested", async () => {
+    const claims: number[] = [];
+    const { client } = setup(
+      () => ({
+        claim({ attemptedBy }) {
+          claims.push(performance.now());
+          if (claims.length > 1) return Promise.resolve({ jobs: [] });
+          const row = {
+            ...jobRow(1n),
+            attempt: 1,
+            attemptedBy: [attemptedBy],
+            state: "running" as const,
+          };
+          return Promise.resolve({ jobs: [row], retryOnJobFinish: true });
+        },
+      }),
+      { queues: { default: queue } }
+    );
+    const run = await client.start();
+    await vi.advanceTimersByTimeAsync(500);
+    await run.stop();
+    expect(claims).toEqual([0, 100]);
+  });
+
+  it.each([
+    { finish: "after", hint: 1 },
+    { finish: "during", hint: 1 },
+    { finish: "during", hint: 2 },
+  ])(
+    "consumes claim $hint's hint once on a finish $finish an empty claim",
+    async ({ finish, hint }) => {
+      const claims: number[] = [];
+      const first = deferred();
+      const second = deferred();
+      const emptyClaim = deferred();
+      const { client } = setup(
+        () => ({
+          async claim({ attemptedBy }) {
+            claims.push(performance.now());
+            if (claims.length === 1) {
+              const jobs = [1n, 2n].map((id) => ({
+                ...jobRow(id),
+                attempt: 1,
+                attemptedBy: [attemptedBy],
+                state: "running" as const,
+              }));
+              return { jobs, retryAfterMs: 100, retryOnJobFinish: hint === 1 };
+            }
+            if (claims.length === 2) {
+              if (finish === "during") await emptyClaim.promise;
+              if (hint === 2) return { jobs: [], retryOnJobFinish: true };
+            }
+            return { jobs: [] };
+          },
+        }),
+        {
+          queues: { default: { ...queue, maxWorkers: 3 } },
+          workers: new Workers().add(job, async ({ job: row }) => {
+            await (row.id === 1n ? first : second).promise;
+          }),
+        }
+      );
+
+      const run = await client.start();
+      await vi.advanceTimersByTimeAsync(110);
+
+      first.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(10);
+      emptyClaim.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(100);
+
+      second.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(200);
+      await run.stop();
+      expect(claims).toEqual([0, 100, 200]);
+    }
+  );
+
   it("retries a partial batch once and only on its own queue", async () => {
     const claims: string[] = [];
     const finished: bigint[] = [];

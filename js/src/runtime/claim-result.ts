@@ -22,7 +22,7 @@ export function checkClaimResult(
   fail: (reason: string) => never
 ): { readonly checked: JobClaimResult; readonly rows: readonly ClaimedRow[] } {
   if (typeof result !== "object" || result === null) fail("no claim result");
-  const { decodeErrors, jobs, retryAfterMs } =
+  const { decodeErrors, jobs, retryAfterMs, retryOnJobFinish } =
     result as Partial<JobClaimResult>;
   if (!Array.isArray(jobs)) fail("a result without a job list");
   if (decodeErrors !== undefined && !(decodeErrors instanceof Map)) {
@@ -50,6 +50,7 @@ export function checkClaimResult(
       decodeErrors: errors,
       jobs: Object.freeze([...(jobs as readonly JobRow[])]),
       ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      ...(retryOnJobFinish === undefined ? {} : { retryOnJobFinish }),
     }),
     rows,
   };

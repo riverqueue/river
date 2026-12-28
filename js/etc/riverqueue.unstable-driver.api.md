@@ -615,6 +615,11 @@ export interface JobClaimResult {
    * the fetch cooldown.
    */
   readonly retryAfterMs?: number;
+  /**
+   * Request one more claim when a local attempt on this queue finishes,
+   * including during this claim. Intervening claims don't cancel the request.
+   */
+  readonly retryOnJobFinish?: boolean;
 }
 ```
 
