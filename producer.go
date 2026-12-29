@@ -721,10 +721,13 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 				p.startNewExecutors(workCtx, result.jobs, result.decodeErrors, pendingCancelJobs)
 
 				if numLocked == limit {
-					// Fetch returned the maximum number of jobs that were requested,
-					// implying there may be more in the queue. Trigger another fetch when
-					// slots are available.
-					p.fetchWhenSlotsAreAvailable = true
+					// A full fetch suggests more jobs are waiting. A job may have
+					// finished while we were fetching, so check for a free slot
+					// before waiting for another completion.
+					p.fetchWhenSlotsAreAvailable = p.maxJobsToFetch() <= 0
+					if !p.fetchWhenSlotsAreAvailable {
+						p.fetchLimiter.Call()
+					}
 				}
 			}
 			return

@@ -864,8 +864,8 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		// computes a limit of one before the test holds it pending.
 		// Completing the active job must be processed without waiting for the
 		// fetch, reopening both slots before the fetched job occupies one.
-		// A third queued job verifies that the producer continues fetching and
-		// runs the remaining work.
+		// Two more jobs verify that the producer refills a slot whether it
+		// opens during the fetch or after dispatch.
 		//
 		// The test also reads capacity throughout these active-job changes,
 		// exercising the shared-state boundary so the race detector can catch
@@ -876,7 +876,7 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		producer.config.FetchPollInterval = time.Hour
 		producer.config.MaxWorkers = 2
 
-		const numJobs = 3
+		const numJobs = 4
 
 		type JobArgs struct {
 			testutil.JobArgsReflectKind[JobArgs]
@@ -943,6 +943,7 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 
 		mustInsert(ctx, t, producer, bundle, &JobArgs{JobIndex: 1})
 		mustInsert(ctx, t, producer, bundle, &JobArgs{JobIndex: 2})
+		mustInsert(ctx, t, producer, bundle, &JobArgs{JobIndex: 3})
 		producer.TriggerJobFetch()
 
 		secondFetchLimit := riversharedtest.WaitOrTimeout(t, secondFetchStarted)
@@ -995,29 +996,27 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		waitForCapacity(2)
 		unblockSecondFetch <- struct{}{}
 
-		// The fetch keeps its original limit of one, so it starts only job 1 and
-		// leaves job 2 queued. The third fetch may calculate its limit while job 1
-		// is still active (one slot) or after its completion is processed (two
-		// slots).
+		// The fetch keeps its original limit of one, so it starts only job 1.
+		// Keep that job running so its completion can't trigger another fetch
+		// and hide a missed wakeup when job 0 finished during the fetch.
 		require.Equal(t, 1, riversharedtest.WaitOrTimeout(t, jobStarted))
 		waitForCapacity(1)
 
-		releaseJob[1] <- struct{}{}
-		waitForCapacity(2)
-
-		thirdFetchLimit := riversharedtest.WaitOrTimeout(t, thirdFetchStarted)
-		require.Contains(t, []int{1, 2}, thirdFetchLimit)
+		require.Equal(t, 1, riversharedtest.WaitOrTimeout(t, thirdFetchStarted))
 		unblockThirdFetch <- struct{}{}
 
-		// After job 2 starts, wait for the reader to observe the final transition
-		// back to capacity one. Stop it before releasing job 2, then require all
-		// three jobs to complete.
+		// Both slots should be occupied before either remaining job finishes.
 		require.Equal(t, 2, riversharedtest.WaitOrTimeout(t, jobStarted))
-		waitForCapacity(1)
+		waitForCapacity(0)
 		stopCapacityRead()
 		riversharedtest.WaitOrTimeout(t, capacityReadDone)
 
+		// With no free slots after the third fetch, the next completion
+		// must trigger a fetch for the last job.
+		releaseJob[1] <- struct{}{}
+		require.Equal(t, 3, riversharedtest.WaitOrTimeout(t, jobStarted))
 		releaseJob[2] <- struct{}{}
+		releaseJob[3] <- struct{}{}
 		updates := riversharedtest.WaitOrTimeoutN(t, bundle.jobUpdates, numJobs)
 		for _, update := range updates {
 			require.Equal(t, rivertype.JobStateCompleted, update.Job.State)

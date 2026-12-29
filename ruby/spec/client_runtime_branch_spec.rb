@@ -430,25 +430,67 @@ RSpec.describe River::ClientRuntime do
     now = 100.0
     fetched_at = []
     waits = []
+    limits = []
     job = row
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_| nil }
-    driver.define_singleton_method(:job_get_available) do |**|
+    driver.define_singleton_method(:job_get_available) do |max:, **|
+      limits << max
       fetched_at << now
       [job]
     end
     value = runtime(driver: driver)
     value.define_singleton_method(:monotonic_now) { now }
-    value.define_singleton_method(:launch) { |_| @stop_requested = true if fetched_at.length == 2 }
+    value.define_singleton_method(:launch) do |launched|
+      if fetched_at.length == 1
+        @running[launched.id] = {queue: "branch"}
+      else
+        @stop_requested = true
+      end
+    end
     value.define_singleton_method(:wait) do |duration|
+      @running.clear # The first job finishes during the cooldown.
       waits << duration
       now += (waits.length == 1) ? 0.25 : duration
+    end
+
+    value.send(:producer_loop, "branch", River::QueueConfig.new(max_workers: 2, fetch_cooldown: 1, fetch_poll_interval: 1))
+
+    expect(fetched_at).to eq([100.0, 101.0])
+    expect(limits).to eq([2, 2])
+    expect(waits).to eq([1.0, 0.75])
+  end
+
+  it "still waits for cooldown if a full queue frees a slot while checking for a pause" do
+    now = 100.0
+    fetched_at = []
+    job = row
+    driver = Object.new
+    value = runtime(driver: driver, queues: {"branch" => 1})
+    driver.define_singleton_method(:queue_get) do |queue|
+      if fetched_at.length == 1
+        value.instance_variable_get(:@running).clear
+        value.send(:wake_queue, queue)
+      end
+      nil
+    end
+    driver.define_singleton_method(:job_get_available) do |**|
+      fetched_at << now
+      [job]
+    end
+    value.define_singleton_method(:monotonic_now) { now }
+    value.define_singleton_method(:wait) { |duration| now += duration }
+    value.define_singleton_method(:launch) do |launched|
+      if fetched_at.length == 1
+        @running[launched.id] = {queue: "branch"}
+      else
+        @stop_requested = true
+      end
     end
 
     value.send(:producer_loop, "branch", River::QueueConfig.new(max_workers: 1, fetch_cooldown: 1, fetch_poll_interval: 1))
 
     expect(fetched_at).to eq([100.0, 101.0])
-    expect(waits).to eq([1.0, 0.75])
   end
 
   it "stops a producer woken during its fetch cooldown without another fetch" do
