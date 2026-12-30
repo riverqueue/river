@@ -73,14 +73,16 @@ export async function queueUpsert(
   return toQueueRow(row);
 }
 
-/** Delete stale queue rows in stable name order. */
+/** Delete stale queue rows, returning the deleted names in order. */
 export async function queueDeleteExpired(
   db: PgDatabase,
   params: { max: number; updatedAtHorizon: Temporal.Instant },
   options?: PgOperationOptions
-): Promise<readonly PgQueueRow[]> {
+): Promise<readonly string[]> {
   validateLimit(params.max, "expired queue maximum");
-  const result = await db.query<PgQueueDatabaseRow>(
+  // Only names are returned, like River for Go, so a queue whose metadata can't
+  // be decoded can't keep every expired queue from being deleted.
+  const result = await db.query<Pick<PgQueueDatabaseRow, "name">>(
     "queueDeleteExpired",
     `
       DELETE FROM ${db.table("river_queue")}
@@ -90,14 +92,14 @@ export async function queueDeleteExpired(
         ORDER BY name ASC
         LIMIT $2::int
       )
-      RETURNING *, metadata::text AS metadata_text
+      RETURNING name
     `,
     [instantParameter(params.updatedAtHorizon), params.max],
     options
   );
   return result.rows
-    .sort((left, right) => left.name.localeCompare(right.name))
-    .map(toQueueRow);
+    .map(({ name }) => name)
+    .sort((left, right) => left.localeCompare(right));
 }
 
 /** List persisted queues in canonical name order. */

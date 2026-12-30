@@ -87,7 +87,7 @@ export function mapOneJobPartial(
 }
 
 /** Decode a raw job row exactly, throwing if any field can't be decoded. */
-export function toJobRow(row: PgJobRow): JobRow {
+function toJobRow(row: PgJobRow): JobRow {
   const { error, job } = toJobRowPartial(row);
   if (error !== undefined) throw error;
   return job;
@@ -96,7 +96,8 @@ export function toJobRow(row: PgJobRow): JobRow {
 /**
  * Decode a raw job row, leaving any `args`, `metadata`, or `errors` value
  * that can't be decoded empty and returning the decode error alongside, so
- * one bad row can't fail a claim, a completion batch, or the rescuer.
+ * one bad row can't fail a claim, a completion batch, the rescuer, or the
+ * scheduler.
  */
 export function toJobRowPartial(row: PgJobRow): {
   readonly error?: Error;

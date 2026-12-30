@@ -31,7 +31,7 @@ import { notifyInsert } from "./notify.js";
 import { instantParameter, validateLimit } from "./params.js";
 import { queueDeleteExpired } from "./queues.js";
 import type { PgJobRow, PgScheduleRow } from "./rows.js";
-import { toJobRow, toJobRowPartial } from "./rows.js";
+import { toJobRowPartial } from "./rows.js";
 
 /** Statement timeout for dropping an aborted reindex's artifacts. */
 const REINDEX_CLEANUP_TIMEOUT_MS = 15_000;
@@ -301,9 +301,11 @@ export async function jobSchedule(
     ],
     options
   );
+  // A row that can't be fully decoded is still scheduled and returned with
+  // those fields empty, so it can't keep every other job from being scheduled.
   return result.rows.map((row) => ({
     conflictDiscarded: row.conflict_discarded,
-    job: toJobRow(row),
+    job: toJobRowPartial(row).job,
   }));
 }
 

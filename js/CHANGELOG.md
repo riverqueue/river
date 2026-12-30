@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed one job with `args`, `metadata`, or `errors` that JavaScript can't decode stopping the job scheduler on Postgres. [PR #1651](https://github.com/riverqueue/river/pull/1651).
+
+  Any batch of due jobs that included such a job failed and was rolled back, and the next run tried the same job again. While a JavaScript client was leader, scheduled and retryable jobs could stop being made available, including jobs for River clients in other languages. For example, this happened when a job's `args` were a JSON array instead of an object. The scheduler now makes the job available like any other. A JavaScript client that works it fails the attempt with the decode error.
+- Fixed one expired queue with `metadata` that JavaScript can't decode stopping the cleanup of other expired queues on Postgres. [PR #1651](https://github.com/riverqueue/river/pull/1651).
 - Fixed the job scheduler on Postgres discarding every copy of a unique job, so that its work never ran. [PR #1649](https://github.com/riverqueue/river/pull/1649).
 
   This affected unique jobs whose `byState` excludes `retryable`, which allows a retryable job to share a unique key with a newer scheduled job. When both were due in the same scheduler batch, both were discarded with `unique_key_conflict` set to `scheduler_discarded` in their metadata. The scheduler now keeps the job that already holds the unique key and discards the others. Jobs weren't affected if every job sharing the key used the default unique states. Thanks [@Rohit-Dnath](https://github.com/Rohit-Dnath) for reporting this in [#1620](https://github.com/riverqueue/river/issues/1620), and [@wangentong50-cmyk](https://github.com/wangentong50-cmyk) for proposing a fix in [PR #1626](https://github.com/riverqueue/river/pull/1626).
