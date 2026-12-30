@@ -289,8 +289,7 @@ class RunHandleTest {
       assertEquals(Job.State.COMPLETED, client.jobs().get(good.id()).state());
       assertEquals(1, client.jobs().get(bad.id()).errors().size());
       assertEquals(2, attempts.get());
-      // A rolled-back completion batch may report the same failure for both claims.
-      assertFalse(reported.isEmpty());
+      // Nothing is reported if both claims shared a batch, because its halves are retried at once.
       assertTrue(
           reported.stream()
               .allMatch(error -> error.toString().contains("transient completion failure")));
@@ -1133,7 +1132,7 @@ class RunHandleTest {
   }
 
   /** Whether another connection is waiting for a lock held by this one. */
-  private static boolean blocksAnother(Database database, int pid) throws SQLException {
+  static boolean blocksAnother(Database database, int pid) throws SQLException {
     try (var connection = database.connection();
         var statement =
             Sql.prepare(

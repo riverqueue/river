@@ -704,8 +704,8 @@ Call `context.checkpoint(connection, cursorValue)` inside `stepWithCursor` to
 save cursor progress. A retry resumes that cursor step; a checkpoint without a
 cursor skips a completed ordinary step. The connection must have auto-commit
 disabled. Let transaction failures propagate out of the step so a rollback leaves
-the last committed checkpoint authoritative. Neither overload commits the caller's
-transaction.
+the last committed checkpoint authoritative. Progress buffered before a checkpoint
+that rolls back may be repeated. Neither overload commits the caller's transaction.
 
 Commit the transaction before the step callback returns successfully, and propagate
 transaction and commit errors from that callback. A successful callback marks the
@@ -900,7 +900,10 @@ A graceful-stop timeout leaves attempts running; call `stop()` again to keep
 waiting or `stopAndCancel()` to request cancellation. Attempt timeouts continue
 to apply during graceful stop. Once a handler returns, River retains its worker
 slot until completion is committed, retrying transient database failures even
-if the handler left its thread interrupted.
+if the handler left its thread interrupted. Only a result that the database
+keeps rejecting, such as for a null character, is dropped after three tries. A
+client that's stopping does the same with a result that keeps timing out, such
+as because another transaction has locked the job's row.
 
 A normal handler return reports success, including after a shutdown signal.
 If a handler exits with work unfinished, call `context.checkCancelled()` or

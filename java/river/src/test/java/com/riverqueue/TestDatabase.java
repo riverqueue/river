@@ -4,6 +4,8 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -109,6 +111,22 @@ final class TestDatabase implements AfterEachCallback {
                       });
                 });
     return new Database(source, database.dialect()).withSchema(database.schema());
+  }
+
+  /** Prepares a query that claims jobs as another client would. */
+  static PreparedStatement claim(
+      Connection connection, Database database, Object now, String clientId, String queue, int max)
+      throws SQLException {
+    return Sql.prepareNamed(
+        connection,
+        Sql.query(database, "JobGetAvailable"),
+        Sql.param("attempted_by", clientId),
+        Sql.param("kind", null),
+        Sql.param("kind_filter", false),
+        Sql.param("max_attempted_by", 100),
+        Sql.param("max_to_lock", max),
+        Sql.param("now", now),
+        Sql.param("queue", queue));
   }
 
   static Database sqlite(Path file) {
