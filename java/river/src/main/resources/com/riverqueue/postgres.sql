@@ -111,28 +111,125 @@ DELETE FROM {schema}river_migration WHERE version=?
 SELECT version FROM {schema}river_migration WHERE line='main' ORDER BY version
 -- name: migration_versions_legacy
 SELECT version FROM {schema}river_migration ORDER BY version
--- name: list
-SELECT {columns} FROM {schema}river_job WHERE {where} ORDER BY {order} LIMIT ?
--- name: list_deletable
-SELECT {columns} FROM {schema}river_job WHERE {where} AND state != 'running' ORDER BY {order} LIMIT ?
+-- name: JobList
+SELECT *
+FROM {schema}river_job
+WHERE {where}
+ORDER BY {order}
+LIMIT @max::int
+
 -- name: cursor_id
-(id {comparison} ?)
+(id {comparison} @after_id)
+
 -- name: cursor_null_asc
-({field} IS NULL AND id > ?)
+("{field}" IS NULL AND "id" > @after_id)
+
 -- name: cursor_null_desc
-({field} IS NOT NULL OR id < ?)
+("{field}" IS NOT NULL OR "id" < @after_id)
+
 -- name: cursor_time
-({field} {comparison} ? OR ({field} = ? AND id {comparison} ?))
+("{field}" {comparison} @cursor_time OR ("{field}" = @cursor_time AND "id" {comparison} @after_id))
+
 -- name: cursor_time_nullable
-({field} > ? OR ({field} = ? AND id > ?) OR {field} IS NULL)
--- name: delete
-DELETE FROM {schema}river_job WHERE id=? AND state != 'running' RETURNING {columns}
--- name: delete_filtered
-DELETE FROM {schema}river_job WHERE {where} AND id=? AND state != 'running' RETURNING {columns}
--- name: retry
-UPDATE {schema}river_job SET state='available', finalized_at=NULL, metadata=metadata - 'cancel_attempted_at',
-max_attempts=CASE WHEN attempt=max_attempts THEN max_attempts+1 ELSE max_attempts END, scheduled_at=?
-WHERE id=? AND state != 'running' AND NOT (state='available' AND scheduled_at < ?) RETURNING {columns}
+("{field}" > @cursor_time OR ("{field}" = @cursor_time AND "id" > @after_id) OR "{field}" IS NULL)
+
+-- Notes on JobDelete:
+--
+-- Running jobs are left alone.
+--
+-- The state is checked on the locked row. `river_job` is read as it was when the
+-- query started, which can be outdated if it waited for another transaction that
+-- changed the job.
+--
+-- Java also returns `changed`, which tells whether this query deleted the job.
+-- name: JobDelete
+WITH job_to_delete AS (
+    SELECT *
+    FROM {schema}river_job
+    WHERE river_job.id = @id
+    FOR UPDATE
+),
+deleted_job AS (
+    DELETE
+    FROM {schema}river_job
+    USING job_to_delete
+    WHERE river_job.id = job_to_delete.id
+        AND job_to_delete.state != 'running'
+    RETURNING river_job.*
+)
+SELECT *, false AS changed
+FROM job_to_delete
+WHERE id NOT IN (SELECT id FROM deleted_job)
+UNION
+SELECT *, true
+FROM deleted_job
+
+-- Notes on JobDeleteMany:
+--
+-- The last `SELECT` is necessary because there's no other way to define the order
+-- records come back in from a `DELETE` statement.
+-- name: JobDeleteMany
+WITH jobs_to_delete AS (
+    SELECT *
+    FROM {schema}river_job
+    WHERE {where}
+        AND state != 'running'
+    ORDER BY {order}
+    LIMIT @max::int
+    FOR UPDATE
+    SKIP LOCKED
+),
+deleted_jobs AS (
+    DELETE FROM {schema}river_job
+    WHERE id IN (SELECT id FROM jobs_to_delete)
+    RETURNING *
+)
+SELECT *
+FROM deleted_jobs
+ORDER BY {order}
+
+-- Notes on JobRetry:
+--
+-- `cancel_attempted_at` is removed because a cancellation requested during an
+-- earlier attempt must not cancel the next one.
+--
+-- Running jobs are left alone, as are jobs that are already available with a prior
+-- `scheduled_at`.
+--
+-- The job's state and schedule are checked on the locked row, as in JobDelete.
+--
+-- Java also returns `changed`, which tells whether this query changed the job.
+-- name: JobRetry
+WITH job_to_update AS (
+    SELECT *
+    FROM {schema}river_job
+    WHERE river_job.id = @id
+    FOR UPDATE
+),
+updated_job AS (
+    UPDATE {schema}river_job
+    SET
+        state = 'available',
+        max_attempts = CASE WHEN river_job.attempt = river_job.max_attempts THEN river_job.max_attempts + 1 ELSE river_job.max_attempts END,
+        finalized_at = NULL,
+        metadata = river_job.metadata - 'cancel_attempted_at',
+        scheduled_at = coalesce(@now::timestamptz, now())
+    FROM job_to_update
+    WHERE river_job.id = job_to_update.id
+        AND job_to_update.state != 'running'
+        AND NOT (
+            job_to_update.state = 'available'
+            AND job_to_update.scheduled_at < coalesce(@now::timestamptz, now())
+        )
+    RETURNING river_job.*
+)
+SELECT *, false AS changed
+FROM job_to_update
+WHERE id NOT IN (SELECT id FROM updated_job)
+UNION
+SELECT *, true
+FROM updated_job
+
 -- name: reset_jobs
 DELETE FROM {schema}river_job
 -- name: reset_queues
@@ -150,36 +247,106 @@ SELECT pg_advisory_lock(1789812276)
 SELECT to_regclass('{schema}river_migration') IS NOT NULL
 -- name: migration_has_line
 SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=coalesce(nullif('{schema_name}',''),current_schema()) AND table_name='river_migration' AND column_name='line')
--- name: lock_get
-SELECT {columns} FROM {schema}river_job WHERE id=? FOR UPDATE
--- name: cancel
-UPDATE {schema}river_job SET state=CASE WHEN state='running' THEN state ELSE 'cancelled' END,
-finalized_at=CASE WHEN state='running' THEN finalized_at ELSE ? END,
-metadata=jsonb_set(metadata,'{cancel_attempted_at}',?::jsonb,true)
-WHERE id=? AND state NOT IN ('cancelled','completed','discarded') AND finalized_at IS NULL RETURNING {columns}
--- name: update
-UPDATE {schema}river_job SET metadata=metadata||?::jsonb WHERE id=? RETURNING {columns}
+-- Notes on JobCancel:
+--
+-- If the job is actively running, we want to let its current client and producer
+-- handle the cancellation. Otherwise, immediately cancel it.
+--
+-- `cancel_attempted_at` marks the job as cancelled by query so that the rescuer
+-- knows not to rescue it, even if it gets stuck in the running state.
+--
+-- Java also returns `changed`, which tells whether this query changed the job.
+-- name: JobCancel
+WITH locked_job AS (
+    SELECT
+        id, queue, state, finalized_at
+    FROM {schema}river_job
+    WHERE river_job.id = @id
+    FOR UPDATE
+),
+notification AS (
+    SELECT
+        id,
+        CASE WHEN @notify::boolean THEN pg_notify(
+            concat(coalesce(@schema::text, current_schema()), '.', @control_topic::text),
+            json_build_object('action', 'cancel', 'job_id', id, 'queue', queue)::text
+        ) END
+    FROM
+        locked_job
+    WHERE
+        state NOT IN ('cancelled', 'completed', 'discarded')
+        AND finalized_at IS NULL
+),
+updated_job AS (
+    UPDATE {schema}river_job
+    SET
+        state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
+        finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE coalesce(@now::timestamptz, now()) END,
+        metadata = jsonb_set(metadata, '{cancel_attempted_at}'::text[], @cancel_attempted_at::jsonb, true)
+    FROM notification
+    WHERE river_job.id = notification.id
+    RETURNING river_job.*
+)
+SELECT *, false AS changed
+FROM (
+    SELECT *
+    FROM {schema}river_job
+    WHERE id = @id::bigint
+    FOR UPDATE
+) AS fallback_job
+WHERE fallback_job.id NOT IN (SELECT id FROM updated_job)
+UNION
+SELECT *, true
+FROM updated_job
+
+-- Notes on JobUpdate:
+--
+-- `expected_attempt` and `expected_attempted_at` optionally identify the attempt
+-- that a job must still be on to be updated. They're checked while locking the
+-- job so that an attempt that's claimed at the same time is seen.
+-- name: JobUpdate
+WITH locked_job AS (
+    SELECT id
+    FROM {schema}river_job
+    WHERE river_job.id = @id
+      AND (NOT @expected_attempt_do_check::boolean OR river_job.attempt = @expected_attempt::int)
+      AND (NOT @expected_attempted_at_do_check::boolean OR river_job.attempted_at = @expected_attempted_at::timestamptz)
+    FOR UPDATE
+)
+UPDATE {schema}river_job
+SET
+    metadata = CASE WHEN @metadata_do_merge::boolean THEN metadata || @metadata::jsonb ELSE metadata END
+FROM
+    locked_job
+WHERE river_job.id = locked_job.id
+RETURNING river_job.*
+
+-- name: filter_state
+state = @state::{schema}river_job_state
+
 -- name: filter_metadata
-metadata @> ?::jsonb
+metadata @> @metadata_fragment::jsonb
+
 -- name: filter_tags_all
-tags @> ARRAY(SELECT jsonb_array_elements_text(?::jsonb))::varchar[]
+tags @> @tags_all
+
 -- name: filter_tags_any
-tags && ARRAY(SELECT jsonb_array_elements_text(?::jsonb))::varchar[]
+tags && @tags_any
 
 -- name: filter_ids
-id IN (SELECT jsonb_array_elements_text(?::jsonb)::bigint)
+id = any(@id)
 
 -- name: filter_kinds
-kind IN (SELECT jsonb_array_elements_text(?::jsonb)::text)
+kind = any(@kind)
 
 -- name: filter_priorities
-priority IN (SELECT jsonb_array_elements_text(?::jsonb)::integer)
+priority = any(@priority)
 
 -- name: filter_queues
-queue IN (SELECT jsonb_array_elements_text(?::jsonb)::text)
+queue = any(@queue)
 
 -- name: filter_states
-state::text IN (SELECT jsonb_array_elements_text(?::jsonb)::text)
+state = any(@state::{schema}river_job_state[])
 
 -- name: QueuePause
 UPDATE {schema}river_queue

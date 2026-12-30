@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On Postgres, `jobs().deleteMany` now skips jobs that another transaction is changing instead of waiting for it, and skipped jobs no longer reduce the size of the deleted batch. On SQLite, it now returns the deleted jobs ordered by ID. This matches River for Go. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - `insertMany` now inserts the whole batch with one statement, like River for Go, and sends one notification per queue that received an available job. Insert hooks for all jobs of a batch now run before any of them is inserted. Arguments are encoded before middleware and hooks run, so changing a mutable argument object there no longer affects the inserted job. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Rebuilding an index now times out after a minute by default, like River for Go. Previously, it timed out after five minutes. Use the new `Client.Builder.reindexTimeout` to raise or remove the limit if you have indexes that take longer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - If a transaction that calls `WorkContext.checkpoint` rolls back, a retry may now repeat steps that finished since the last stored checkpoint, like River for Go. Previously, their progress was restored. [PR #1656](https://github.com/riverqueue/river/pull/1656).
@@ -19,9 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Workers no longer read every running job in the database twenty times a second to look for cancellations. Like River for Go, they check only the jobs they're working: once a minute while they receive notifications, and otherwise every two seconds. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 
   With `pollOnly`, or if the database doesn't support notifications, cancelling a running job can now take up to about two seconds.
+- Listing and bulk deletion filters can now use indexes on Postgres. Previously, filtering a large table by state could read every row. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 
 ### Fixed
 
+- The times at which jobs are finalized when cancelled and scheduled when retried now come from the database's clock, unless the application configures its own clock, like River for Go. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Jobs inserted without a scheduled time now use the database's clock, unless the application configures its own clock, so a client whose clock is ahead no longer delays them. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Workers now claim jobs and measure job timeouts independently of the client's clock, like River for Go. Previously, a client whose clock was ahead started scheduled jobs early, and one whose clock was behind started them late. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - One job whose result the database rejects, such as for a null character in its output on Postgres, no longer prevents other jobs that finish at the same time from completing. After three tries, the result is dropped and reported to the error handler, and the job is left to be rescued. Previously, its worker tried again forever. A client that's stopping also gives up on a result that keeps timing out, such as because another transaction has locked the job's row. [PR #1656](https://github.com/riverqueue/river/pull/1656).
