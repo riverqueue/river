@@ -807,6 +807,24 @@ module River::Driver
     end
 
     # Finds conflicts and changes the whole pass in one statement.
+    #
+    # Starting in Postgres 17, column statistics are visible through
+    # materialized CTEs. That can lead to reading all of river_job to schedule a
+    # few jobs, so job_updates avoids depending on them in two ways:
+    #
+    # - It looks for conflicts with EXISTS for one job at a time. A join on
+    #   unique_key can be estimated at millions of rows when keys repeat across
+    #   finalized jobs.
+    # - It adds zero to id to hide the column's statistics from the final update.
+    #   Otherwise, a hash join that scans river_job can look cheaper than looking
+    #   up each job by ID.
+    #
+    # job_updates is MATERIALIZED because Postgres would otherwise repeat the
+    # EXISTS lookup for each use of discard.
+    #
+    # A job holding its key's unique slot conflicts with every other job in the
+    # batch that has the same key. unique_key_count makes those count as
+    # conflicts for the job itself too.
     private def runtime_schedule_postgres(now, max)
       now = runtime_time(now)
       runtime_query_rows(<<~SQL).map { |row| runtime_value(row, :queue) }
@@ -827,25 +845,27 @@ module River::Driver
                 CASE
                     WHEN unique_key IS NOT NULL AND unique_states IS NOT NULL THEN
                         ROW_NUMBER() OVER (PARTITION BY unique_key ORDER BY priority, scheduled_at, id)
-                END AS row_num
+                END AS row_num,
+                count(*) OVER (PARTITION BY unique_key) AS unique_key_count
             FROM jobs_to_schedule
         ),
-        unique_conflicts AS (
-            SELECT river_job.unique_key
-            FROM river_job
-            JOIN jobs_with_rownum
-                ON river_job.unique_key = jobs_with_rownum.unique_key
-                AND river_job.id != jobs_with_rownum.id
-            WHERE river_job.unique_key IS NOT NULL
-                AND river_job.unique_states IS NOT NULL
-                AND river_job_state_in_bitmask(river_job.unique_states, river_job.state)
-        ),
-        job_updates AS (
+        job_updates AS MATERIALIZED (
             SELECT
-                job.id,
-                job.row_num IS NOT NULL AND (uc.unique_key IS NOT NULL OR job.row_num > 1) AS discard
+                job.id + 0 AS id,
+                CASE
+                    WHEN job.row_num IS NULL THEN false
+                    WHEN job.row_num > 1 THEN true
+                    ELSE EXISTS (
+                        SELECT 1
+                        FROM river_job
+                        WHERE river_job.unique_key = job.unique_key
+                            AND (river_job.id != job.id OR job.unique_key_count > 1)
+                            AND river_job.unique_key IS NOT NULL
+                            AND river_job.unique_states IS NOT NULL
+                            AND river_job_state_in_bitmask(river_job.unique_states, river_job.state)
+                    )
+                END AS discard
             FROM jobs_with_rownum job
-            LEFT JOIN unique_conflicts uc ON job.unique_key = uc.unique_key
         )
         UPDATE river_job
         SET state = CASE WHEN job_updates.discard THEN 'discarded'::river_job_state ELSE 'available'::river_job_state END,

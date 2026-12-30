@@ -1409,55 +1409,41 @@ jobs_with_rownum AS (
                     ORDER BY priority, scheduled_at, id
                 )
             ELSE NULL
-        END AS row_num
+        END AS row_num,
+        count(*) OVER (PARTITION BY unique_key) AS unique_key_count
     FROM jobs_to_schedule
 ),
-unique_conflicts AS (
-    SELECT river_job.unique_key
-    FROM /* TEMPLATE: schema */river_job
-    JOIN jobs_with_rownum
-        ON river_job.unique_key = jobs_with_rownum.unique_key
-        AND river_job.id != jobs_with_rownum.id
-    WHERE
-        river_job.unique_key IS NOT NULL
-        AND river_job.unique_states IS NOT NULL
-        AND /* TEMPLATE: schema */river_job_state_in_bitmask(river_job.unique_states, river_job.state)
-),
-job_updates AS (
+job_updates AS MATERIALIZED (
     SELECT
-        job.id,
-        job.unique_key,
-        job.unique_states,
+        job.id + 0 AS id,
         CASE
-            WHEN job.row_num IS NULL THEN 'available'::/* TEMPLATE: schema */river_job_state
-            WHEN uc.unique_key IS NOT NULL THEN 'discarded'::/* TEMPLATE: schema */river_job_state
-            WHEN job.row_num = 1 THEN 'available'::/* TEMPLATE: schema */river_job_state
-            ELSE 'discarded'::/* TEMPLATE: schema */river_job_state
-        END AS new_state,
-        (job.row_num IS NOT NULL AND (uc.unique_key IS NOT NULL OR job.row_num > 1)) AS finalized_at_do_update,
-        (job.row_num IS NOT NULL AND (uc.unique_key IS NOT NULL OR job.row_num > 1)) AS metadata_do_update
+            WHEN job.row_num IS NULL THEN false
+            WHEN job.row_num > 1 THEN true
+            ELSE EXISTS (
+                SELECT 1
+                FROM /* TEMPLATE: schema */river_job
+                WHERE river_job.unique_key = job.unique_key
+                    AND (river_job.id != job.id OR job.unique_key_count > 1)
+                    AND river_job.unique_key IS NOT NULL
+                    AND river_job.unique_states IS NOT NULL
+                    AND /* TEMPLATE: schema */river_job_state_in_bitmask(river_job.unique_states, river_job.state)
+            )
+        END AS conflict_discarded
     FROM jobs_with_rownum job
-    LEFT JOIN unique_conflicts uc ON job.unique_key = uc.unique_key
-),
-updated_jobs AS (
-    UPDATE /* TEMPLATE: schema */river_job
-    SET
-        state        = job_updates.new_state,
-        finalized_at = CASE WHEN job_updates.finalized_at_do_update THEN coalesce($1::timestamptz, now())
-                            ELSE river_job.finalized_at END,
-        metadata     = CASE WHEN job_updates.metadata_do_update THEN river_job.metadata || '{"unique_key_conflict": "scheduler_discarded"}'::jsonb
-                            ELSE river_job.metadata END
-    FROM job_updates
-    WHERE river_job.id = job_updates.id
-    RETURNING
-        river_job.id,
-        job_updates.new_state = 'discarded'::/* TEMPLATE: schema */river_job_state AS conflict_discarded
 )
-SELECT
+UPDATE /* TEMPLATE: schema */river_job
+SET
+    state        = CASE WHEN job_updates.conflict_discarded THEN 'discarded'::/* TEMPLATE: schema */river_job_state
+                        ELSE 'available'::/* TEMPLATE: schema */river_job_state END,
+    finalized_at = CASE WHEN job_updates.conflict_discarded THEN coalesce($1::timestamptz, now())
+                        ELSE river_job.finalized_at END,
+    metadata     = CASE WHEN job_updates.conflict_discarded THEN river_job.metadata || '{"unique_key_conflict": "scheduler_discarded"}'::jsonb
+                        ELSE river_job.metadata END
+FROM job_updates
+WHERE river_job.id = job_updates.id
+RETURNING
     river_job.id, river_job.args, river_job.attempt, river_job.attempted_at, river_job.attempted_by, river_job.created_at, river_job.errors, river_job.finalized_at, river_job.kind, river_job.max_attempts, river_job.metadata, river_job.priority, river_job.queue, river_job.state, river_job.scheduled_at, river_job.tags, river_job.unique_key, river_job.unique_states,
-    updated_jobs.conflict_discarded
-FROM /* TEMPLATE: schema */river_job
-JOIN updated_jobs ON river_job.id = updated_jobs.id
+    job_updates.conflict_discarded::boolean AS conflict_discarded
 `
 
 type JobScheduleParams struct {

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed the job scheduler reading all of `river_job` on some runs, which got slower as the table grew. [PR #1646](https://github.com/riverqueue/river/pull/1646).
+
+  To find unique conflicts, the scheduler joined each batch of due jobs back to `river_job`. Postgres could overestimate how many rows that would return and scan the whole table instead of looking up each job. Large batches are more exposed on Postgres 17 and later, where the planner [uses column statistics from materialized CTEs](https://www.postgresql.org/docs/17/release-17.html#RELEASE-17-OPTIMIZER) ([postgres/postgres@f7816ae](https://postgr.es/c/f7816aec2)), especially when unique jobs' `byState` states exclude `completed` so that many completed jobs share a key. The scheduler now looks for at most one conflict per job. No migration or configuration change is needed.
 - Fixed a slow or failing heartbeat delaying other queues' heartbeats and pause or resume updates. [PR #1642](https://github.com/riverqueue/river/pull/1642).
 - Fixed a producer claiming another batch after its queue was paused during the fetch cooldown. [PR #1639](https://github.com/riverqueue/river/pull/1639).
 

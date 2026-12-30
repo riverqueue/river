@@ -13,14 +13,19 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/riverqueue/river/internal/notifier"
+	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/testfactory"
 	"github.com/riverqueue/river/rivershared/uniquestates"
+	"github.com/riverqueue/river/rivershared/util/dbutil"
 	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivertype"
 )
 
-func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithTx func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[TTx])) {
+func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
+	driverWithSchema func(ctx context.Context, t *testing.T, opts *riverdbtest.TestSchemaOpts) (riverdriver.Driver[TTx], string),
+	executorWithTx func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[TTx]),
+) {
 	t.Helper()
 
 	type testBundle struct {
@@ -711,6 +716,7 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 				sliceutil.Map(result, func(r *riverdriver.JobScheduleResult) int64 { return r.Job.ID }))
 			for _, scheduled := range result {
 				require.False(t, scheduled.ConflictDiscarded)
+				require.Equal(t, rivertype.JobStateAvailable, scheduled.Job.State)
 			}
 
 			// And then job3 scheduled.
@@ -734,6 +740,80 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 			updatedJob3, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job3.ID})
 			require.NoError(t, err)
 			require.Equal(t, rivertype.JobStateAvailable, updatedJob3.State)
+		})
+
+		// Postgres only: scheduling a few jobs shouldn't read all of a large job
+		// table. Starting in Postgres 17, the planner uses column statistics from
+		// materialized CTEs, which can make it vastly overestimate how many rows
+		// share a unique key and scan every job on each run.
+		t.Run("DoesNotReadWholeTable", func(t *testing.T) {
+			t.Parallel()
+
+			for _, testCase := range []struct {
+				name         string
+				uniqueKeySQL string
+				uniqueStates []rivertype.JobState
+			}{
+				{
+					name:         "DistinctUniqueKeys",
+					uniqueKeySQL: "'key-' || num",
+					uniqueStates: rivertype.UniqueOptsByStateDefault(),
+				},
+				{
+					name:         "RepeatedUniqueKeys",
+					uniqueKeySQL: "'key-' || num % 10",
+					uniqueStates: []rivertype.JobState{
+						rivertype.JobStateAvailable,
+						rivertype.JobStatePending,
+						rivertype.JobStateRetryable,
+						rivertype.JobStateRunning,
+						rivertype.JobStateScheduled,
+					},
+				},
+			} {
+				t.Run(testCase.name, func(t *testing.T) {
+					t.Parallel()
+
+					// Plans depend on a table's physical size, so use a separate
+					// schema instead of the one shared between test transactions.
+					driver, schema := driverWithSchema(ctx, t, nil)
+					if driver.DatabaseName() != riverdriver.DatabaseNamePostgres {
+						t.Skip("only Postgres has the planner statistics that this test depends on")
+					}
+
+					execTx, err := driver.GetExecutor().Begin(ctx)
+					require.NoError(t, err)
+					t.Cleanup(func() { dbutil.RollbackWithoutCancel(ctx, execTx) })
+
+					const numDue = 50
+					insertScheduleHistory(ctx, t, execTx, schema, 50_000, 200, testCase.uniqueKeySQL, testCase.uniqueStates)
+					insertScheduleDue(ctx, t, execTx, schema, numDue, testCase.uniqueStates)
+					require.NoError(t, execTx.Exec(ctx, "ANALYZE "+schema+".river_job"))
+
+					numRowsRead := func() int {
+						var numRead int
+						require.NoError(t, execTx.QueryRow(ctx, fmt.Sprintf(`
+							SELECT seq_tup_read + coalesce(idx_tup_fetch, 0)
+							FROM pg_stat_xact_user_tables
+							WHERE relid = '%s.river_job'::regclass
+						`, schema)).Scan(&numRead))
+						return numRead
+					}
+
+					numReadBefore := numRowsRead()
+
+					result, err := execTx.JobSchedule(ctx, &riverdriver.JobScheduleParams{Max: 500, Schema: schema})
+					require.NoError(t, err)
+					require.Len(t, result, numDue)
+
+					// Each due job needs only a few lookups. The limit leaves plenty
+					// of room for plan differences between Postgres versions while
+					// staying far below the size of the table.
+					numRead := numRowsRead() - numReadBefore
+					require.Positive(t, numRead, "expected Postgres to be tracking table statistics")
+					require.Less(t, numRead, 1_000)
+				})
+			}
 		})
 
 		t.Run("HandlesUniqueConflicts", func(t *testing.T) {
@@ -805,6 +885,19 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 			})
 			require.NoError(t, err)
 			require.Len(t, result, 3)
+
+			// Returned jobs reflect the update that was just made.
+			for _, scheduled := range result {
+				isConflict := scheduled.Job.ID == job1.ID
+				require.Equal(t, isConflict, scheduled.ConflictDiscarded)
+				require.Equal(t, isConflict, scheduled.Job.FinalizedAt != nil)
+				require.Equal(t, isConflict, gjson.GetBytes(scheduled.Job.Metadata, "unique_key_conflict").Exists())
+				if isConflict {
+					require.Equal(t, rivertype.JobStateDiscarded, scheduled.Job.State)
+				} else {
+					require.Equal(t, rivertype.JobStateAvailable, scheduled.Job.State)
+				}
+			}
 
 			updatedJob1, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job1.ID})
 			require.NoError(t, err)
@@ -1784,4 +1877,34 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T, executorWithT
 			require.Equal(t, job.State, updatedJob.State)
 		})
 	})
+}
+
+// insertScheduleDue inserts jobs that are ready to be scheduled, each with its
+// own unique key.
+func insertScheduleDue(ctx context.Context, tb testing.TB, exec riverdriver.Executor, schema string, numJobs int, uniqueStates []rivertype.JobState) {
+	tb.Helper()
+
+	require.NoError(tb, exec.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s.river_job (args, kind, max_attempts, scheduled_at, state, unique_key, unique_states)
+		SELECT '{}', 'schedule_test', 25, now() - interval '1 minute', 'scheduled', ('due-' || gen_random_uuid())::bytea, B'%08b'
+		FROM generate_series(1, %d)
+	`, schema, uniquestates.UniqueStatesToBitmask(uniqueStates), numJobs)))
+}
+
+// insertScheduleHistory inserts completed jobs, along with some scheduled in the
+// future, so that a job table resembles one that's been in use for a while.
+func insertScheduleHistory(ctx context.Context, tb testing.TB, exec riverdriver.Executor, schema string, numCompleted, numFuture int, uniqueKeySQL string, uniqueStates []rivertype.JobState) {
+	tb.Helper()
+
+	require.NoError(tb, exec.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s.river_job (args, finalized_at, kind, max_attempts, scheduled_at, state, unique_key, unique_states)
+		SELECT '{}', now(), 'schedule_test', 25, now() - interval '1 hour', 'completed', (%s)::bytea, B'%08b'
+		FROM generate_series(1, %d) AS num
+	`, schema, uniqueKeySQL, uniquestates.UniqueStatesToBitmask(uniqueStates), numCompleted)))
+
+	require.NoError(tb, exec.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s.river_job (args, kind, max_attempts, scheduled_at, state, unique_key, unique_states)
+		SELECT '{}', 'schedule_test', 25, now() + interval '1 day', 'scheduled', ('future-' || num)::bytea, B'%08b'
+		FROM generate_series(1, %d) AS num
+	`, schema, uniquestates.UniqueStatesToBitmask(uniqueStates), numFuture)))
 }

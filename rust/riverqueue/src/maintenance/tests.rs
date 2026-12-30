@@ -387,6 +387,93 @@ async fn rescuer_update_is_guarded_against_stale_selection() {
     }
 }
 
+/// Scheduling a few jobs shouldn't read all of a large job table. Starting in
+/// Postgres 17, the planner uses column statistics from materialized CTEs,
+/// which can make it vastly overestimate how many rows share a unique key and
+/// scan every job on each run.
+async fn assert_scheduler_does_not_read_whole_table(unique_key: &str, unique_states: &str) {
+    let database = TestDatabase::new("rmt_scheduler_plan").await;
+    let table = database.table("river_job");
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "INSERT INTO {table} (args, finalized_at, kind, max_attempts, scheduled_at, state, unique_key, unique_states) \
+         SELECT '{{}}', now(), 'schedule_test', 25, now() - interval '1 hour', 'completed', \
+            ({unique_key})::bytea, B'{unique_states}' \
+         FROM generate_series(1, 50000) AS num; \
+         INSERT INTO {table} (args, kind, max_attempts, scheduled_at, state, unique_key, unique_states) \
+         SELECT '{{}}', 'schedule_test', 25, now() + interval '1 day', 'scheduled', \
+            ('future-' || num)::bytea, B'{unique_states}' \
+         FROM generate_series(1, 200) AS num; \
+         INSERT INTO {table} (args, kind, max_attempts, scheduled_at, state, unique_key, unique_states) \
+         SELECT '{{}}', 'schedule_test', 25, now() - interval '1 minute', 'scheduled', \
+            ('due-' || num)::bytea, B'{unique_states}' \
+         FROM generate_series(1, 50) AS num; \
+         ANALYZE {table};"
+    )))
+    .execute(&database.pool)
+    .await
+    .unwrap();
+
+    // The scheduler commits its own transaction, so its reads are only
+    // visible in cumulative statistics. A connection reports those at the
+    // latest when it closes, so give the scheduler its own pool.
+    let scheduler_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with((*database.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let client = Client::builder(
+        PostgresDatabase::new(scheduler_pool.clone()).with_schema(database.schema.clone()),
+    )
+    .workers(workers())
+    .build()
+    .unwrap();
+    let scheduled = scheduler::run_once(&context(&client, 500)).await;
+    scheduler_pool.close().await;
+
+    // Postgres 14 can report table and index statistics separately, so wait for
+    // both the updated rows and the index lookups that found them.
+    let statistics = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (rows_read, index_rows_read, rows_updated): (i64, i64, i64) = sqlx::query_as(
+                "SELECT seq_tup_read, \
+                    (SELECT sum(idx_tup_read)::bigint FROM pg_stat_user_indexes WHERE relid = tables.relid), \
+                    n_tup_upd \
+                 FROM pg_stat_user_tables AS tables WHERE relid = $1::text::regclass",
+            )
+            .bind(&table)
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+            if index_rows_read > 0 && rows_updated > 0 {
+                return (rows_read + index_rows_read, rows_updated);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    // Clean up first so that a failure doesn't leave a large table behind.
+    database.cleanup().await;
+
+    scheduled.unwrap();
+    let (rows_read, rows_updated) =
+        statistics.expect("Postgres should report the scheduler's table statistics");
+    assert_eq!(rows_updated, 50);
+    // Each due job needs only a few lookups. The limit leaves plenty of room
+    // for plan differences between Postgres versions while staying far below
+    // the size of the table.
+    assert!(rows_read < 1_000, "read {rows_read} rows");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduler_does_not_read_whole_table_with_distinct_unique_keys() {
+    assert_scheduler_does_not_read_whole_table("'key-' || num", "11110101").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduler_does_not_read_whole_table_with_repeated_unique_keys() {
+    assert_scheduler_does_not_read_whole_table("'key-' || num % 10", "11110001").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn scheduler_look_ahead_and_unique_conflicts() {
     let database = TestDatabase::new("rmt_scheduler").await;

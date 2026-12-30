@@ -559,6 +559,29 @@ UNION
 SELECT *
 FROM updated_job;
 
+-- Notes on JobSchedule. The semicolon after them ends an empty statement, which
+-- keeps sqlc from copying them into generated code:
+--
+-- Starting in Postgres 17, column statistics are visible through materialized
+-- CTEs. That can lead to reading all of `river_job` to schedule a few jobs, so
+-- `job_updates` avoids depending on them in two ways:
+--
+-- * It looks for conflicts with `EXISTS` for one job at a time. A join on
+--   `unique_key` can be estimated at millions of rows when keys repeat across
+--   finalized jobs.
+--
+-- * It adds zero to `id` to hide the column's statistics from the final update.
+--   Otherwise, a hash join that scans `river_job` can look cheaper than looking
+--   up each job by ID.
+--
+-- `job_updates` is `MATERIALIZED` because Postgres would otherwise repeat the
+-- `EXISTS` lookup for each use of `conflict_discarded`.
+--
+-- A job holding its key's unique slot conflicts with every other job in the batch
+-- that has the same key. `unique_key_count` makes those count as conflicts for
+-- the job itself too.
+;
+
 -- name: JobSchedule :many
 WITH jobs_to_schedule AS (
     SELECT
@@ -590,55 +613,41 @@ jobs_with_rownum AS (
                     ORDER BY priority, scheduled_at, id
                 )
             ELSE NULL
-        END AS row_num
+        END AS row_num,
+        count(*) OVER (PARTITION BY unique_key) AS unique_key_count
     FROM jobs_to_schedule
 ),
-unique_conflicts AS (
-    SELECT river_job.unique_key
-    FROM /* TEMPLATE: schema */river_job
-    JOIN jobs_with_rownum
-        ON river_job.unique_key = jobs_with_rownum.unique_key
-        AND river_job.id != jobs_with_rownum.id
-    WHERE
-        river_job.unique_key IS NOT NULL
-        AND river_job.unique_states IS NOT NULL
-        AND /* TEMPLATE: schema */river_job_state_in_bitmask(river_job.unique_states, river_job.state)
-),
-job_updates AS (
+job_updates AS MATERIALIZED (
     SELECT
-        job.id,
-        job.unique_key,
-        job.unique_states,
+        job.id + 0 AS id,
         CASE
-            WHEN job.row_num IS NULL THEN 'available'::/* TEMPLATE: schema */river_job_state
-            WHEN uc.unique_key IS NOT NULL THEN 'discarded'::/* TEMPLATE: schema */river_job_state
-            WHEN job.row_num = 1 THEN 'available'::/* TEMPLATE: schema */river_job_state
-            ELSE 'discarded'::/* TEMPLATE: schema */river_job_state
-        END AS new_state,
-        (job.row_num IS NOT NULL AND (uc.unique_key IS NOT NULL OR job.row_num > 1)) AS finalized_at_do_update,
-        (job.row_num IS NOT NULL AND (uc.unique_key IS NOT NULL OR job.row_num > 1)) AS metadata_do_update
+            WHEN job.row_num IS NULL THEN false
+            WHEN job.row_num > 1 THEN true
+            ELSE EXISTS (
+                SELECT 1
+                FROM /* TEMPLATE: schema */river_job
+                WHERE river_job.unique_key = job.unique_key
+                    AND (river_job.id != job.id OR job.unique_key_count > 1)
+                    AND river_job.unique_key IS NOT NULL
+                    AND river_job.unique_states IS NOT NULL
+                    AND /* TEMPLATE: schema */river_job_state_in_bitmask(river_job.unique_states, river_job.state)
+            )
+        END AS conflict_discarded
     FROM jobs_with_rownum job
-    LEFT JOIN unique_conflicts uc ON job.unique_key = uc.unique_key
-),
-updated_jobs AS (
-    UPDATE /* TEMPLATE: schema */river_job
-    SET
-        state        = job_updates.new_state,
-        finalized_at = CASE WHEN job_updates.finalized_at_do_update THEN coalesce(sqlc.narg('now')::timestamptz, now())
-                            ELSE river_job.finalized_at END,
-        metadata     = CASE WHEN job_updates.metadata_do_update THEN river_job.metadata || '{"unique_key_conflict": "scheduler_discarded"}'::jsonb
-                            ELSE river_job.metadata END
-    FROM job_updates
-    WHERE river_job.id = job_updates.id
-    RETURNING
-        river_job.id,
-        job_updates.new_state = 'discarded'::/* TEMPLATE: schema */river_job_state AS conflict_discarded
 )
-SELECT
+UPDATE /* TEMPLATE: schema */river_job
+SET
+    state        = CASE WHEN job_updates.conflict_discarded THEN 'discarded'::/* TEMPLATE: schema */river_job_state
+                        ELSE 'available'::/* TEMPLATE: schema */river_job_state END,
+    finalized_at = CASE WHEN job_updates.conflict_discarded THEN coalesce(sqlc.narg('now')::timestamptz, now())
+                        ELSE river_job.finalized_at END,
+    metadata     = CASE WHEN job_updates.conflict_discarded THEN river_job.metadata || '{"unique_key_conflict": "scheduler_discarded"}'::jsonb
+                        ELSE river_job.metadata END
+FROM job_updates
+WHERE river_job.id = job_updates.id
+RETURNING
     sqlc.embed(river_job),
-    updated_jobs.conflict_discarded
-FROM /* TEMPLATE: schema */river_job
-JOIN updated_jobs ON river_job.id = updated_jobs.id;
+    job_updates.conflict_discarded::boolean AS conflict_discarded;
 
 -- name: JobSetStateIfRunningMany :many
 WITH job_input AS (

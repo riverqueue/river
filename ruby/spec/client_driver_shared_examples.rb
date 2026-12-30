@@ -207,6 +207,53 @@ RSpec.shared_examples "Postgres finalized job list plans" do
   end
 end
 
+RSpec.shared_examples "Postgres job schedule plans" do
+  # Scheduling a few jobs shouldn't read all of a large job table. Starting in
+  # Postgres 17, the planner uses column statistics from materialized CTEs,
+  # which can make it vastly overestimate how many rows share a unique key and
+  # scan every job on each run.
+  {
+    "distinct" => ["'key-' || num", "11110101"],
+    "repeated" => ["'key-' || num % 10", "11110001"]
+  }.each do |name, (unique_key, unique_states)|
+    it "doesn't read the whole table when unique keys are #{name}" do
+      @driver.transaction do
+        @driver.send(:runtime_execute, <<~SQL)
+          INSERT INTO river_job (args, finalized_at, kind, scheduled_at, state, unique_key, unique_states)
+          SELECT '{}', now(), 'schedule_test', now() - interval '1 hour', 'completed', (#{unique_key})::bytea, B'#{unique_states}'
+          FROM generate_series(1, 50000) AS num
+        SQL
+        @driver.send(:runtime_execute, <<~SQL)
+          INSERT INTO river_job (args, kind, scheduled_at, state, unique_key, unique_states)
+          SELECT '{}', 'schedule_test', now() + interval '1 day', 'scheduled', ('future-' || num)::bytea, B'#{unique_states}'
+          FROM generate_series(1, 200) AS num
+        SQL
+        @driver.send(:runtime_execute, <<~SQL)
+          INSERT INTO river_job (args, kind, scheduled_at, state, unique_key, unique_states)
+          SELECT '{}', 'schedule_test', now() - interval '1 minute', 'scheduled', ('due-' || num)::bytea, B'#{unique_states}'
+          FROM generate_series(1, 50) AS num
+        SQL
+        @driver.send(:runtime_execute, "ANALYZE river_job")
+        rows_read = lambda do
+          @driver.send(:runtime_query_rows, <<~SQL).first.values.first.to_i
+            SELECT seq_tup_read + coalesce(idx_tup_fetch, 0) AS rows_read
+            FROM pg_stat_xact_user_tables
+            WHERE relid = 'river_job'::regclass
+          SQL
+        end
+
+        before = rows_read.call
+        expect(@driver.job_schedule(max: 500)).to eq(50)
+
+        # Each due job needs only a few lookups. The limit leaves plenty of room
+        # for plan differences between Postgres versions while staying far below
+        # the size of the table.
+        expect(rows_read.call - before).to be_between(1, 999)
+      end
+    end
+  end
+end
+
 RSpec.shared_examples "Postgres rescue concurrency" do
   [:complete, :reclaim].each do |change|
     it "preserves a concurrent #{change} and rescues another stuck job in the batch" do

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed the job scheduler reading all of `river_job` to schedule a small number of jobs, which could take seconds per run on Postgres 17 and later. [PR #1646](https://github.com/riverqueue/river/pull/1646).
+
+  Starting in Postgres 17, the planner [uses column statistics from materialized CTEs](https://www.postgresql.org/docs/17/release-17.html#RELEASE-17-OPTIMIZER) ([postgres/postgres@f7816ae](https://postgr.es/c/f7816aec2)). When many jobs in the table share unique keys, it could estimate that the scheduler's unique conflict check would return up to millions of rows, and choose to scan the whole table or its primary key instead of looking up each job. The problem is most likely after upgrading from Postgres 16 or earlier with a large `river_job` table and unique jobs whose `UniqueOpts.ByState` excludes `completed`, because the same key then repeats across completed jobs. The scheduler now looks for at most one conflict per job, so the conflict check can no longer inflate the estimated size of a batch. This also avoids some full table reads that were possible on Postgres 16 and earlier. No migration or configuration change is needed.
 - Fixed a worker slot staying idle despite queued jobs when a job finished during a fetch that returned a full batch. [PR #1644](https://github.com/riverqueue/river/pull/1644).
 - Fixed failed `Queues().Add` calls leaving a non-running producer registered and preventing retries. [PR #1637](https://github.com/riverqueue/river/pull/1637).
 - Fixed producers fetching another batch when shutdown and a fetch notification were both ready. [PR #1636](https://github.com/riverqueue/river/pull/1636).
