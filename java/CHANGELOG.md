@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   With `pollOnly`, or if the database doesn't support notifications, cancelling a running job can now take up to about two seconds.
 - Listing and bulk deletion filters can now use indexes on Postgres. Previously, filtering a large table by state could read every row. [PR #1658](https://github.com/riverqueue/river/pull/1658).
+- The leader now schedules jobs with one statement per batch on Postgres, repeats until no due jobs are left, and makes jobs available shortly before they're due, like River for Go. Previously, it ran several statements for each job, so a large number of scheduled or retryable jobs that were due at once could start late. [PR #1660](https://github.com/riverqueue/river/pull/1660).
 
 ### Fixed
 
