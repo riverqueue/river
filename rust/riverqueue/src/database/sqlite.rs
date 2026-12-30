@@ -1906,6 +1906,12 @@ pub(crate) async fn schedule_set_available(
     Ok(tolerant_rows(&records))
 }
 
+/// Discards due jobs whose unique key is held by another job.
+///
+/// Clears the `discarded` bit of `unique_states`, which would otherwise make a
+/// discarded job claim its key again and conflict with the job that holds the
+/// unique slot. The key and its other states are kept so that the job is still
+/// unique if it's retried.
 pub(crate) async fn schedule_discard_conflicts(
     connection: &mut SqliteConnection,
     ids: &[i64],
@@ -1931,7 +1937,7 @@ pub(crate) async fn schedule_discard_conflicts(
     ));
     query
         .push_bind(sqlite_time(now))
-        .push(", state = 'discarded' WHERE id IN (");
+        .push(", state = 'discarded', unique_states = unique_states & ~(1 << 3) WHERE id IN (");
     {
         let mut separated = query.separated(", ");
         for id in ids {

@@ -504,9 +504,16 @@ async fn scheduler_keeps_one_job_per_unique_key() {
 
         let mut scheduled = Vec::new();
         for id in ids {
-            let (state, _, metadata) = database.job(id).await.unwrap();
-            let conflict = metadata["unique_key_conflict"].as_str().map(str::to_owned);
-            scheduled.push((state, conflict));
+            let job: scheduler::ScheduledJob = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT state::text, metadata ->> 'unique_key_conflict', unique_key, unique_states::int \
+                 FROM {} WHERE id = $1",
+                database.table("river_job")
+            )))
+            .bind(id)
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+            scheduled.push(job);
         }
         database.cleanup().await;
         assert_eq!(

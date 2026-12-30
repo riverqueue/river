@@ -190,7 +190,7 @@ SELECT id FROM {schema}river_job WHERE id<>? AND unique_key=? AND unique_states 
 -- name: schedule_available
 UPDATE {schema}river_job SET state='available' WHERE id=? AND state IN ('scheduled','retryable') RETURNING queue
 -- name: schedule_discard
-UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=metadata || '{"unique_key_conflict":"scheduler_discarded"}'::jsonb WHERE id=? AND state IN ('scheduled','retryable')
+UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=metadata || '{"unique_key_conflict":"scheduler_discarded"}'::jsonb,unique_states=set_bit(unique_states,4,0) WHERE id=? AND state IN ('scheduled','retryable')
 
 -- name: clean_jobs
 DELETE FROM {schema}river_job WHERE id IN (SELECT id FROM {schema}river_job WHERE

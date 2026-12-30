@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a duplicate unique job blocking the job scheduler, so that scheduled and retryable jobs stopped running. [PR #1654](https://github.com/riverqueue/river/pull/1654).
+
+  This affected unique jobs whose `byState` includes `discarded` but not `retryable`. Another job can take such a job's unique key while it waits to retry. When the retry came due, the scheduler tried to discard it as a duplicate, but `discarded` is one of its unique states, so it conflicted with the job holding the key and the whole batch failed with a unique constraint error. This repeated on every run for as long as the conflict remained. The scheduler now removes `discarded` from the unique states of a job it discards as a duplicate. The job keeps its unique key and other unique states, so it's still unique if it's retried, but it no longer blocks new jobs with the same key while it's discarded, including if it's discarded again after a retry. No migration or configuration change is needed.
 - Fixed one job with `args`, `metadata`, or `errors` that JavaScript can't decode stopping the job scheduler on Postgres. [PR #1651](https://github.com/riverqueue/river/pull/1651).
 
   Any batch of due jobs that included such a job failed and was rolled back, and the next run tried the same job again. While a JavaScript client was leader, scheduled and retryable jobs could stop being made available, including jobs for River clients in other languages. For example, this happened when a job's `args` were a JSON array instead of an object. The scheduler now makes the job available like any other. A JavaScript client that works it fails the attempt with the decode error.

@@ -1697,7 +1697,8 @@ SET metadata = CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata)
                     THEN jsonb_patch(json(metadata), json('{"unique_key_conflict": "scheduler_discarded"}'))
                     ELSE metadata END,
     finalized_at = coalesce(cast(?1 AS text), datetime('now', 'subsec')),
-    state = 'discarded'
+    state = 'discarded',
+    unique_states = unique_states & ~(1 << 3)
 WHERE id IN (/*SLICE:id*/?)
 RETURNING
     id,
@@ -1746,6 +1747,11 @@ type JobScheduleSetDiscardedRow struct {
 	UniqueStates *int64
 }
 
+// Clears the `discarded` bit of `unique_states`, which would otherwise make a
+// discarded job claim its key again and conflict with the job that holds the
+// unique slot. The key and its other states are kept so that the job is still
+// unique if it's retried.
+//
 // Metadata that isn't valid JSON is left in place, and columns are listed out
 // to tolerate values that aren't valid JSON. See JobGetAvailable.
 func (q *Queries) JobScheduleSetDiscarded(ctx context.Context, db DBTX, arg *JobScheduleSetDiscardedParams) ([]*JobScheduleSetDiscardedRow, error) {

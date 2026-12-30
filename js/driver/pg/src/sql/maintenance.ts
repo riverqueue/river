@@ -230,6 +230,11 @@ export async function jobSchedule(
   // Only the first job for each key can be made available. If one of them
   // already holds the key's unique slot, jobs_with_rownum puts it first, since
   // the slot isn't free for any other.
+  //
+  // A discarded job's unique_states may include discarded, which would make it
+  // claim the key again and conflict with the job that holds the unique slot.
+  // That state's bit is cleared to prevent this. The key and its other states are
+  // kept so that the job is still unique if it's retried.
   const result = await db.query<PgScheduleRow>(
     "jobSchedule",
     {
@@ -282,7 +287,10 @@ export async function jobSchedule(
             THEN coalesce($2::timestamptz, now()) ELSE river_job.finalized_at END,
           metadata = CASE WHEN job_updates.conflict_discarded
             THEN river_job.metadata || '{"unique_key_conflict":"scheduler_discarded"}'::jsonb
-            ELSE river_job.metadata END
+            ELSE river_job.metadata END,
+          unique_states = CASE WHEN job_updates.conflict_discarded
+            THEN set_bit(river_job.unique_states, 4, 0)
+            ELSE river_job.unique_states END
         FROM job_updates
         WHERE river_job.id = job_updates.id
         RETURNING river_job.*, job_updates.conflict_discarded

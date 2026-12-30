@@ -994,6 +994,10 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 				rivertype.JobStateScheduled,
 			}
 
+			// Also includes discarded, so discarding a job without releasing its
+			// key would conflict with the job that holds the key's unique slot.
+			withDiscarded := append(slices.Clone(withoutRetryable), discarded)
+
 			type testJob struct {
 				state        rivertype.JobState
 				uniqueKey    string               // defaults to "unique-key"
@@ -1009,6 +1013,25 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 				{name: "DifferentUniqueStates", jobs: []testJob{
 					{state: retryable, want: discarded},
 					{state: retryable, uniqueStates: rivertype.UniqueOptsByStateDefault(), want: available},
+				}},
+				{name: "DiscardedInUniqueStatesDifferentUniqueStates", jobs: []testJob{
+					{state: retryable, uniqueStates: withDiscarded, want: discarded},
+					{state: retryable, want: discarded},
+					{state: retryable, uniqueStates: rivertype.UniqueOptsByStateDefault(), want: available},
+				}},
+				{name: "DiscardedInUniqueStatesHolderLast", jobs: []testJob{
+					{state: retryable, uniqueStates: withDiscarded, want: discarded},
+					{state: scheduled, uniqueStates: withDiscarded, want: available},
+				}},
+				{name: "DiscardedInUniqueStatesHolderRunning", jobs: []testJob{
+					{state: retryable, uniqueStates: withDiscarded, want: discarded},
+					{state: retryable, uniqueStates: withDiscarded, want: discarded},
+					{state: running, uniqueStates: withDiscarded, want: running},
+				}},
+				{name: "DiscardedInUniqueStatesNoHolder", jobs: []testJob{
+					{state: retryable, uniqueStates: withDiscarded, want: available},
+					{state: retryable, uniqueStates: withDiscarded, want: discarded},
+					{state: retryable, uniqueStates: withDiscarded, want: discarded},
 				}},
 				{name: "HolderBetweenOthers", jobs: []testJob{
 					{state: retryable, want: discarded},
@@ -1051,20 +1074,21 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 					exec, _ := setup(ctx, t)
 
 					var (
-						now    = time.Now()
-						jobIDs = make([]int64, len(testCase.jobs))
-						want   = make([]rivertype.JobState, len(testCase.jobs))
+						now          = time.Now()
+						jobIDs       = make([]int64, len(testCase.jobs))
+						uniqueStates = make([][]rivertype.JobState, len(testCase.jobs))
+						want         = make([]rivertype.JobState, len(testCase.jobs))
 					)
 					for i, job := range testCase.jobs {
-						uniqueStates := job.uniqueStates
-						if uniqueStates == nil {
-							uniqueStates = withoutRetryable
+						uniqueStates[i] = job.uniqueStates
+						if uniqueStates[i] == nil {
+							uniqueStates[i] = withoutRetryable
 						}
 						jobIDs[i] = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
 							ScheduledAt:  new(now.Add(time.Duration(i-len(testCase.jobs)) * time.Minute)),
 							State:        &job.state,
 							UniqueKey:    []byte(cmp.Or(job.uniqueKey, "unique-key")),
-							UniqueStates: uniquestates.UniqueStatesToBitmask(uniqueStates),
+							UniqueStates: uniquestates.UniqueStatesToBitmask(uniqueStates[i]),
 						}).ID
 						want[i] = job.want
 					}
@@ -1086,6 +1110,15 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 							wantConflict = "scheduler_discarded"
 						}
 						require.Equal(t, wantConflict, gjson.GetBytes(job.Metadata, "unique_key_conflict").Value())
+
+						// A discarded job gives up its claim on the key while it's
+						// discarded, but keeps its key and other unique states.
+						wantUniqueStates := uniquestates.UniqueStatesToBitmask(uniqueStates[i])
+						if job.State == discarded {
+							wantUniqueStates &^= uniquestates.UniqueStatesToBitmask([]rivertype.JobState{discarded})
+						}
+						require.Equal(t, cmp.Or(testCase.jobs[i].uniqueKey, "unique-key"), string(job.UniqueKey))
+						require.Equal(t, uniquestates.UniqueBitmaskToStates(wantUniqueStates), job.UniqueStates)
 					}
 					require.Equal(t, want, got)
 				})
