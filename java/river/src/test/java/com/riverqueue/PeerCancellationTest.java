@@ -78,14 +78,8 @@ class PeerCancellationTest {
                             var jobs = new ArrayList<Client.Decoded>();
                             var now = database.timestamp(Instant.now());
                             try (var statement =
-                                    Sql.prepare(
-                                        connection,
-                                        Sql.query(database, "claim"),
-                                        now,
-                                        "batch",
-                                        "peers",
-                                        now,
-                                        1);
+                                    TestDatabase.claim(
+                                        connection, database, now, "batch", "peers", 1);
                                 var rows = statement.executeQuery()) {
                               while (rows.next()) jobs.add(client.readPartial(rows));
                             }
@@ -194,14 +188,8 @@ class PeerCancellationTest {
                               var jobs = new ArrayList<Client.Decoded>();
                               var now = database.timestamp(Instant.now());
                               try (var statement =
-                                      Sql.prepare(
-                                          connection,
-                                          Sql.query(database, "claim"),
-                                          now,
-                                          "batch",
-                                          "peers",
-                                          now,
-                                          1);
+                                      TestDatabase.claim(
+                                          connection, database, now, "batch", "peers", 1);
                                   var rows = statement.executeQuery()) {
                                 while (rows.next()) jobs.add(client.readPartial(rows));
                               }

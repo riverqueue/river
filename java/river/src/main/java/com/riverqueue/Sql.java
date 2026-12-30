@@ -88,7 +88,9 @@ final class Sql {
     return query
         .replace("{schema}", database.prefix())
         .replace("{schema_name}", database.schema())
-        .replace("{columns}", QUERIES.get(database.dialect()).get("columns"));
+        .replace("{columns}", QUERIES.get(database.dialect()).get("columns"))
+        .replace(
+            "{metadata_merge}", QUERIES.get(database.dialect()).getOrDefault("metadata_merge", ""));
   }
 
   static String resource(String path) {

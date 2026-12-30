@@ -12,11 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Rebuilding an index now times out after a minute by default, like River for Go. Previously, it timed out after five minutes. Use the new `Client.Builder.reindexTimeout` to raise or remove the limit if you have indexes that take longer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- If a transaction that calls `WorkContext.checkpoint` rolls back, a retry may now repeat steps that finished since the last committed checkpoint, like River for Go. Previously, River restored their progress. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- River now rebuilds its indexes on SQLite too, every day at midnight UTC by default, like River for Go. Other writers have to wait during a rebuild. Use `Client.Builder.reindex` to change this, or pass it an empty list of names to turn it off. Previously, this setting had no effect on SQLite. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Results of jobs that finish around the same time are now saved with one statement on Postgres instead of one per job, like River for Go. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 
 ### Fixed
 
+- Fixed jobs starting early when their worker's clock was ahead of the database's, and late when it was behind. Workers now use the database's clock to check whether a job is due. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- Fixed a running job timing out too early or too late when the client's system clock was changed. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- Fixed a queue sometimes working more jobs at once than its maximum number of workers on Postgres. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- Fixed a job keeping its worker busy forever, and holding up other jobs that finished at the same time, because the database rejected its result. For example, Postgres can't store a null character in a job's output. Now the result is dropped and reported to the error handler, and the job stays `running` until it's rescued. If a job's row is locked, only that job's result has to wait. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- `client.jobs().complete` now fails if another attempt of the job has started, like River for Go. Previously, it returned the job without completing it, so a caller could commit its other writes as if it had worked. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- Fixed a resumable step's changes to its cursor object being saved when the step failed. Pass the updated cursor to `cursor` or `checkpoint` to save progress. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - The leader now deletes expired jobs, queues, and SQLite notifications in batches until none are left, like River for Go. Previously, it deleted at most 1,000 jobs per `serviceInterval`, so busy installations could fall behind and keep expired jobs indefinitely. [PR #1655](https://github.com/riverqueue/river/pull/1655).
-- Leaders on SQLite now rebuild River's indexes too, every day at midnight UTC or as set with `Client.Builder.reindex`, like River for Go. Other writers have to wait during a rebuild. Pass an empty list of names to turn it off. Previously, the setting had no effect on SQLite. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Cleaning, rescuing, and reindexing no longer delay scheduled and periodic jobs while they run, or wait for them if they're slow or fail. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - On SQLite, one stuck job whose data contains malformed JSON text or timestamps no longer prevents other stuck jobs from being rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - A retry delay that's too long, like one that means to never retry, is now shortened to end with the year 9999. Previously, an error was reported, and the default policy could retry the job within a second. [PR #1655](https://github.com/riverqueue/river/pull/1655).

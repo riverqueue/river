@@ -102,11 +102,11 @@ class ResumableTest {
                         context.stepWithCursor(
                             "initial",
                             cursor -> {
-                              assertEquals(1, context.job().attempt());
+                              // Its own checkpoint is the last one if the next rolls back.
+                              if (!rollback) assertEquals(1, context.job().attempt());
                               context.transaction(connection -> context.checkpoint(connection, 1));
                             });
-                      context.step(
-                          "prepare", () -> assertEquals(1, preparations.incrementAndGet()));
+                      context.step("prepare", preparations::incrementAndGet);
                       WorkContext.CursorStep action =
                           cursor -> {
                             steps.add(context.job().attempt());
@@ -161,21 +161,23 @@ class ResumableTest {
       assertNotNull(failed);
       assertEquals(Client.EventKind.JOB_FAILED, failed.kind());
       var saved = client.jobs().get(inserted.id());
+      // As in Go, progress that wasn't stored before a checkpoint is repeated if it rolls back.
       assertEquals(
-          rollback ? "prepare" : "process",
-          saved.metadata().path(Protocol.METADATA_RESUMABLE_STEP).asString());
+          !rollback ? "process" : priorCheckpoint ? "initial" : "",
+          saved.metadata().path(Protocol.METADATA_RESUMABLE_STEP).asString(""));
       assertEquals("deferred", saved.metadata().path(Protocol.METADATA_OUTPUT).asString());
       assertTrue(saved.metadata().path("unrelated").path("keep").asBoolean());
       assertEquals(rollback ? 1 : 2, client.jobs().list(JobQuery.all()).jobs().size());
       if (rollback) {
         var cursor = saved.metadata().path(Protocol.METADATA_RESUMABLE_CURSOR);
-        assertTrue(cursor.isMissingNode() || cursor.isNull());
+        if (priorCheckpoint) assertEquals(Json.tree(Map.of("initial", 1)), cursor);
+        else assertTrue(cursor.isMissingNode() || cursor.isNull());
       }
       client.jobs().retry(inserted.id());
       var completed = events.poll(5, TimeUnit.SECONDS);
       assertNotNull(completed);
       assertEquals(Client.EventKind.JOB_COMPLETED, completed.kind());
-      assertEquals(1, preparations.get());
+      assertEquals(rollback ? 2 : 1, preparations.get());
       assertEquals(
           rollback || withCursor ? java.util.List.of(1, 2) : java.util.List.of(1),
           java.util.List.copyOf(steps));
@@ -228,6 +230,34 @@ class ResumableTest {
           });
     }
     assertFalse(client.jobs().get(job.id()).metadata().has(Protocol.METADATA_RESUMABLE_STEP));
+  }
+
+  @Test
+  void changingACursorInPlaceDoesNotStoreIt() throws Exception {
+    var client = new Client(databases.open(directory.resolve("river.db")));
+    var saved = Json.object();
+    saved.put(Protocol.METADATA_RESUMABLE_STEP, "prepare");
+    saved.set(
+        Protocol.METADATA_RESUMABLE_CURSOR, Json.tree(Map.of("process", Map.of("offset", 1))));
+    var job = client.insert(TYPE, "work", InsertOptions.builder().metadata(saved).build()).job();
+    var context = new WorkContext<>(client, client.jobs().get(job.id(), TYPE));
+    var failure = new IllegalStateException("retry");
+    assertThrows(
+        IllegalStateException.class,
+        () -> {
+          context.step("prepare", () -> fail("Already completed"));
+          context.stepWithCursor(
+              "process",
+              cursor -> {
+                ((tools.jackson.databind.node.ObjectNode) cursor).put("offset", 2);
+                throw failure;
+              });
+        });
+    context.finish(failure);
+    var cursor = context.metadataUpdates().path(Protocol.METADATA_RESUMABLE_CURSOR);
+    assertTrue(
+        cursor.isMissingNode() || cursor.path("process").path("offset").asInt() == 1,
+        () -> "Stored " + cursor);
   }
 
   @ParameterizedTest
