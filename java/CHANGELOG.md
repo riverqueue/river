@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `insertMany` now inserts the whole batch with one statement, like River for Go, and sends one notification per queue that received an available job. Insert hooks for all jobs of a batch now run before any of them is inserted. Arguments are encoded before middleware and hooks run, so changing a mutable argument object there no longer affects the inserted job. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Rebuilding an index now times out after a minute by default, like River for Go. Previously, it timed out after five minutes. Use the new `Client.Builder.reindexTimeout` to raise or remove the limit if you have indexes that take longer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - If a transaction that calls `WorkContext.checkpoint` rolls back, a retry may now repeat steps that finished since the last stored checkpoint, like River for Go. Previously, their progress was restored. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - Leaders on SQLite now rebuild River's indexes too, every day at midnight UTC or as set with `Client.Builder.reindex`, like River for Go. Other writers have to wait during a rebuild. Pass an empty list of names to turn it off. Previously, the setting had no effect on SQLite. [PR #1655](https://github.com/riverqueue/river/pull/1655).
@@ -18,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Jobs inserted without a scheduled time now use the database's clock, unless the application configures its own clock, so a client whose clock is ahead no longer delays them. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Workers now claim jobs and measure job timeouts independently of the client's clock, like River for Go. Previously, a client whose clock was ahead started scheduled jobs early, and one whose clock was behind started them late. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - One job whose result the database rejects, such as for a null character in its output on Postgres, no longer prevents other jobs that finish at the same time from completing. After three tries, the result is dropped and reported to the error handler, and the job is left to be rescued. Previously, its worker tried again forever. A client that's stopping also gives up on a result that keeps timing out, such as because another transaction has locked the job's row. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - `client.jobs().complete` now fails if another attempt of the job has started, like River for Go. Previously, it returned the job without completing it, so the caller could commit its other writes anyway. [PR #1656](https://github.com/riverqueue/river/pull/1656).

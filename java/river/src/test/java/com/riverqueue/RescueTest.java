@@ -413,7 +413,9 @@ class RescueTest {
                       new Class<?>[] {Connection.class},
                       (ignored, operation, arguments) -> {
                         if (operation.getName().equals("prepareStatement")
-                            && arguments[0].equals(Sql.query(database, "notify"))
+                            && arguments[0]
+                                .toString()
+                                .matches("(?s).*(pg_notify|INTO river_notification).*")
                             && maintained.isDone()
                             && fail.compareAndSet(true, false))
                           throw new SQLException("notification temporarily unavailable");

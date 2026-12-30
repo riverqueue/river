@@ -79,7 +79,8 @@ class PostgresCapabilitiesTest {
     assertEquals(
         batch.stream().map(Job.InsertResult::job).toList(),
         repeated.stream().map(Job.InsertResult::job).toList());
-    assertEquals(notificationsEnabled ? 4 : 0, notified.get());
+    // The batch shares one notification because its jobs have the same queue.
+    assertEquals(notificationsEnabled ? 3 : 0, notified.get());
   }
 
   private record Args(String value) {}
