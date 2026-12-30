@@ -589,6 +589,7 @@ pub(crate) async fn insert(
     let errors = serde_json::to_string(params.errors)?;
     let metadata = serde_json::to_string(&metadata)?;
     let tags = serde_json::to_string(params.tags)?;
+    // On a conflict, keep the existing kind, which may differ under `exclude_kind`.
     let sql = format!(
         r#"
         INSERT INTO river_job (
@@ -615,7 +616,6 @@ pub(crate) async fn insert(
                     WHEN 'scheduled' THEN unique_states & (1 << 7)
                     ELSE 0
                 END >= 1
-            -- Keep the existing kind, which may differ under `exclude_kind`.
             DO UPDATE SET kind = river_job.kind
         RETURNING {JOB_COLUMNS}
         "#
@@ -1101,6 +1101,7 @@ pub(crate) async fn complete_decoded(
         "((? IN ('available', 'retryable', 'scheduled')) AND {CANCEL_ATTEMPTED_AT} IS NOT NULL)"
     );
     let metadata_valid = concat!("NOT ", invalid_json!("metadata"));
+    // Like River Go, metadata that isn't valid JSON is left in place.
     let sql = format!(
         r#"
         UPDATE river_job
@@ -1115,7 +1116,6 @@ pub(crate) async fn complete_decoded(
                 WHEN ? THEN ?
                 ELSE finalized_at
             END,
-            -- Like River Go, metadata that isn't valid JSON is left in place.
             metadata = CASE
                 WHEN ? AND {metadata_valid} THEN {METADATA_MERGED}
                 ELSE metadata

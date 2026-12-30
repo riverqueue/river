@@ -99,6 +99,24 @@ async fn schedule_batch_postgres(
     let state_type = inner.schema.qualify("river_job_state");
     // Mirrors Go's `JobSchedule`, including the index-friendly predicates and
     // using the look-ahead time for both eligibility and conflict finalization.
+    //
+    // Starting in Postgres 17, column statistics are visible through materialized
+    // CTEs. That can lead to reading all of `river_job` to schedule a few jobs, so
+    // `job_updates` avoids depending on them in two ways:
+    //
+    // - It looks for conflicts with `EXISTS` for one job at a time. A join on
+    //   `unique_key` can be estimated at millions of rows when keys repeat across
+    //   finalized jobs.
+    // - It adds zero to `id` to hide the column's statistics from the final
+    //   update. Otherwise, a hash join that scans `river_job` can look cheaper than
+    //   looking up each job by ID.
+    //
+    // `job_updates` is `MATERIALIZED` because Postgres would otherwise repeat the
+    // `EXISTS` lookup for each use of `conflict_discarded`.
+    //
+    // A job holding its key's unique slot conflicts with every other job in the
+    // batch that has the same key. `unique_key_count` makes those count as
+    // conflicts for the job itself too.
     let sql = format!(
         "WITH jobs_to_schedule AS (\
             SELECT id, unique_key, unique_states, priority, scheduled_at FROM {table} \
@@ -107,25 +125,29 @@ async fn schedule_batch_postgres(
             ORDER BY priority, scheduled_at, id LIMIT $1 FOR UPDATE\
          ), jobs_with_rownum AS (\
             SELECT *, CASE WHEN unique_key IS NOT NULL AND unique_states IS NOT NULL THEN \
-                row_number() OVER (PARTITION BY unique_key ORDER BY priority, scheduled_at, id) END AS row_num \
+                row_number() OVER (PARTITION BY unique_key ORDER BY priority, scheduled_at, id) END AS row_num, \
+                count(*) OVER (PARTITION BY unique_key) AS unique_key_count \
             FROM jobs_to_schedule\
-         ), unique_conflicts AS (\
-            SELECT job.unique_key FROM {table} AS job JOIN jobs_with_rownum AS candidate \
-              ON job.unique_key = candidate.unique_key AND job.id != candidate.id \
-            WHERE job.unique_key IS NOT NULL AND job.unique_states IS NOT NULL \
-              AND {state_function}(job.unique_states, job.state)\
-         ), job_updates AS (\
-            SELECT candidate.id, CASE \
-                WHEN candidate.row_num IS NULL THEN 'available'::{state_type} \
-                WHEN conflict.unique_key IS NOT NULL THEN 'discarded'::{state_type} \
-                WHEN candidate.row_num = 1 THEN 'available'::{state_type} \
-                ELSE 'discarded'::{state_type} END AS new_state \
-            FROM jobs_with_rownum AS candidate LEFT JOIN unique_conflicts AS conflict \
-              ON candidate.unique_key = conflict.unique_key\
+         ), job_updates AS MATERIALIZED (\
+            SELECT candidate.id + 0 AS id, \
+              CASE \
+                WHEN candidate.row_num IS NULL THEN false \
+                WHEN candidate.row_num > 1 THEN true \
+                ELSE EXISTS (\
+                    SELECT 1 FROM {table} AS job \
+                    WHERE job.unique_key = candidate.unique_key \
+                      AND (job.id != candidate.id OR candidate.unique_key_count > 1) \
+                      AND job.unique_key IS NOT NULL AND job.unique_states IS NOT NULL \
+                      AND {state_function}(job.unique_states, job.state)\
+                ) \
+              END AS conflict_discarded \
+            FROM jobs_with_rownum AS candidate\
          ), updated AS (\
-            UPDATE {table} AS job SET state = job_updates.new_state, \
-              finalized_at = CASE WHEN job_updates.new_state = 'discarded' THEN $2 ELSE job.finalized_at END, \
-              metadata = CASE WHEN job_updates.new_state = 'discarded' \
+            UPDATE {table} AS job SET \
+              state = CASE WHEN job_updates.conflict_discarded THEN 'discarded'::{state_type} \
+                ELSE 'available'::{state_type} END, \
+              finalized_at = CASE WHEN job_updates.conflict_discarded THEN $2 ELSE job.finalized_at END, \
+              metadata = CASE WHEN job_updates.conflict_discarded \
                 THEN job.metadata || '{{\"unique_key_conflict\": \"scheduler_discarded\"}}'::jsonb \
                 ELSE job.metadata END \
             FROM job_updates WHERE job.id = job_updates.id \

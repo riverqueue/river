@@ -114,11 +114,11 @@ export async function jobCancelWithOptions(
       RETURNING river_job.*
     )
     `,
+    // A cancel that lost a race to another committed after this statement
+    // began updates nothing. Like River for Go, the fallback read locks the
+    // row so it returns the committed row, not the one this statement first
+    // saw.
     text: `
-    -- A cancel that lost a race to another committed after this statement
-    -- began updates nothing. Like River for Go, the fallback read locks the
-    -- row so it returns the committed row, not the one this statement first
-    -- saw.
     SELECT * FROM (
       SELECT *
       FROM ${jobTable}
@@ -391,6 +391,9 @@ export async function jobCompleteMany(
   validateCompletionCommands(commands);
   if (options?.signal?.aborted === true) throw options.signal.reason;
   const jobTable = db.table("river_job");
+  // Like Go, metadata_updated still merges an attempt's output and metadata once
+  // the job has left running, such as after a rescue or cancellation, but only
+  // while the row is still that attempt's.
   const result = await db.queryAbortable<PgCompletionRow>(
     "jobCompleteMany",
     {
@@ -466,9 +469,6 @@ export async function jobCompleteMany(
         SET metadata = river_job.metadata || job_input.metadata_updates
         FROM job_input
         WHERE river_job.id = job_input.id
-          -- Like Go, an attempt's output and metadata still merge once the
-          -- job has left running, such as after a rescue or cancellation,
-          -- but only while the row is still that attempt's.
           AND river_job.state <> 'running'
           AND river_job.attempt = job_input.expected_attempt
           AND river_job.attempted_by[
@@ -809,6 +809,8 @@ export async function jobRetryWithOptions(
   options?: PgOperationOptions
 ): Promise<JobRow | null> {
   const jobTable = db.table("river_job");
+  // Removes cancel_attempted_at because a cancellation requested during an
+  // earlier attempt must not cancel the next one.
   const sql = {
     with: `
     WITH job_to_update AS (
@@ -827,8 +829,6 @@ export async function jobRetryWithOptions(
           ELSE river_job.max_attempts
         END,
         finalized_at = NULL,
-        -- A cancellation requested during an earlier attempt must not cancel
-        -- the next one.
         metadata = river_job.metadata - 'cancel_attempted_at',
         scheduled_at = coalesce($2::timestamptz, now())
       FROM job_to_update
@@ -841,9 +841,9 @@ export async function jobRetryWithOptions(
       RETURNING river_job.*
     )
     `,
+    // Like a cancel's, the fallback read locks the row so that a retry that
+    // lost a race returns the committed row.
     text: `
-    -- Like a cancel's, the fallback read locks the row so that a retry that
-    -- lost a race returns the committed row.
     SELECT * FROM (
       SELECT *
       FROM ${jobTable}

@@ -3272,3 +3272,88 @@ async function waitForListenerPID(
 function allowEveryQueue(queues: readonly string[]): readonly string[] {
   return [...new Set(queues)];
 }
+
+describe("PgDriver job schedule plans", () => {
+  let pool: pg.Pool;
+
+  beforeAll(() => {
+    pool = new pg.Pool({ connectionString: TEST_DATABASE_URL });
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  // Scheduling a few jobs shouldn't read all of a large job table. Starting in
+  // Postgres 17, the planner uses column statistics from materialized CTEs,
+  // which can make it vastly overestimate how many rows share a unique key and
+  // scan every job on each run.
+  it.each([
+    {
+      name: "distinct",
+      uniqueKey: "'key-' || num",
+      uniqueStates: "11110101",
+    },
+    {
+      name: "repeated",
+      uniqueKey: "'key-' || num % 10",
+      uniqueStates: "11110001",
+    },
+  ])(
+    "doesn't read the whole table when unique keys are $name",
+    async ({ name, uniqueKey, uniqueStates }) => {
+      const schema = `${filePrefix}_schedule_${name}`;
+      await pool.query(`CREATE SCHEMA "${schema}"`);
+      const client = new pg.Client({ connectionString: TEST_DATABASE_URL });
+      try {
+        await migrateSchema(pool, schema);
+        await client.connect();
+
+        await client.query("BEGIN");
+        await client.query(`
+          INSERT INTO "${schema}".river_job (args, finalized_at, kind, max_attempts, scheduled_at, state, unique_key, unique_states)
+          SELECT '{}', now(), 'schedule_test', 25, now() - interval '1 hour', 'completed', (${uniqueKey})::bytea, B'${uniqueStates}'
+          FROM generate_series(1, 50000) AS num
+        `);
+        await client.query(`
+          INSERT INTO "${schema}".river_job (args, kind, max_attempts, scheduled_at, state, unique_key, unique_states)
+          SELECT '{}', 'schedule_test', 25, now() + interval '1 day', 'scheduled', ('future-' || num)::bytea, B'${uniqueStates}'
+          FROM generate_series(1, 200) AS num
+        `);
+        await client.query(`
+          INSERT INTO "${schema}".river_job (args, kind, max_attempts, scheduled_at, state, unique_key, unique_states)
+          SELECT '{}', 'schedule_test', 25, now() - interval '1 minute', 'scheduled', ('due-' || num)::bytea, B'${uniqueStates}'
+          FROM generate_series(1, 50) AS num
+        `);
+        await client.query(`ANALYZE "${schema}".river_job`);
+
+        const rowsRead = async (): Promise<number> => {
+          const result = await client.query<{ rows_read: string }>(
+            `SELECT seq_tup_read + coalesce(idx_tup_fetch, 0) AS rows_read
+             FROM pg_stat_xact_user_tables
+             WHERE relid = $1::regclass`,
+            [`"${schema}".river_job`]
+          );
+          return Number(result.rows[0]!.rows_read);
+        };
+
+        const rowsReadBefore = await rowsRead();
+        const scheduled = await testPgDriver(client, { schema }).jobSchedule({
+          max: 500,
+        });
+        const rowsReadScheduling = (await rowsRead()) - rowsReadBefore;
+
+        expect(scheduled).toHaveLength(50);
+        // Each due job needs only a few lookups. The limit leaves plenty of room
+        // for plan differences between Postgres versions while staying far below
+        // the size of the table.
+        expect(rowsReadScheduling).toBeGreaterThan(0);
+        expect(rowsReadScheduling).toBeLessThan(1_000);
+      } finally {
+        // Closing the connection rolls back, which frees the schema's locks.
+        await client.end();
+        await pool.query(`DROP SCHEMA "${schema}" CASCADE`);
+      }
+    }
+  );
+});

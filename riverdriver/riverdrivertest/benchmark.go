@@ -25,6 +25,64 @@ func Benchmark[TTx any](ctx context.Context, b *testing.B,
 		return executorWithTx(ctx, b), schema
 	}
 
+	b.Run("JobSchedule", func(b *testing.B) {
+		for _, benchCase := range []struct {
+			name         string
+			uniqueKeySQL string
+			uniqueStates []rivertype.JobState
+		}{
+			{
+				name:         "DistinctUniqueKeys",
+				uniqueKeySQL: "'key-' || num",
+				uniqueStates: rivertype.UniqueOptsByStateDefault(),
+			},
+			{
+				name:         "RepeatedUniqueKeys",
+				uniqueKeySQL: "'key-' || num % 10",
+				uniqueStates: []rivertype.JobState{
+					rivertype.JobStateAvailable,
+					rivertype.JobStatePending,
+					rivertype.JobStateRetryable,
+					rivertype.JobStateRunning,
+					rivertype.JobStateScheduled,
+				},
+			},
+		} {
+			b.Run(benchCase.name, func(b *testing.B) {
+				exec, schema := setup(ctx, b)
+
+				const numDue = 50
+				insertScheduleHistory(ctx, b, exec, schema, 200_000, 10_000, benchCase.uniqueKeySQL, benchCase.uniqueStates)
+				insertScheduleDue(ctx, b, exec, schema, numDue, benchCase.uniqueStates)
+				if err := exec.Exec(ctx, "ANALYZE "+schema+".river_job"); err != nil {
+					b.Fatal(err)
+				}
+
+				if err := exec.Exec(ctx, "SAVEPOINT before_schedule"); err != nil {
+					b.Fatal(err)
+				}
+
+				b.ResetTimer()
+				for range b.N {
+					result, err := exec.JobSchedule(ctx, &riverdriver.JobScheduleParams{Max: 10_000, Schema: schema})
+					if err != nil {
+						b.Fatal(err)
+					}
+
+					b.StopTimer()
+					if len(result) != numDue {
+						b.Fatalf("expected %d scheduled jobs, got %d", numDue, len(result))
+					}
+					// Undo each iteration so that they all schedule the same jobs.
+					if err := exec.Exec(ctx, "ROLLBACK TO SAVEPOINT before_schedule"); err != nil {
+						b.Fatal(err)
+					}
+					b.StartTimer()
+				}
+			})
+		}
+	})
+
 	b.Run("JobSetStateIfRunningMany", func(b *testing.B) {
 		exec, schema := setup(ctx, b)
 

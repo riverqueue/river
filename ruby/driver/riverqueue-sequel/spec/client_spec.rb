@@ -38,6 +38,7 @@ RSpec.describe "Sequel client integration" do
       it_behaves_like "SQLite cancellation notifications" if adapter == :sqlite
       it_behaves_like "SQL scheduling concurrency" if adapter == :postgres
       it_behaves_like "Postgres finalized job list plans" if adapter == :postgres
+      it_behaves_like "Postgres job schedule plans" if adapter == :postgres
       it_behaves_like "Postgres rescue concurrency" if adapter == :postgres
       it_behaves_like "dedicated worker process"
 

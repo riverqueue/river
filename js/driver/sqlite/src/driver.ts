@@ -1435,6 +1435,8 @@ export class SqliteRuntime implements RuntimeDriver<
     const now = options.now ?? Temporal.Now.instant();
     return this.#write("retry", options, (database) => {
       const timestamp = sqliteTimestamp(now);
+      // Removes cancel_attempted_at because a cancellation requested during an
+      // earlier attempt must not cancel the next one.
       const raw = resultStatement(
         database,
         `
@@ -1446,8 +1448,6 @@ export class SqliteRuntime implements RuntimeDriver<
             ELSE max_attempts
           END,
           finalized_at = NULL,
-          -- A cancellation requested during an earlier attempt must not
-          -- cancel the next one.
           metadata = jsonb_remove(metadata, '$.cancel_attempted_at'),
           scheduled_at = ?
         WHERE id = ?
