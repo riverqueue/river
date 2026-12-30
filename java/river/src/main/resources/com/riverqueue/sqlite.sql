@@ -361,8 +361,6 @@ WHERE
     unixepoch(elected_at, 'subsec') = unixepoch(cast(@elected_at AS text), 'subsec')
     AND leader_id = @leader_id
 
--- name: schedule
-UPDATE {schema}river_job SET state='available' WHERE state IN ('scheduled','retryable') AND scheduled_at<=? RETURNING queue
 -- name: notifications
 SELECT id,topic,payload FROM {schema}river_notification WHERE id>? ORDER BY id
 
@@ -546,14 +544,62 @@ ORDER BY id
 
 -- name: notification_cursor
 SELECT coalesce(max(id),0) FROM {schema}river_notification
--- name: schedule_select
-SELECT id,unique_key FROM {schema}river_job WHERE state IN ('scheduled','retryable') AND scheduled_at<=? ORDER BY priority,scheduled_at,id LIMIT 10000
--- name: schedule_collision
-SELECT id FROM {schema}river_job WHERE id<>? AND unique_key=? AND unique_states IS NOT NULL AND CASE state WHEN 'available' THEN unique_states & 1 WHEN 'cancelled' THEN unique_states & 2 WHEN 'completed' THEN unique_states & 4 WHEN 'discarded' THEN unique_states & 8 WHEN 'pending' THEN unique_states & 16 WHEN 'retryable' THEN unique_states & 32 WHEN 'running' THEN unique_states & 64 WHEN 'scheduled' THEN unique_states & 128 ELSE 0 END >= 1
--- name: schedule_available
-UPDATE {schema}river_job SET state='available' WHERE id=? AND state IN ('scheduled','retryable') RETURNING queue
--- name: schedule_discard
-UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=jsonb_patch(metadata,'{"unique_key_conflict":"scheduler_discarded"}'),unique_states=unique_states & ~(1 << 3) WHERE id=? AND state IN ('scheduled','retryable')
+
+-- name: JobScheduleGetEligible
+SELECT id, unique_key
+FROM {schema}river_job
+WHERE
+    state IN ('retryable', 'scheduled')
+    AND scheduled_at <= coalesce(cast(@now AS text), datetime('now', 'subsec'))
+ORDER BY
+    priority,
+    scheduled_at,
+    id
+LIMIT @max
+
+-- name: JobScheduleGetCollision
+SELECT id
+FROM {schema}river_job
+WHERE id <> @id
+    AND unique_key = @unique_key
+    AND unique_states IS NOT NULL
+    AND CASE state
+            WHEN 'available' THEN unique_states & (1 << 0)
+            WHEN 'cancelled' THEN unique_states & (1 << 1)
+            WHEN 'completed' THEN unique_states & (1 << 2)
+            WHEN 'discarded' THEN unique_states & (1 << 3)
+            WHEN 'pending'   THEN unique_states & (1 << 4)
+            WHEN 'retryable' THEN unique_states & (1 << 5)
+            WHEN 'running'   THEN unique_states & (1 << 6)
+            WHEN 'scheduled' THEN unique_states & (1 << 7)
+            ELSE 0
+        END >= 1
+
+-- name: JobScheduleSetAvailable
+UPDATE {schema}river_job
+SET
+    state = 'available'
+WHERE id IN (SELECT value FROM json_each(@id))
+RETURNING queue, scheduled_at
+
+-- Notes on JobScheduleSetDiscarded:
+--
+-- This clears the `discarded` bit of `unique_states`, which would otherwise make a
+-- discarded job claim its key again and conflict with the job that holds the
+-- unique slot. The key and its other states are kept so that the job is still
+-- unique if it's retried.
+--
+-- Metadata text that isn't valid JSON is left in place.
+-- name: JobScheduleSetDiscarded
+UPDATE {schema}river_job
+SET metadata = CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata)
+                    THEN jsonb_patch(json(metadata), json('{"unique_key_conflict": "scheduler_discarded"}'))
+                    ELSE metadata END,
+    finalized_at = coalesce(cast(@now AS text), datetime('now', 'subsec')),
+    state = 'discarded',
+    unique_states = unique_states & ~(1 << 3)
+WHERE id IN (SELECT value FROM json_each(@id))
+RETURNING queue, scheduled_at
 
 -- name: QueueDeleteExpired
 DELETE FROM {schema}river_queue

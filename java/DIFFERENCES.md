@@ -47,6 +47,10 @@
 - Short rescued retries become `available` with their retry timestamp and notify
   the queue once due. This avoids waiting for Java's combined maintenance cadence
   when `serviceInterval` is long; Go rescues into `retryable` for its scheduler.
+- Like Go, the scheduler makes jobs available a few seconds before they're due. Java
+  also wakes and notifies their queues once they are due, because its workers can be
+  configured to poll rarely. If that leader stops first, they're left to polling. Go
+  leaves them to polling unless they're due within milliseconds.
 - A client never rescues a job that it is still working itself, even when the job
   has been running for longer than `rescueAfter`. Go leaves this to its timeouts.
 - Java's `serviceInterval` controls elections, maintenance, and queue heartbeats.

@@ -425,8 +425,6 @@ notified_resignations AS (
 )
 DELETE FROM {schema}river_leader USING notified_resignations
 
--- name: schedule
-UPDATE {schema}river_job SET state='available' WHERE state IN ('scheduled','retryable') AND scheduled_at<=? RETURNING queue
 -- name: notifications
 SELECT id,payload FROM {schema}river_notification WHERE id>? ORDER BY id
 
@@ -657,14 +655,102 @@ ORDER BY id
 
 -- name: notification_cursor
 SELECT coalesce(max(id),0) FROM {schema}river_notification
--- name: schedule_select
-SELECT id,unique_key FROM {schema}river_job WHERE state IN ('scheduled','retryable') AND scheduled_at<=? ORDER BY priority,scheduled_at,id LIMIT 10000 FOR UPDATE
--- name: schedule_collision
-SELECT id FROM {schema}river_job WHERE id<>? AND unique_key=? AND unique_states IS NOT NULL AND {schema}river_job_state_in_bitmask(unique_states,state)
--- name: schedule_available
-UPDATE {schema}river_job SET state='available' WHERE id=? AND state IN ('scheduled','retryable') RETURNING queue
--- name: schedule_discard
-UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=metadata || '{"unique_key_conflict":"scheduler_discarded"}'::jsonb,unique_states=set_bit(unique_states,4,0) WHERE id=? AND state IN ('scheduled','retryable')
+
+-- Notes on JobSchedule:
+--
+-- Starting in Postgres 17, column statistics are visible through materialized
+-- CTEs. That can lead to reading all of `river_job` to schedule a few jobs, so
+-- `job_updates` avoids depending on them in two ways:
+--
+-- * It looks for conflicts with `EXISTS` for one job at a time. A join on
+--   `unique_key` can be estimated at millions of rows when keys repeat across
+--   finalized jobs.
+--
+-- * It adds zero to `id` to hide the column's statistics from the final update.
+--   Otherwise, a hash join that scans `river_job` can look cheaper than looking
+--   up each job by ID.
+--
+-- `job_updates` is `MATERIALIZED` because Postgres would otherwise repeat the
+-- `EXISTS` lookup for each use of `conflict_discarded`.
+--
+-- Only the first job for each key can be made available. If one of them already
+-- holds the key's unique slot, `jobs_with_rownum` puts it first, since the slot
+-- isn't free for any other.
+--
+-- A discarded job's `unique_states` may include `discarded`, which would make it
+-- claim the key again and conflict with the job that holds the unique slot. That
+-- state's bit is cleared to prevent this. The key and its other states are kept so
+-- that the job is still unique if it's retried.
+-- name: JobSchedule
+WITH jobs_to_schedule AS (
+    SELECT
+        id,
+        state,
+        unique_key,
+        unique_states,
+        priority,
+        scheduled_at
+    FROM {schema}river_job
+    WHERE
+        state IN ('retryable', 'scheduled')
+        AND priority >= 0
+        AND queue IS NOT NULL
+        AND scheduled_at <= coalesce(@now::timestamptz, now())
+    ORDER BY
+        priority,
+        scheduled_at,
+        id
+    LIMIT @max::bigint
+    FOR UPDATE
+),
+jobs_with_rownum AS (
+    SELECT
+        *,
+        CASE
+            WHEN unique_key IS NOT NULL AND unique_states IS NOT NULL THEN
+                ROW_NUMBER() OVER (
+                    PARTITION BY unique_key
+                    ORDER BY
+                        coalesce({schema}river_job_state_in_bitmask(unique_states, state), false) DESC,
+                        priority,
+                        scheduled_at,
+                        id
+                )
+            ELSE NULL
+        END AS row_num
+    FROM jobs_to_schedule
+),
+job_updates AS MATERIALIZED (
+    SELECT
+        job.id + 0 AS id,
+        CASE
+            WHEN job.row_num IS NULL THEN false
+            WHEN job.row_num > 1 THEN true
+            ELSE EXISTS (
+                SELECT 1
+                FROM {schema}river_job
+                WHERE river_job.unique_key = job.unique_key
+                    AND river_job.id != job.id
+                    AND river_job.unique_key IS NOT NULL
+                    AND river_job.unique_states IS NOT NULL
+                    AND {schema}river_job_state_in_bitmask(river_job.unique_states, river_job.state)
+            )
+        END AS conflict_discarded
+    FROM jobs_with_rownum job
+)
+UPDATE {schema}river_job
+SET
+    state         = CASE WHEN job_updates.conflict_discarded THEN 'discarded'::{schema}river_job_state
+                         ELSE 'available'::{schema}river_job_state END,
+    finalized_at  = CASE WHEN job_updates.conflict_discarded THEN coalesce(@now::timestamptz, now())
+                         ELSE river_job.finalized_at END,
+    metadata      = CASE WHEN job_updates.conflict_discarded THEN river_job.metadata || '{"unique_key_conflict": "scheduler_discarded"}'::jsonb
+                         ELSE river_job.metadata END,
+    unique_states = CASE WHEN job_updates.conflict_discarded THEN set_bit(river_job.unique_states, 4, 0)
+                         ELSE river_job.unique_states END
+FROM job_updates
+WHERE river_job.id = job_updates.id
+RETURNING river_job.queue, river_job.scheduled_at
 
 -- name: QueueDeleteExpired
 DELETE FROM {schema}river_queue
