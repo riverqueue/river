@@ -18,7 +18,7 @@ Rules for Go code and tests in this repo. Repo-wide rules are in the root `AGENT
 
 ## Code Style Guidelines
 
-- **Imports**: use gci sections - Standard, Default, github.com/riverqueue.
+- **Imports**: group imports by the gci sections in `.golangci.yaml`.
 - **Formatting**: use gofmt, gofumpt, goimports.
 - **JSON tags**: use snake_case for JSON field tags.
 - **Dependencies**: minimize external dependencies beyond standard library and pgx.
