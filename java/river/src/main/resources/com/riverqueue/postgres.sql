@@ -21,26 +21,83 @@ FROM {schema}river_job
 WHERE id = @id
 LIMIT 1
 
--- Notes on insert:
+-- Notes on JobInsertFastMany:
 --
--- The existing kind is kept on a conflict because it may differ when uniqueness
--- excludes kind.
--- name: insert
-INSERT INTO {schema}river_job
-(args, created_at, kind, max_attempts, metadata, priority, queue, scheduled_at, state, tags, unique_key, unique_states)
-VALUES (?::jsonb, ?, ?, ?, ?::jsonb, ?, ?, ?, ?::{schema}river_job_state, ?, ?, ?::bit(8))
-ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL
-AND {schema}river_job_state_in_bitmask(unique_states, state)
-DO UPDATE SET kind = river_job.kind
-RETURNING {columns}, {duplicate} AS duplicate
+-- An empty `unique_key` stands for no key. Go needs this for one of its drivers.
+--
+-- Something needs to be updated for a row to be returned on a conflict. Keep the
+-- existing kind, which may differ under `ExcludeKind`.
+-- name: JobInsertFastMany
+WITH raw_job_data AS (
+    SELECT
+        unnest(@id::bigint[]) AS id,
+        unnest(@args::text[])::jsonb AS args,
+        unnest(@created_at::timestamptz[]) AS created_at,
+        unnest(@kind::text[]) AS kind,
+        unnest(@max_attempts::smallint[]) AS max_attempts,
+        unnest(@metadata::text[])::jsonb AS metadata,
+        unnest(@priority::smallint[]) AS priority,
+        unnest(@queue::text[]) AS queue,
+        unnest(@scheduled_at::timestamptz[]) AS scheduled_at,
+        unnest(@state::text[]) AS state,
+        unnest(@tags::text[]) AS tags,
+        unnest(@unique_key::bytea[]) AS unique_key,
+        unnest(@unique_states::integer[]) AS unique_states
+)
+INSERT INTO {schema}river_job(
+    id,
+    args,
+    created_at,
+    kind,
+    max_attempts,
+    metadata,
+    priority,
+    queue,
+    scheduled_at,
+    state,
+    tags,
+    unique_key,
+    unique_states
+) SELECT
+    coalesce(nullif(id, 0), nextval('{schema}river_job_id_seq'::regclass)),
+    args,
+    CASE WHEN created_at > '0001-01-01 00:00:00 +0000' THEN created_at ELSE now() END AS created_at,
+    kind,
+    max_attempts,
+    coalesce(metadata, '{}'::jsonb) AS metadata,
+    priority,
+    queue,
+    CASE WHEN scheduled_at > '0001-01-01 00:00:00 +0000' THEN scheduled_at ELSE now() END AS scheduled_at,
+    state::{schema}river_job_state,
+    string_to_array(tags, ',')::varchar(255)[],
+    nullif(unique_key, '')::bytea,
+    nullif(unique_states::integer, 0)::bit(8)
+FROM raw_job_data
+ON CONFLICT (unique_key)
+    WHERE unique_key IS NOT NULL
+        AND unique_states IS NOT NULL
+        AND {schema}river_job_state_in_bitmask(unique_states, state)
+    DO UPDATE SET kind = river_job.kind
+RETURNING
+    {columns},
+    {duplicate} AS duplicate
 
 -- name: insert_duplicate_nonce
 false
 -- name: insert_duplicate_xmax
 (xmax != 0)
 
--- name: notify
-SELECT pg_notify(coalesce(nullif('{schema_name}',''),current_schema()) || '.' || ?, ?)
+-- name: PGNotifyMany
+WITH topic_to_notify AS (
+    SELECT
+        concat(coalesce(@schema::text, current_schema()), '.', @topic::text) AS topic,
+        unnest(@payload::text[]) AS payload
+)
+SELECT pg_notify(
+    topic_to_notify.topic,
+    topic_to_notify.payload
+  )
+FROM topic_to_notify
 
 -- name: migration_insert
 INSERT INTO {schema}river_migration (line,version) VALUES ('main',?)

@@ -49,25 +49,72 @@ FROM {schema}river_job
 WHERE id = @id
 LIMIT 1
 
--- Notes on insert:
+-- Notes on JobInsertFastMany:
 --
--- The existing kind is kept on a conflict because it may differ when uniqueness
--- excludes kind.
--- name: insert
-INSERT INTO {schema}river_job
-(args, created_at, kind, max_attempts, metadata, priority, queue, scheduled_at, state, tags, unique_key, unique_states)
-VALUES (jsonb(?), ?, ?, ?, jsonb(?), ?, ?, ?, ?, jsonb(?), ?, ?)
-ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL
-AND CASE state
-WHEN 'available' THEN unique_states & (1 << 0) WHEN 'cancelled' THEN unique_states & (1 << 1)
-WHEN 'completed' THEN unique_states & (1 << 2) WHEN 'discarded' THEN unique_states & (1 << 3)
-WHEN 'pending' THEN unique_states & (1 << 4) WHEN 'retryable' THEN unique_states & (1 << 5)
-WHEN 'running' THEN unique_states & (1 << 6) WHEN 'scheduled' THEN unique_states & (1 << 7) ELSE 0 END >= 1
-DO UPDATE SET kind = river_job.kind
+-- Something needs to be updated for a row to be returned on a conflict. Keep the
+-- existing kind, which may differ under `ExcludeKind`.
+--
+-- Args may be any JSON value, so they're read with `->`. `json_extract` converts
+-- scalars to SQL values, losing their JSON type. For example, the string `"5"`
+-- would be stored as the number `5`.
+-- name: JobInsertFastMany
+INSERT INTO {schema}river_job(
+    id,
+    args,
+    created_at,
+    kind,
+    max_attempts,
+    metadata,
+    priority,
+    queue,
+    scheduled_at,
+    state,
+    tags,
+    unique_key,
+    unique_states
+)
+SELECT
+    cast(json_extract(value, '$.id') AS integer),
+    jsonb(value -> '$.args'),
+    coalesce(cast(json_extract(value, '$.created_at') AS text), datetime('now', 'subsec')),
+    cast(json_extract(value, '$.kind') AS text),
+    cast(json_extract(value, '$.max_attempts') AS integer),
+    jsonb(json_extract(value, '$.metadata')),
+    cast(json_extract(value, '$.priority') AS integer),
+    cast(json_extract(value, '$.queue') AS text),
+    coalesce(cast(json_extract(value, '$.scheduled_at') AS text), datetime('now', 'subsec')),
+    cast(json_extract(value, '$.state') AS text),
+    jsonb(json_extract(value, '$.tags')),
+    CASE WHEN length(cast(json_extract(value, '$.unique_key') AS text)) = 0 THEN NULL ELSE unhex(cast(json_extract(value, '$.unique_key') AS text)) END,
+    nullif(cast(json_extract(value, '$.unique_states') AS integer), 0)
+FROM json_each(cast(@jobs AS blob))
+WHERE true
+ON CONFLICT (unique_key)
+    WHERE unique_key IS NOT NULL
+        AND unique_states IS NOT NULL
+        AND CASE state
+                WHEN 'available' THEN unique_states & (1 << 0)
+                WHEN 'cancelled' THEN unique_states & (1 << 1)
+                WHEN 'completed' THEN unique_states & (1 << 2)
+                WHEN 'discarded' THEN unique_states & (1 << 3)
+                WHEN 'pending'   THEN unique_states & (1 << 4)
+                WHEN 'retryable' THEN unique_states & (1 << 5)
+                WHEN 'running'   THEN unique_states & (1 << 6)
+                WHEN 'scheduled' THEN unique_states & (1 << 7)
+                ELSE 0
+            END >= 1
+    DO UPDATE SET kind = river_job.kind
 RETURNING {columns}
 
--- name: notify
-INSERT INTO river_notification (topic, payload) VALUES (?, ?)
+-- name: NotificationInsertMany
+INSERT INTO {schema}river_notification (
+    payload,
+    topic
+)
+SELECT
+    json_extract(value, '$.payload'),
+    json_extract(value, '$.topic')
+FROM json_each(cast(@notifications AS blob))
 
 -- name: migration_insert
 INSERT INTO {schema}river_migration (line,version) VALUES ('main',?)
@@ -120,12 +167,6 @@ SELECT EXISTS(SELECT 1 FROM pragma_table_info('river_migration') WHERE name='lin
 SELECT {columns} FROM river_job WHERE id=?
 -- name: writer_lock
 UPDATE river_job SET id=id WHERE false
--- name: unique_get
-SELECT {columns} FROM river_job WHERE unique_key=? AND CASE state
-WHEN 'available' THEN unique_states & (1 << 0) WHEN 'cancelled' THEN unique_states & (1 << 1)
-WHEN 'completed' THEN unique_states & (1 << 2) WHEN 'discarded' THEN unique_states & (1 << 3)
-WHEN 'pending' THEN unique_states & (1 << 4) WHEN 'retryable' THEN unique_states & (1 << 5)
-WHEN 'running' THEN unique_states & (1 << 6) WHEN 'scheduled' THEN unique_states & (1 << 7) ELSE 0 END >= 1
 -- name: cancel
 UPDATE river_job SET state=CASE WHEN state='running' THEN state ELSE 'cancelled' END,
 finalized_at=CASE WHEN state='running' THEN finalized_at ELSE ? END,
