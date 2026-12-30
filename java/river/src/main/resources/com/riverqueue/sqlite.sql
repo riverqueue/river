@@ -274,8 +274,18 @@ AND queue NOT IN (SELECT value FROM json_each(?)) AND (? OR queue IN (SELECT val
 -- name: rescue_select
 SELECT {columns} FROM {schema}river_job WHERE state='running' AND attempted_at<? AND id>? ORDER BY id LIMIT 1000
 
--- name: cancel_requested
-SELECT id FROM river_job WHERE state='running' AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL
+-- Notes on JobGetCancelRequested:
+--
+-- A malformed text value must not fail the cancellation lookup for other jobs in
+-- the fetched batch.
+-- name: JobGetCancelRequested
+SELECT id
+FROM {schema}river_job
+WHERE id IN (SELECT value FROM json_each(@id))
+    AND (CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata)
+              THEN NULL ELSE metadata -> 'cancel_attempted_at' END) IS NOT NULL
+    AND state = 'running'
+ORDER BY id
 
 -- name: notification_cursor
 SELECT coalesce(max(id),0) FROM {schema}river_notification

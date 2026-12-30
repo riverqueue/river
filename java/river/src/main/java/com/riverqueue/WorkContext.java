@@ -302,6 +302,25 @@ public final class WorkContext<A> {
     }
   }
 
+  /** Records when the job's claim had selected it, before notifications can reach the attempt. */
+  void claimed(long nanoTime) {
+    cancellation.claimed = nanoTime;
+  }
+
+  /** Applies a cancellation unless it came before the claim, for an attempt since retried. */
+  void requestRemoteCancellation(long receivedNanoTime) {
+    Long claimed = cancellation.claimed;
+    if (claimed == null || receivedNanoTime - claimed >= 0)
+      requestCancellation(Cancellation.REMOTE);
+  }
+
+  /** Whether the attempt's thread was interrupted after ignoring its cancellation. */
+  boolean isForced() {
+    synchronized (cancellation) {
+      return cancellation.forced;
+    }
+  }
+
   boolean forceIfStuck(Duration threshold) {
     synchronized (cancellation) {
       if (cancellation.finished
@@ -389,6 +408,7 @@ public final class WorkContext<A> {
 
   private static final class CancellationState {
     long cancelledAt;
+    volatile Long claimed;
     final AtomicReference<Cancellation> cause = new AtomicReference<>();
     boolean finished;
     boolean forced;

@@ -72,10 +72,11 @@ final class Protocol {
           if (action.equals("cancel") && value.path("job_id").isIntegralNumber()) {
             long jobId = value.path("job_id").asLong();
             // Publish pending cancellation first so an attempt registered concurrently sees it.
-            pendingCancellation.put(jobId, System.nanoTime());
+            long received = System.nanoTime();
+            pendingCancellation.put(jobId, received);
             var context = active.get(jobId);
             if (context != null) {
-              context.requestCancellation(WorkContext.Cancellation.REMOTE);
+              context.requestRemoteCancellation(received);
               pendingCancellation.remove(jobId);
             }
           } else if ((action.equals("metadata_changed")

@@ -19,6 +19,9 @@
   stuck threshold. The JVM has no safe way to kill an arbitrary uncooperative
   thread. Such a handler retains its slot until it returns; handlers should use
   interruptible I/O or inspect their `WorkContext` cancellation signal.
+- On a database without notifications, a worker finds out about a cancelled job when
+  it next polls, within about two seconds. Go's `JobCancel` tells the workers of its
+  own client right away. After `JobCancelTx`, or on other clients, they poll as well.
 - Job operations live on `client.jobs()` as in Rust and JavaScript, instead of using
   Go's `Job` method prefix. `insert` and `insertMany` remain on `Client`.
 - `client.jobs().update` takes immutable `JobUpdateOptions` and merges top-level metadata

@@ -3,14 +3,19 @@ package com.riverqueue;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -22,6 +27,116 @@ class PeerCancellationTest {
   private static final JobType<String> TYPE = JobType.of("peer_cancellation", String.class);
   @RegisterExtension final TestDatabase databases = new TestDatabase();
   @TempDir Path directory;
+
+  @Test
+  @Tag("postgres")
+  void cancellationBeforeRegistrationReachesThePeer() throws Exception {
+    var database = databases.open(directory.resolve("river.db"));
+    Assumptions.assumeTrue(database.dialect() == Database.Dialect.POSTGRES);
+    var notifier = new Client(database);
+    var errors = new LinkedBlockingQueue<Throwable>();
+    var client =
+        notifier.withPilot(
+            new Pilot() {
+              @Override
+              public void afterPeerClaim(
+                  Connection connection, Client.Driver driver, List<Client.Decoded> claimed)
+                  throws Exception {
+                var job = claimed.getFirst().job();
+                notifier.transaction(
+                    other -> {
+                      notifier.notify(other, Protocol.cancel(job.id(), job.queue()));
+                      // Reported once the cancellation before it was delivered.
+                      notifier.notify(other, Protocol.TOPIC_CONTROL, "{");
+                      return null;
+                    });
+                assertNotNull(errors.poll(5, TimeUnit.SECONDS));
+              }
+            });
+    client.insert(TYPE, "peer", InsertOptions.builder().queue("peers").build());
+    var listening = new CompletableFuture<Void>();
+    var cancellation = new CompletableFuture<WorkContext.Cancellation>();
+    var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .leadership(false)
+            .stopTimeout(Duration.ofSeconds(5))
+            .errorHandler(errors::add)
+            .observe(
+                event -> {
+                  if (event.equals("listen_ready")) listening.complete(null);
+                })
+            .worker(
+                TYPE,
+                context -> {
+                  var peers = context.claimPeers(TYPE, connection -> claimPeer(client, connection));
+                  var peer = peers.peers().getFirst();
+                  peer.awaitCancellation(Duration.ofSeconds(5));
+                  cancellation.complete(peer.cancellation());
+                })
+            .build()
+            .start();
+    try {
+      listening.get(5, TimeUnit.SECONDS);
+      client.insert(TYPE, "parent");
+      assertEquals(WorkContext.Cancellation.REMOTE, cancellation.get(10, TimeUnit.SECONDS));
+    } finally {
+      workers.stopAndCancel();
+    }
+  }
+
+  @Test
+  void aCancellationRecordedInAPeersRowReachesThePeer() throws Exception {
+    var client = new Client(databases.open(directory.resolve("river.db")));
+    var peerOptions = InsertOptions.builder().queue("peers");
+    peerOptions.metadata(Json.object().put("cancel_attempted_at", "2020-01-01T00:00:00Z"));
+    client.insert(TYPE, "peer", peerOptions.build());
+    var cancellation = new CompletableFuture<WorkContext.Cancellation>();
+    var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .leadership(false)
+            .stopTimeout(Duration.ofSeconds(5))
+            .worker(
+                TYPE,
+                context -> {
+                  var peers = context.claimPeers(TYPE, connection -> claimPeer(client, connection));
+                  cancellation.complete(peers.peers().getFirst().cancellation());
+                })
+            .build()
+            .start();
+    try {
+      client.insert(TYPE, "parent");
+      assertEquals(WorkContext.Cancellation.REMOTE, cancellation.get(10, TimeUnit.SECONDS));
+    } finally {
+      workers.stopAndCancel();
+    }
+  }
+
+  private static List<Client.Decoded> claimPeer(Client client, Connection connection)
+      throws java.sql.SQLException {
+    return claimPeers(client, connection, 1);
+  }
+
+  private static List<Client.Decoded> claimPeers(Client client, Connection connection, int limit)
+      throws java.sql.SQLException {
+    var jobs = new ArrayList<Client.Decoded>();
+    var now = client.database().timestamp(Instant.now());
+    try (var statement =
+            Sql.prepare(
+                connection,
+                Sql.query(client.database(), "claim"),
+                now,
+                "batch",
+                "peers",
+                now,
+                limit);
+        var rows = statement.executeQuery()) {
+      while (rows.next()) jobs.add(client.readPartial(rows));
+    }
+    jobs.sort(java.util.Comparator.comparing(decoded -> decoded.job().id()));
+    return jobs;
+  }
 
   @ParameterizedTest
   @CsvSource({
@@ -238,5 +353,67 @@ class PeerCancellationTest {
       workers.stopAndCancel();
     }
     assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
+  }
+
+  @Test
+  void aPeerInterruptedWhileAnotherIsDecodedFailsTheBatch() throws Exception {
+    var client =
+        new Client(databases.open(directory.resolve("river.db")))
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public JsonNode decode(Job<JsonNode> job) {
+                    if (job.args().asString().equals("second"))
+                      try {
+                        Thread.sleep(10_000);
+                      } catch (InterruptedException error) {
+                        throw new IllegalStateException("Peer decoding interrupted", error);
+                      }
+                    return job.args();
+                  }
+                });
+    var options = InsertOptions.builder().queue("peers").build();
+    client.insert(TYPE, "first", options);
+    client.insert(TYPE, "second", options);
+    var claimed = new CompletableFuture<Integer>();
+    var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .leadership(false)
+            .pollOnly(true)
+            .stuckThreshold(Duration.ofMillis(20))
+            .stopTimeout(Duration.ofSeconds(5))
+            .worker(
+                TYPE,
+                new Workers.Handler<>() {
+                  @Override
+                  public Duration timeout(Job<String> job) {
+                    return Duration.ofNanos(job.args().equals("first") ? 1 : -1);
+                  }
+
+                  @Override
+                  public void work(WorkContext<String> context) {
+                    try {
+                      var peers =
+                          context.claimPeers(TYPE, connection -> claimPeers(client, connection, 2));
+                      claimed.complete(peers.count());
+                    } catch (RuntimeException error) {
+                      claimed.completeExceptionally(error);
+                      throw error;
+                    }
+                  }
+                })
+            .build()
+            .start();
+    try {
+      client.insert(TYPE, "parent");
+      var error =
+          assertThrows(
+              java.util.concurrent.ExecutionException.class,
+              () -> claimed.get(8, TimeUnit.SECONDS));
+      assertEquals("Peer decoding interrupted", error.getCause().getMessage());
+    } finally {
+      workers.stopAndCancel();
+    }
   }
 }

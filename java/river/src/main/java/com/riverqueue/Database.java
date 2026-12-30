@@ -12,6 +12,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
+import java.util.Collection;
 import java.util.Properties;
 import javax.sql.DataSource;
 
@@ -155,6 +156,16 @@ public final class Database {
 
   String prefix() {
     return schema.isEmpty() ? "" : '"' + schema + "\".";
+  }
+
+  /**
+   * Formats a list parameter the way each dialect's queries expect it: a native array of the given
+   * element type on Postgres, or a JSON array on SQLite.
+   */
+  Object array(String type, Collection<?> values) {
+    return dialect == Dialect.POSTGRES
+        ? new Sql.PostgresArray(type, values.toArray())
+        : Json.encode(values);
   }
 
   /** Formats a leadership TTL the way each dialect's election queries expect it. */

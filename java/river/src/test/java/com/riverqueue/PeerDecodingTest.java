@@ -7,6 +7,7 @@ import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -29,6 +30,7 @@ class PeerDecodingTest {
     "arguments,false,false",
     "arguments,true,false",
     "arguments,false,true",
+    "cancelled,false,false",
     "metadata,false,false",
     "pilot,false,false",
     "row,false,false"
@@ -43,14 +45,18 @@ class PeerDecodingTest {
     var bad =
         raw.insert(
                 JobType.of(TYPE.kind(), JsonNode.class),
-                failureKind.equals("arguments") ? Json.object() : Json.tree("bad"),
+                List.of("arguments", "cancelled").contains(failureKind)
+                    ? Json.object()
+                    : Json.tree("bad"),
                 InsertOptions.builder()
                     .queue("peers")
                     .maxAttempts(2)
                     .metadata(
-                        failureKind.equals("metadata")
-                            ? Map.of("river:resumable_cursor", List.of(1))
-                            : Map.of())
+                        switch (failureKind) {
+                          case "cancelled" -> Map.of("cancel_attempted_at", "2020-01-01T00:00:00Z");
+                          case "metadata" -> Map.of("river:resumable_cursor", List.of(1));
+                          default -> Map.of();
+                        })
                     .build())
             .job();
     var last = raw.insert(TYPE, "last", options).job();
@@ -111,6 +117,7 @@ class PeerDecodingTest {
                                     jobs.add(decoded);
                                   }
                                 }
+                                jobs.sort(Comparator.comparing(decoded -> decoded.job().id()));
                                 return jobs;
                               });
                       claimed.complete(peers);
@@ -134,7 +141,9 @@ class PeerDecodingTest {
         if (handlerFails) assertEquals("handler failed", job.errors().getFirst().error());
       }
       var failed = client.jobs().get(bad.id());
-      assertEquals(Job.State.RETRYABLE, failed.state());
+      assertEquals(
+          failureKind.equals("cancelled") ? Job.State.CANCELLED : Job.State.RETRYABLE,
+          failed.state());
       assertEquals(1, failed.attempt());
       assertEquals(1, failed.errors().size());
       String message = failed.errors().getFirst().error();
@@ -142,6 +151,7 @@ class PeerDecodingTest {
           message.contains(
               switch (failureKind) {
                 case "arguments" -> "String";
+                case "cancelled" -> "job cancelled remotely";
                 case "metadata" -> "Invalid resumable cursor metadata";
                 case "pilot" -> "invalid peer payload";
                 case "row" -> "invalid peer row";
