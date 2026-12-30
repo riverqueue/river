@@ -1796,6 +1796,9 @@ describe("SqliteDriver", () => {
   // unique key if it isn't the default.
   const withoutRetryable = 0b1101_0001;
   const withRetryable = 0b1111_0001;
+  // Also includes discarded, so discarding a job without releasing its key would
+  // conflict with the job that holds the key's unique slot.
+  const withDiscarded = 0b1101_1001;
   test.each<{
     jobs: [
       state: string,
@@ -1812,6 +1815,37 @@ describe("SqliteDriver", () => {
         ["retryable", withRetryable, "available"],
       ],
       name: "unique states differ",
+    },
+    {
+      jobs: [
+        ["retryable", withDiscarded, "discarded"],
+        ["retryable", withoutRetryable, "discarded"],
+        ["retryable", withRetryable, "available"],
+      ],
+      name: "discarded is a unique state and unique states differ",
+    },
+    {
+      jobs: [
+        ["retryable", withDiscarded, "discarded"],
+        ["scheduled", withDiscarded, "available"],
+      ],
+      name: "discarded is a unique state and the key's holder is last",
+    },
+    {
+      jobs: [
+        ["retryable", withDiscarded, "discarded"],
+        ["retryable", withDiscarded, "discarded"],
+        ["running", withDiscarded, "running"],
+      ],
+      name: "discarded is a unique state and the key's holder is running",
+    },
+    {
+      jobs: [
+        ["retryable", withDiscarded, "available"],
+        ["retryable", withDiscarded, "discarded"],
+        ["retryable", withDiscarded, "discarded"],
+      ],
+      name: "discarded is a unique state and nothing holds the key",
     },
     {
       jobs: [
@@ -1898,6 +1932,21 @@ describe("SqliteDriver", () => {
         job!.state === "discarded" ? "scheduler_discarded" : undefined
       );
     }
+
+    // A discarded job gives up its claim on the key while it's discarded, but
+    // keeps its key and other unique states.
+    const rows = database
+      .prepare("SELECT unique_key, unique_states FROM river_job ORDER BY id")
+      .all();
+    expect(rows.map((row) => ({ ...row }))).toEqual(
+      jobs.map(([, uniqueStates, expected, uniqueKey]) => ({
+        unique_key: new Uint8Array([uniqueKey ?? 1]),
+        unique_states:
+          expected === "discarded" && uniqueStates === withDiscarded
+            ? withoutRetryable
+            : uniqueStates,
+      }))
+    );
   });
 
   test.each([

@@ -21,6 +21,9 @@ class SchedulerTest {
   private static final JobType<String> TYPE = JobType.of("scheduler_test", String.class);
   private static final int WITH_RETRYABLE = 0b1111_0001;
   private static final int WITHOUT_RETRYABLE = 0b1101_0001;
+  // Also includes discarded, so discarding a job without releasing its key would conflict with the
+  // job that holds the key's unique slot.
+  private static final int WITH_DISCARDED = 0b1101_1001;
   @RegisterExtension final TestDatabase databases = new TestDatabase();
   @TempDir Path directory;
 
@@ -105,6 +108,15 @@ class SchedulerTest {
       assertEquals(
           job.state() == Job.State.DISCARDED ? "scheduler_discarded" : null,
           job.metadata().path("unique_key_conflict").asString(null));
+      // A discarded job gives up its claim on the key while it's discarded, but keeps its key and
+      // other unique states.
+      var inserted = jobs.get(ids.indexOf(id));
+      int uniqueStates = inserted.uniqueStates();
+      if (job.state() == Job.State.DISCARDED) uniqueStates &= ~Job.State.DISCARDED.bit();
+      assertEquals("%02x".formatted(inserted.uniqueKey()), job.uniqueKey());
+      assertEquals(
+          uniqueStates,
+          job.uniqueStates().stream().mapToInt(Job.State::bit).reduce(0, (a, b) -> a | b));
     }
     assertEquals(jobs.stream().map(SharedKeyJob::expected).toList(), states);
   }
@@ -116,6 +128,29 @@ class SchedulerTest {
             List.of(
                 new SharedKeyJob("retryable", WITHOUT_RETRYABLE, "discarded"),
                 new SharedKeyJob("retryable", WITH_RETRYABLE, "available"))),
+        Arguments.of(
+            "discardedInUniqueStatesDifferentUniqueStates",
+            List.of(
+                new SharedKeyJob("retryable", WITH_DISCARDED, "discarded"),
+                new SharedKeyJob("retryable", WITHOUT_RETRYABLE, "discarded"),
+                new SharedKeyJob("retryable", WITH_RETRYABLE, "available"))),
+        Arguments.of(
+            "discardedInUniqueStatesHolderLast",
+            List.of(
+                new SharedKeyJob("retryable", WITH_DISCARDED, "discarded"),
+                new SharedKeyJob("scheduled", WITH_DISCARDED, "available"))),
+        Arguments.of(
+            "discardedInUniqueStatesHolderPending",
+            List.of(
+                new SharedKeyJob("retryable", WITH_DISCARDED, "discarded"),
+                new SharedKeyJob("retryable", WITH_DISCARDED, "discarded"),
+                new SharedKeyJob("pending", WITH_DISCARDED, "pending"))),
+        Arguments.of(
+            "discardedInUniqueStatesNoHolder",
+            List.of(
+                new SharedKeyJob("retryable", WITH_DISCARDED, "available"),
+                new SharedKeyJob("retryable", WITH_DISCARDED, "discarded"),
+                new SharedKeyJob("retryable", WITH_DISCARDED, "discarded"))),
         Arguments.of(
             "holderBetweenOthers",
             List.of(

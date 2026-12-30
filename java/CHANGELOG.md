@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a duplicate unique job blocking the job scheduler, so that scheduled and retryable jobs stopped running. [PR #1654](https://github.com/riverqueue/river/pull/1654).
+
+  This affected unique jobs whose `Unique.states` include `discarded` but not `retryable`. Another job can take such a job's unique key while it waits to retry. When the retry came due, the scheduler tried to discard it as a duplicate, but `discarded` is one of its unique states, so it conflicted with the job holding the key and the whole batch failed with a unique constraint error. This repeated on every run for as long as the conflict remained. The scheduler now removes `discarded` from the unique states of a job it discards as a duplicate. The job keeps its unique key and other unique states, so it's still unique if it's retried, but it no longer blocks new jobs with the same key while it's discarded, including if it's discarded again after a retry. No migration or configuration change is needed.
 - Each queue now fetches jobs and sends heartbeats independently, so slow or failing claims no longer block other queues or cancellation polling. [PR #1638](https://github.com/riverqueue/river/pull/1638).
 - Preserve the previous queue configuration if a heartbeat fails during `addQueue` or `removeQueue`, so the operation can be retried. [PR #1637](https://github.com/riverqueue/river/pull/1637).
 

@@ -109,7 +109,37 @@ RSpec.shared_examples "scheduler unique conflicts" do
   # argument its unique key comes from if it isn't the default.
   without_retryable = %w[available pending running scheduled]
   with_retryable = %w[available pending retryable running scheduled]
+  # Also includes discarded, so discarding a job without releasing its key would
+  # conflict with the job that holds the key's unique slot.
+  with_discarded = %w[available discarded pending running scheduled]
   {
+    "discarded is a unique state and nothing holds the key" => {
+      jobs: [
+        ["retryable", with_discarded, "available"],
+        ["retryable", with_discarded, "discarded"],
+        ["retryable", with_discarded, "discarded"]
+      ]
+    },
+    "discarded is a unique state and the key's holder is last" => {
+      jobs: [
+        ["retryable", with_discarded, "discarded"],
+        ["scheduled", with_discarded, "available"]
+      ]
+    },
+    "discarded is a unique state and the key's holder is running" => {
+      jobs: [
+        ["retryable", with_discarded, "discarded"],
+        ["retryable", with_discarded, "discarded"],
+        ["running", with_discarded, "running"]
+      ]
+    },
+    "discarded is a unique state and unique states differ" => {
+      jobs: [
+        ["retryable", with_discarded, "discarded"],
+        ["retryable", without_retryable, "discarded"],
+        ["retryable", with_retryable, "available"]
+      ]
+    },
     "nothing holds the key" => {
       jobs: [
         ["retryable", without_retryable, "available"],
@@ -176,6 +206,7 @@ RSpec.shared_examples "scheduler unique conflicts" do
         client.job_update(job.id, state: state)
         [index, job.id]
       end
+      unique_keys = jobs.each_index.map { |index| driver.job_get_by_id(ids.fetch(index)).unique_key }
 
       driver.job_schedule(max: test_case.fetch(:max, 100), now: now)
 
@@ -183,6 +214,12 @@ RSpec.shared_examples "scheduler unique conflicts" do
       expect(scheduled.map(&:state)).to eq(jobs.map { |job| job.fetch(2) })
       expect(scheduled.map { |job| job.metadata["unique_key_conflict"] }).to eq(
         scheduled.map { |job| "scheduler_discarded" if job.state == "discarded" }
+      )
+      # A discarded job gives up its claim on the key while it's discarded, but
+      # keeps its key and other unique states.
+      expect(scheduled.map(&:unique_key)).to eq(unique_keys)
+      expect(scheduled.map { |job| job.unique_states.map(&:to_s).sort }).to eq(
+        jobs.map { |_, unique_states, expected| (expected == "discarded") ? unique_states - ["discarded"] : unique_states }
       )
     end
   end

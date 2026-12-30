@@ -117,6 +117,11 @@ async fn schedule_batch_postgres(
     // Only the first job for each key can be made available. If one of them
     // already holds the key's unique slot, `jobs_with_rownum` puts it first,
     // since the slot isn't free for any other.
+    //
+    // A discarded job's `unique_states` may include `discarded`, which would make
+    // it claim the key again and conflict with the job that holds the unique slot.
+    // That state's bit is cleared to prevent this. The key and its other states are
+    // kept so that the job is still unique if it's retried.
     let sql = format!(
         "WITH jobs_to_schedule AS (\
             SELECT id, state, unique_key, unique_states, priority, scheduled_at FROM {table} \
@@ -150,7 +155,9 @@ async fn schedule_batch_postgres(
               finalized_at = CASE WHEN job_updates.conflict_discarded THEN $2 ELSE job.finalized_at END, \
               metadata = CASE WHEN job_updates.conflict_discarded \
                 THEN job.metadata || '{{\"unique_key_conflict\": \"scheduler_discarded\"}}'::jsonb \
-                ELSE job.metadata END \
+                ELSE job.metadata END, \
+              unique_states = CASE WHEN job_updates.conflict_discarded \
+                THEN set_bit(job.unique_states, 4, 0) ELSE job.unique_states END \
             FROM job_updates WHERE job.id = job_updates.id \
             RETURNING job.queue, job.scheduled_at, job.state::text\
          ) SELECT queue, scheduled_at, state FROM updated"
@@ -312,7 +319,33 @@ pub(super) type SharedKeyJobs = &'static [(&'static str, i32, &'static str, u8)]
 pub(super) fn shared_key_cases() -> Vec<SharedKeyJobs> {
     const WITH_RETRYABLE: i32 = 0b1111_0001;
     const WITHOUT_RETRYABLE: i32 = 0b1101_0001;
+    // Also includes discarded, so discarding a job without releasing its key
+    // would conflict with the job that holds the key's unique slot.
+    const WITH_DISCARDED: i32 = WITHOUT_RETRYABLE | DISCARDED_BIT;
     vec![
+        // Discarded is a unique state, and unique states differ.
+        &[
+            ("retryable", WITH_DISCARDED, "discarded", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("retryable", WITH_RETRYABLE, "available", 1),
+        ],
+        // Discarded is a unique state, and the key's holder is last.
+        &[
+            ("retryable", WITH_DISCARDED, "discarded", 1),
+            ("scheduled", WITH_DISCARDED, "available", 1),
+        ],
+        // Discarded is a unique state, and the key's holder is running.
+        &[
+            ("retryable", WITH_DISCARDED, "discarded", 1),
+            ("retryable", WITH_DISCARDED, "discarded", 1),
+            ("running", WITH_DISCARDED, "running", 1),
+        ],
+        // Discarded is a unique state, and nothing holds the key.
+        &[
+            ("retryable", WITH_DISCARDED, "available", 1),
+            ("retryable", WITH_DISCARDED, "discarded", 1),
+            ("retryable", WITH_DISCARDED, "discarded", 1),
+        ],
         // Unique states differ.
         &[
             ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
@@ -356,16 +389,40 @@ pub(super) fn shared_key_cases() -> Vec<SharedKeyJobs> {
     ]
 }
 
-/// Each job's expected state and `unique_key_conflict` metadata after scheduling.
+/// The bit for the discarded state in `unique_states`.
 #[cfg(all(
     test,
     any(feature = "sqlite", all(feature = "postgres", river_postgres_tests))
 ))]
-pub(super) fn expected_shared_key_jobs(jobs: SharedKeyJobs) -> Vec<(String, Option<String>)> {
+const DISCARDED_BIT: i32 = 1 << 3;
+
+/// A job's state, `unique_key_conflict` metadata, unique key, and unique states.
+#[cfg(all(
+    test,
+    any(feature = "sqlite", all(feature = "postgres", river_postgres_tests))
+))]
+pub(super) type ScheduledJob = (String, Option<String>, Vec<u8>, i32);
+
+/// What each job should be after scheduling. A discarded job gives up its claim on
+/// the key while it's discarded, but keeps its key and other unique states.
+#[cfg(all(
+    test,
+    any(feature = "sqlite", all(feature = "postgres", river_postgres_tests))
+))]
+pub(super) fn expected_shared_key_jobs(jobs: SharedKeyJobs) -> Vec<ScheduledJob> {
     jobs.iter()
-        .map(|(_, _, expected, _)| {
-            let conflict = (*expected == "discarded").then(|| "scheduler_discarded".to_owned());
-            ((*expected).to_owned(), conflict)
+        .map(|(_, unique_states, expected, unique_key)| {
+            let discarded = *expected == "discarded";
+            (
+                (*expected).to_owned(),
+                discarded.then(|| "scheduler_discarded".to_owned()),
+                vec![*unique_key; 32],
+                if discarded {
+                    unique_states & !DISCARDED_BIT
+                } else {
+                    *unique_states
+                },
+            )
         })
         .collect()
 }
@@ -449,8 +506,9 @@ mod sqlite_tests {
 
             super::run_once(&context).await.unwrap();
 
-            let scheduled: Vec<(String, Option<String>)> = sqlx::query_as(
-                "SELECT state, metadata ->> 'unique_key_conflict' FROM river_job ORDER BY id",
+            let scheduled: Vec<super::ScheduledJob> = sqlx::query_as(
+                "SELECT state, metadata ->> 'unique_key_conflict', unique_key, unique_states \
+                 FROM river_job ORDER BY id",
             )
             .fetch_all(&pool)
             .await

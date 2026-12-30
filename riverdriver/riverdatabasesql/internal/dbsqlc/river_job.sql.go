@@ -1410,12 +1410,14 @@ job_updates AS MATERIALIZED (
 )
 UPDATE /* TEMPLATE: schema */river_job
 SET
-    state        = CASE WHEN job_updates.conflict_discarded THEN 'discarded'::/* TEMPLATE: schema */river_job_state
-                        ELSE 'available'::/* TEMPLATE: schema */river_job_state END,
-    finalized_at = CASE WHEN job_updates.conflict_discarded THEN coalesce($1::timestamptz, now())
-                        ELSE river_job.finalized_at END,
-    metadata     = CASE WHEN job_updates.conflict_discarded THEN river_job.metadata || '{"unique_key_conflict": "scheduler_discarded"}'::jsonb
-                        ELSE river_job.metadata END
+    state         = CASE WHEN job_updates.conflict_discarded THEN 'discarded'::/* TEMPLATE: schema */river_job_state
+                         ELSE 'available'::/* TEMPLATE: schema */river_job_state END,
+    finalized_at  = CASE WHEN job_updates.conflict_discarded THEN coalesce($1::timestamptz, now())
+                         ELSE river_job.finalized_at END,
+    metadata      = CASE WHEN job_updates.conflict_discarded THEN river_job.metadata || '{"unique_key_conflict": "scheduler_discarded"}'::jsonb
+                         ELSE river_job.metadata END,
+    unique_states = CASE WHEN job_updates.conflict_discarded THEN set_bit(river_job.unique_states, 4, 0)
+                         ELSE river_job.unique_states END
 FROM job_updates
 WHERE river_job.id = job_updates.id
 RETURNING

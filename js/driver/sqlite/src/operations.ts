@@ -788,6 +788,10 @@ export function scheduleJobs(
           ) AS present`
         ).get(candidate.id, candidate.uniqueKey)?.present === 1n;
     }
+    // Clear the discarded bit of unique_states, which would otherwise make a
+    // discarded job claim its key again and conflict with the job that holds the
+    // unique slot. The key and its other states are kept so that the job is still
+    // unique if it's retried.
     const raw = collision
       ? resultStatement(
           database,
@@ -798,7 +802,8 @@ export function scheduleJobs(
                  json('{"unique_key_conflict":"scheduler_discarded"}')
                )
                ELSE metadata END,
-             finalized_at = ?, state = 'discarded'
+             finalized_at = ?, state = 'discarded',
+             unique_states = unique_states & ~(1 << 3)
            WHERE id = ? AND state IN ('retryable', 'scheduled')
            RETURNING ${JOB_COLUMNS}`
         ).get(sqliteTimestamp(now), candidate.id)

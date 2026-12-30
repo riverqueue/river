@@ -1387,6 +1387,9 @@ public final class RunHandle implements AutoCloseable {
             } finally {
               c.releaseSavepoint(savepoint);
             }
+            // Clears the discarded bit of unique_states, which would otherwise make the job claim
+            // its key again and conflict with the job that holds it. The key and its other states
+            // are kept so that the job is still unique if it's retried.
             if (collision)
               try (var statement =
                   Sql.prepare(

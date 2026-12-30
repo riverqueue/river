@@ -2752,6 +2752,9 @@ describe("PgDriver integration", () => {
   // unique key if it isn't the default.
   const withoutRetryable = "11010001";
   const withRetryable = "11110001";
+  // Also includes discarded, so discarding a job without releasing its key would
+  // conflict with the job that holds the key's unique slot.
+  const withDiscarded = "11011001";
   it.each<{
     jobs: [
       state: string,
@@ -2768,6 +2771,37 @@ describe("PgDriver integration", () => {
         ["retryable", withRetryable, "available"],
       ],
       name: "unique states differ",
+    },
+    {
+      jobs: [
+        ["retryable", withDiscarded, "discarded"],
+        ["retryable", withoutRetryable, "discarded"],
+        ["retryable", withRetryable, "available"],
+      ],
+      name: "discarded is a unique state and unique states differ",
+    },
+    {
+      jobs: [
+        ["retryable", withDiscarded, "discarded"],
+        ["scheduled", withDiscarded, "available"],
+      ],
+      name: "discarded is a unique state and the key's holder is last",
+    },
+    {
+      jobs: [
+        ["retryable", withDiscarded, "discarded"],
+        ["retryable", withDiscarded, "discarded"],
+        ["running", withDiscarded, "running"],
+      ],
+      name: "discarded is a unique state and the key's holder is running",
+    },
+    {
+      jobs: [
+        ["retryable", withDiscarded, "available"],
+        ["retryable", withDiscarded, "discarded"],
+        ["retryable", withDiscarded, "discarded"],
+      ],
+      name: "discarded is a unique state and nothing holds the key",
     },
     {
       jobs: [
@@ -2855,6 +2889,23 @@ describe("PgDriver integration", () => {
         job!.state === "discarded" ? "scheduler_discarded" : undefined
       );
     }
+
+    // A discarded job gives up its claim on the key while it's discarded, but
+    // keeps its key and other unique states.
+    const { rows } = await pool.query(
+      `SELECT unique_key, unique_states::text AS unique_states
+       FROM river_job WHERE id = ANY($1::bigint[]) ORDER BY id`,
+      [ids.map(String)]
+    );
+    expect(rows).toEqual(
+      jobs.map(([, uniqueStates, expected, uniqueKey]) => ({
+        unique_key: Buffer.from([uniqueKey ?? 1]),
+        unique_states:
+          expected === "discarded" && uniqueStates === withDiscarded
+            ? withoutRetryable
+            : uniqueStates,
+      }))
+    );
   });
 
   it.each([

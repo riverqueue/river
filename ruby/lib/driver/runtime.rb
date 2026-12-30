@@ -825,6 +825,11 @@ module River::Driver
     # Only the first job for each key can be made available. If one of them
     # already holds the key's unique slot, jobs_with_rownum puts it first, since
     # the slot isn't free for any other.
+    #
+    # A discarded job's unique_states may include discarded, which would make it
+    # claim the key again and conflict with the job that holds the unique slot.
+    # That state's bit is cleared to prevent this. The key and its other states are
+    # kept so that the job is still unique if it's retried.
     private def runtime_schedule_postgres(now, max)
       now = runtime_time(now)
       runtime_query_rows(<<~SQL).map { |row| runtime_value(row, :queue) }
@@ -873,7 +878,9 @@ module River::Driver
         SET state = CASE WHEN job_updates.discard THEN 'discarded'::river_job_state ELSE 'available'::river_job_state END,
             finalized_at = CASE WHEN job_updates.discard THEN #{now} ELSE river_job.finalized_at END,
             metadata = CASE WHEN job_updates.discard THEN river_job.metadata || '{"unique_key_conflict": "scheduler_discarded"}'::jsonb
-                            ELSE river_job.metadata END
+                            ELSE river_job.metadata END,
+            unique_states = CASE WHEN job_updates.discard THEN set_bit(river_job.unique_states, 4, 0)
+                                 ELSE river_job.unique_states END
         FROM job_updates
         WHERE river_job.id = job_updates.id
         RETURNING river_job.queue
@@ -886,6 +893,9 @@ module River::Driver
     # pass writes, other connections cannot write until it ends. If another
     # connection writes first, this pass's next write fails instead of using
     # stale rows.
+    #
+    # As on Postgres, a discarded job's discarded bit is cleared from
+    # unique_states so that it doesn't conflict with the job that holds the key.
     private def runtime_schedule_sqlite(now, max)
       rows = runtime_query_rows(<<~SQL)
         SELECT id, queue, unique_key IS NOT NULL AS has_unique_key
@@ -927,7 +937,8 @@ module River::Driver
         runtime_execute(<<~SQL)
           UPDATE river_job
           SET state = 'discarded', finalized_at = #{runtime_time(now)},
-              metadata = #{runtime_merge_metadata("unique_key_conflict" => "scheduler_discarded")}
+              metadata = #{runtime_merge_metadata("unique_key_conflict" => "scheduler_discarded")},
+              unique_states = unique_states & ~(1 << 3)
           WHERE id IN (#{discarded.join(",")})
         SQL
       end
