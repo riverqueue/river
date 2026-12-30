@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The leader now schedules jobs with one statement per batch on Postgres, repeats until no due jobs are left, and makes jobs available shortly before they're due, like River for Go. Previously, it ran several statements for each job, so a large number of scheduled or retryable jobs that were due at once could start late. [PR #1660](https://github.com/riverqueue/river/pull/1660).
 - Listing and bulk deletion filters can now use indexes on Postgres. Previously, filtering a large table by state could read every row. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - The times at which jobs are finalized when cancelled and scheduled when retried now come from the database's clock, like River for Go. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Jobs inserted without a scheduled time now use the database's clock, unless the application configures its own clock, so a client whose clock is ahead no longer delays them. [PR #1657](https://github.com/riverqueue/river/pull/1657).
