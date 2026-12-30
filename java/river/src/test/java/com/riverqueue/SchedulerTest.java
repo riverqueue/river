@@ -44,16 +44,7 @@ class SchedulerTest {
     var database = databases.open(directory.resolve("river.db"));
     boolean postgres = database.dialect() == Database.Dialect.POSTGRES;
     var scheduled = new CompletableFuture<Void>();
-    var client =
-        new Client(database)
-            .withPilot(
-                new Pilot() {
-                  // Runs after the scheduler in each maintenance pass.
-                  @Override
-                  public void maintain(Client client, Instant now) {
-                    scheduled.complete(null);
-                  }
-                });
+    var client = new Client(database);
     var ids = new ArrayList<Long>();
     for (int i = 0; i < jobs.size(); i++) {
       var options =
@@ -94,6 +85,10 @@ class SchedulerTest {
             .serviceInterval(Duration.ofHours(1))
             .stopTimeout(Duration.ofSeconds(5))
             .errorHandler(errors::add)
+            .observe(
+                event -> {
+                  if (event.equals("schedule_check")) scheduled.complete(null);
+                })
             .worker(TYPE, context -> {})
             .build()
             .start()) {

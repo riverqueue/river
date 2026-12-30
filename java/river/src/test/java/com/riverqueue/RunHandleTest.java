@@ -677,7 +677,7 @@ class RunHandleTest {
                           Sql.query(client.database(), "LeaderAttemptElect"),
                           Sql.param("leader_id", leaderId),
                           Sql.param("now", null),
-                          Sql.param("ttl", client.database().ttl(Duration.ofHours(1))));
+                          Sql.param("ttl", client.database().interval(Duration.ofHours(1))));
                   var rows = statement.executeQuery()) {
                 assertTrue(rows.next());
                 return Database.instant(rows.getString("elected_at"));
@@ -798,17 +798,9 @@ class RunHandleTest {
   }
 
   @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "throw",
-        "null",
-        "negative",
-        "overflow",
-        "nanosecond_overflow",
-        "timestamp_overflow"
-      })
+  @ValueSource(strings = {"throw", "null", "negative", "too_long"})
   @SuppressWarnings("try") // Resources intentionally scope background activity.
-  void invalidRetryPoliciesFallBack(String policy) throws Exception {
+  void invalidRetryPoliciesStillRetry(String policy) throws Exception {
     var client = client();
     var failed = new LinkedBlockingQueue<Client.Event>();
     var reported = new LinkedBlockingQueue<Throwable>();
@@ -823,9 +815,6 @@ class RunHandleTest {
                           case "throw" -> throw new IllegalStateException("retry policy");
                           case "null" -> null;
                           case "negative" -> Duration.ofSeconds(-1);
-                          case "nanosecond_overflow" ->
-                              Duration.ofNanos(Long.MAX_VALUE).plusNanos(1);
-                          case "timestamp_overflow" -> Duration.ofDays(365_000_000);
                           default -> Duration.ofSeconds(Long.MAX_VALUE);
                         })
                 .worker(
@@ -842,7 +831,10 @@ class RunHandleTest {
       assertEquals(Job.State.RETRYABLE, event.job().state());
       assertTrue(event.job().scheduledAt().isAfter(event.job().attemptedAt()));
       assertEquals("worker failed", event.job().errors().getFirst().error());
-      assertEquals(1, reported.size());
+      // A delay that's too long is shortened to the latest time that can be stored.
+      boolean tooLong = policy.equals("too_long");
+      if (tooLong) assertEquals(Instant.parse("9999-12-30T22:00:00Z"), event.job().scheduledAt());
+      assertEquals(tooLong ? 0 : 1, reported.size());
     }
   }
 

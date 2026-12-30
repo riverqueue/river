@@ -250,12 +250,38 @@ WHERE id=? AND attempt=? AND attempted_at=? RETURNING {columns}
 -- name: migration_unlock
 SELECT pg_advisory_unlock(1789812276)
 
--- name: delete_finalized
-DELETE FROM {schema}river_job WHERE id = ANY(ARRAY(SELECT id FROM {schema}river_job
-WHERE state IN ('cancelled','completed','discarded') AND finalized_at < ?
-AND queue NOT IN (SELECT jsonb_array_elements_text(?::jsonb)) AND (? OR queue IN (SELECT jsonb_array_elements_text(?::jsonb))) ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED))
--- name: rescue_select
-SELECT {columns} FROM {schema}river_job WHERE state='running' AND attempted_at<? AND id>? ORDER BY id LIMIT 1000
+-- name: JobDeleteBefore
+DELETE FROM {schema}river_job
+WHERE river_job.id = ANY(ARRAY(
+    SELECT id
+    FROM {schema}river_job
+    WHERE (
+            (state = 'cancelled' AND @cancelled_do_delete AND finalized_at < @cancelled_finalized_at_horizon::timestamptz) OR
+            (state = 'completed' AND @completed_do_delete AND finalized_at < @completed_finalized_at_horizon::timestamptz) OR
+            (state = 'discarded' AND @discarded_do_delete AND finalized_at < @discarded_finalized_at_horizon::timestamptz)
+        )
+        AND (
+            @queues_excluded::text[] IS NULL
+            OR NOT (queue = any(@queues_excluded))
+        )
+        AND (
+            @queues_included::text[] IS NULL
+            OR queue = any(@queues_included)
+        )
+    ORDER BY id
+    LIMIT @max::bigint
+    FOR UPDATE
+    SKIP LOCKED
+))
+
+-- name: JobGetStuck
+SELECT {columns}
+FROM {schema}river_job
+WHERE state = 'running'
+    AND id > @after_id::bigint
+    AND attempted_at < @stuck_horizon::timestamptz
+ORDER BY id
+LIMIT @max
 
 -- name: database_version
 SELECT version(), coalesce(current_setting('yb_enable_listen_notify', true), 'off')::boolean
@@ -274,28 +300,81 @@ UPDATE {schema}river_job SET state='available' WHERE id=? AND state IN ('schedul
 -- name: schedule_discard
 UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=metadata || '{"unique_key_conflict":"scheduler_discarded"}'::jsonb,unique_states=set_bit(unique_states,4,0) WHERE id=? AND state IN ('scheduled','retryable')
 
--- name: clean_jobs
-DELETE FROM {schema}river_job WHERE id = ANY(ARRAY(SELECT id FROM {schema}river_job WHERE
-(state='cancelled' AND finalized_at<?) OR (state='completed' AND finalized_at<?) OR (state='discarded' AND finalized_at<?) LIMIT 1000 FOR UPDATE SKIP LOCKED))
--- name: clean_queues
-DELETE FROM {schema}river_queue WHERE updated_at<now()-make_interval(secs => ?)
+-- name: QueueDeleteExpired
+DELETE FROM {schema}river_queue
+WHERE river_queue.name = ANY(ARRAY(
+    SELECT name
+    FROM {schema}river_queue
+    WHERE river_queue.updated_at < coalesce(@now::timestamptz, now()) - make_interval(secs => @retention_period)
+    ORDER BY name ASC
+    LIMIT @max::bigint
+    FOR UPDATE
+    SKIP LOCKED
+))
+RETURNING *
 
--- name: rescue_update
-UPDATE {schema}river_job SET
-state=CASE WHEN state IN ('completed','cancelled','discarded') THEN state ELSE ?::{schema}river_job_state END,
-finalized_at=CASE WHEN state IN ('completed','cancelled','discarded') THEN finalized_at ELSE ? END,
-scheduled_at=CASE WHEN state IN ('completed','cancelled','discarded') THEN scheduled_at ELSE ? END,
-attempt=CASE WHEN state IN ('completed','cancelled','discarded') THEN attempt ELSE ? END,
-metadata=coalesce(metadata || nullif(?::jsonb,'{}'::jsonb),metadata),
-errors=CASE WHEN state IN ('completed','cancelled','discarded') OR ?::text IS NULL THEN errors ELSE array_append(errors,?::jsonb) END
-WHERE state='running' AND id=? AND attempt=? AND attempted_at=? RETURNING {columns}
+-- name: JobRescueMany
+UPDATE {schema}river_job
+SET
+    errors = array_append(errors, updated_job.error),
+    finalized_at = CASE WHEN updated_job.finalized_at > '0001-01-01 00:00:00 +0000' THEN updated_job.finalized_at END,
+    scheduled_at = updated_job.scheduled_at,
+    metadata = river_job.metadata || jsonb_build_object(
+        'river:rescue_count',
+        coalesce(
+            CASE
+                WHEN jsonb_typeof(river_job.metadata -> 'river:rescue_count') = 'number'
+                    AND river_job.metadata ->> 'river:rescue_count' ~ '^[0-9]{1,9}$'
+                    THEN (river_job.metadata ->> 'river:rescue_count')::int
+            END,
+            0
+        ) + 1
+    ),
+    state = updated_job.state
+FROM (
+    SELECT
+        unnest(@id::bigint[]) AS id,
+        unnest(@error::text[])::jsonb AS error,
+        unnest(@finalized_at::timestamptz[]) AS finalized_at,
+        unnest(@scheduled_at::timestamptz[]) AS scheduled_at,
+        unnest(@state::text[])::{schema}river_job_state AS state
+) AS updated_job
+WHERE river_job.id = updated_job.id
+    AND river_job.state = 'running'
+    AND river_job.attempted_at < @stuck_horizon::timestamptz
+RETURNING river_job.id, river_job.queue, river_job.scheduled_at
 
--- name: reindex_candidate
-SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-WHERE n.nspname=coalesce(nullif('{schema_name}',''),current_schema()) AND c.relname=? AND c.relkind='i'
-AND NOT EXISTS(SELECT 1 FROM pg_class a WHERE a.relnamespace=n.oid AND (a.relname LIKE ? || '_ccnew%' OR a.relname LIKE c.relname || '_ccold%'))
--- name: reindex
-REINDEX INDEX CONCURRENTLY {index}
+-- name: IndexesExist
+WITH index_names AS (
+    SELECT unnest(@index_names::text[]) as index_name
+)
+SELECT index_names.index_name::text AS index_name,
+       EXISTS (
+         SELECT 1
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = coalesce(@schema::text, current_schema())
+         AND c.relname = index_names.index_name
+         AND c.relkind = 'i'
+       ) AS exists
+FROM index_names
+
+-- name: IndexReindexArtifacts
+WITH index_artifacts AS (
+    SELECT
+        c.relname::text AS index_name,
+        substring(c.relname FROM length(@index::text) + 1) AS suffix
+    FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = coalesce(@schema::text, current_schema())
+        AND c.relkind = 'i'
+        AND left(c.relname, length(@index::text)) = @index::text
+)
+SELECT index_name
+FROM index_artifacts
+WHERE suffix ~ '^_cc(new|old)[0-9]*$'
+ORDER BY index_name
+
 -- name: periodic_scheduled_at
 UPDATE {schema}river_job SET scheduled_at=? WHERE id=?
 

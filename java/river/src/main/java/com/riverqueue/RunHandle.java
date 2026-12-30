@@ -31,17 +31,26 @@ import tools.jackson.databind.JsonNode;
 public final class RunHandle implements AutoCloseable {
   static final Duration QUEUE_RETENTION = Duration.ofDays(1);
 
+  /**
+   * Replaces any later retry time, like one that means to never retry. SQLite compares times as
+   * text, which only works for years with four digits, and clients in Rust can't read times after
+   * this second.
+   */
+  private static final Instant LATEST_RETRY = Instant.parse("9999-12-30T22:00:00Z");
+
   private final Map<Long, WorkContext<?>> active = new ConcurrentHashMap<>();
   private final Map<Long, Thread> activeThreads = new ConcurrentHashMap<>();
   private final Map<Long, Long> pendingCancellation = new ConcurrentHashMap<>();
+  private final BatchSize cleanJobsBatch = new BatchSize();
+  private final BatchSize cleanNotificationsBatch = new BatchSize();
+  private final BatchSize cleanQueuesBatch = new BatchSize();
+  private final BatchSize rescueBatch = new BatchSize();
+  private final AtomicBoolean cleanupBusy = new AtomicBoolean();
+  private final AtomicBoolean extensionBusy = new AtomicBoolean();
+  private final AtomicBoolean rescueBusy = new AtomicBoolean();
   private final AtomicBoolean maintenanceBusy = new AtomicBoolean();
-  private volatile Instant nextReindex =
-      Instant.now()
-          .atOffset(java.time.ZoneOffset.UTC)
-          .toLocalDate()
-          .plusDays(1)
-          .atStartOfDay()
-          .toInstant(java.time.ZoneOffset.UTC);
+  private final AtomicBoolean reindexBusy = new AtomicBoolean();
+  private volatile Instant nextReindex = Instant.MAX;
   private final Client.Builder config;
   private final AtomicBoolean pendingCompletionWake = new AtomicBoolean();
   private final RetryPolicy defaultRetryPolicy = RetryPolicy.defaults();
@@ -92,7 +101,6 @@ public final class RunHandle implements AutoCloseable {
             });
     if (config.queues.isEmpty() || config.handlers.isEmpty())
       throw new IllegalArgumentException("Client.start requires queues and handlers");
-    if (config.reindexInterval != null) nextReindex = Instant.now().plus(config.reindexInterval);
   }
 
   void abortStart() {
@@ -1118,7 +1126,7 @@ public final class RunHandle implements AutoCloseable {
       if (System.nanoTime() - leaderEligibleAt < 0) return;
       long attemptStarted = System.nanoTime();
       Instant now = Instant.now();
-      Object ttl = river.database().ttl(config.serviceInterval.plusSeconds(10));
+      Object ttl = river.database().interval(config.serviceInterval.plusSeconds(10));
       var previousTerm = leaderTerm;
       if (previousTerm != null && !previousTerm.active(attemptStarted)) {
         resign();
@@ -1183,33 +1191,77 @@ public final class RunHandle implements AutoCloseable {
         river.pilot().leadershipStarted();
         for (var hook : river.hooks())
           if (hook instanceof HookPeriodicJobsStart periodicHook) periodicHook.start();
+        // A previous leader may have just reindexed, so wait for the next time, as in Go.
+        nextReindex = nextReindex(Instant.now());
         initializedTerm = elected;
       }
       Instant term = elected;
-      if (running.get() && maintenanceBusy.compareAndSet(false, true))
-        try {
-          executor.submit(
-              () -> {
-                try {
-                  services(now, term);
-                } catch (Exception error) {
-                  report(error);
-                } finally {
-                  maintenanceBusy.set(false);
-                  if (periodicChanged.get()) leadershipWake.release();
-                }
-              });
-        } catch (java.util.concurrent.RejectedExecutionException error) {
-          maintenanceBusy.set(false);
-          // Stop can close the executor after the running check while election is finishing.
-          if (running.get()) throw error;
-        }
+      startServices(now, term);
     } finally {
       leadershipLock.unlock();
     }
   }
 
-  private void services(Instant now, Instant term) throws SQLException {
+  /** Starts each service that isn't still running. None of them waits for another. */
+  private void startServices(Instant now, Instant term) {
+    background(
+        extensionBusy,
+        () -> {
+          if (ownsTerm(term)) river.pilot().maintain(river, now);
+        });
+    background(
+        rescueBusy,
+        () -> {
+          rescue(term);
+          observe("rescue_check");
+        });
+    background(
+        cleanupBusy,
+        () -> {
+          cleanNotifications(term);
+          clean(term);
+        });
+    if (!now.isBefore(nextReindex)) background(reindexBusy, () -> reindex(now, term));
+    background(
+        maintenanceBusy,
+        () -> insertPeriodicAndSchedule(now, term),
+        () -> {
+          // The periodic jobs may have changed after this run read them.
+          if (periodicChanged.get()) leadershipWake.release();
+        });
+  }
+
+  private interface Service {
+    void run() throws Exception;
+  }
+
+  /** Runs a maintenance service unless its previous run is still in progress. */
+  private void background(AtomicBoolean busy, Service service) {
+    background(busy, service, () -> {});
+  }
+
+  private void background(AtomicBoolean busy, Service service, Runnable afterwards) {
+    if (!running.get() || !busy.compareAndSet(false, true)) return;
+    try {
+      executor.submit(
+          () -> {
+            try {
+              service.run();
+            } catch (Throwable error) {
+              report(error);
+            } finally {
+              busy.set(false);
+              afterwards.run();
+            }
+          });
+    } catch (java.util.concurrent.RejectedExecutionException error) {
+      busy.set(false);
+      // Stop can close the executor after the running check while election is finishing.
+      if (running.get()) throw error;
+    }
+  }
+
+  private void insertPeriodicAndSchedule(Instant now, Instant term) {
     periodicChanged.set(false);
     for (var state : periodic.snapshot()) {
       var job = state.job;
@@ -1246,25 +1298,7 @@ public final class RunHandle implements AutoCloseable {
     }
     if (!ownsTerm(term)) return;
     schedule(now);
-    if (!ownsTerm(term)) return;
-    river.pilot().maintain(river, now);
-    if (!ownsTerm(term)) return;
-    rescue(now, term);
-    if (!ownsTerm(term)) return;
-    cleanNotifications(now);
-    if (!ownsTerm(term)) return;
-    clean(now);
-    if (!now.isBefore(nextReindex) && ownsTerm(term)) {
-      nextReindex =
-          config.reindexInterval == null
-              ? now.atOffset(java.time.ZoneOffset.UTC)
-                  .toLocalDate()
-                  .plusDays(1)
-                  .atStartOfDay()
-                  .toInstant(java.time.ZoneOffset.UTC)
-              : now.plus(config.reindexInterval);
-      reindex();
-    }
+    observe("schedule_check");
   }
 
   private boolean ownsTerm(Instant term) {
@@ -1281,74 +1315,288 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
-  private void clean(Instant now) {
-    if (river
-        .pilot()
-        .clean(
-            river,
-            now,
-            config.cancelledRetention,
-            config.completedRetention,
-            config.discardedRetention)) return;
-    river.transaction(
-        c -> {
-          Object cancelled =
-              config.cancelledRetention.isNegative()
-                  ? null
-                  : river.database().timestamp(now.minus(config.cancelledRetention));
-          Object completed =
-              config.completedRetention.isNegative()
-                  ? null
-                  : river.database().timestamp(now.minus(config.completedRetention));
-          Object discarded =
-              config.discardedRetention.isNegative()
-                  ? null
-                  : river.database().timestamp(now.minus(config.discardedRetention));
+  private void clean(Instant term) {
+    if (!ownsTerm(term)) return;
+    // A pilot that cleans jobs itself doesn't replace the cleaning of queues.
+    boolean jobsCleaned = true;
+    try {
+      jobsCleaned =
+          river
+              .pilot()
+              .clean(
+                  river,
+                  Instant.now(),
+                  config.cancelledRetention,
+                  config.completedRetention,
+                  config.discardedRetention);
+    } catch (RuntimeException error) {
+      report(error);
+    }
+    if (!jobsCleaned
+        && (!config.cancelledRetention.isNegative()
+            || !config.completedRetention.isNegative()
+            || !config.discardedRetention.isNegative())) {
+      deleteBatches(
+          term,
+          cleanJobsBatch,
+          (connection, limit) ->
+              river.deleteBefore(
+                  connection,
+                  horizon(config.cancelledRetention),
+                  horizon(config.completedRetention),
+                  horizon(config.discardedRetention),
+                  limit,
+                  List.of(),
+                  null,
+                  BatchSize.QUERY_TIMEOUT));
+    }
+    var queueRetention = river.database().interval(QUEUE_RETENTION);
+    deleteBatches(
+        term,
+        cleanQueuesBatch,
+        (connection, limit) -> {
           try (var statement =
-              Sql.prepare(
-                  c, Sql.query(river.database(), "clean_jobs"), cancelled, completed, discarded)) {
-            statement.executeUpdate();
+              Sql.prepareNamed(
+                  connection,
+                  Sql.query(river.database(), "QueueDeleteExpired"),
+                  Sql.param("max", limit),
+                  Sql.param("now", null),
+                  Sql.param("retention_period", queueRetention))) {
+            river.database().limit(statement, BatchSize.QUERY_TIMEOUT);
+            int deleted = 0;
+            try (var rows = statement.executeQuery()) {
+              while (rows.next()) deleted++;
+            }
+            return deleted;
           }
-          try (var statement =
-              Sql.prepare(
-                  c, Sql.query(river.database(), "clean_queues"), QUEUE_RETENTION.toSeconds())) {
-            statement.executeUpdate();
-          }
-          return null;
         });
   }
 
-  private void cleanNotifications(Instant now) {
+  private void cleanNotifications(Instant term) {
     if (river.database().dialect() != Database.Dialect.SQLITE) return;
-    river.transaction(
-        c -> {
+    deleteBatches(
+        term,
+        cleanNotificationsBatch,
+        (connection, limit) -> {
           try (var statement =
-              Sql.prepare(
-                  c,
-                  Sql.query(river.database(), "clean_notifications"),
-                  river.database().timestamp(now.minus(Duration.ofMinutes(5))))) {
+              Sql.prepareNamed(
+                  connection,
+                  Sql.query(river.database(), "NotificationDeleteBefore"),
+                  Sql.param(
+                      "created_at_horizon",
+                      river.database().timestamp(horizon(Duration.ofMinutes(5)))),
+                  Sql.param("max", limit))) {
             return statement.executeUpdate();
           }
         });
   }
 
-  private void reindex() throws SQLException {
-    if (river.database().dialect() != Database.Dialect.POSTGRES) return;
+  private static Instant horizon(Duration retention) {
+    return retention.isNegative() ? null : Instant.now().minus(retention);
+  }
+
+  private interface BatchDelete {
+    int run(Connection connection, int limit) throws SQLException;
+  }
+
+  /**
+   * Repeats a delete until a batch comes back short, which means that nothing is left but rows in
+   * use. Reports a failure instead of throwing it, so that the cleaning of other tables still runs.
+   */
+  private void deleteBatches(Instant term, BatchSize batch, BatchDelete operation) {
+    while (ownsTerm(term)) {
+      int limit = batch.size();
+      int deleted;
+      try {
+        deleted = river.transaction(connection -> operation.run(connection, limit));
+        batch.succeeded();
+      } catch (RuntimeException error) {
+        batch.failed(error, System.nanoTime());
+        report(error);
+        return;
+      }
+      if (deleted < limit) return;
+      pauseBetweenBatches(term);
+    }
+  }
+
+  // Give other queries room between batches, but let a stop or lost term end the wait.
+  private void pauseBetweenBatches(Instant term) {
+    long until =
+        System.nanoTime()
+            + TimeUnit.MILLISECONDS.toNanos(
+                java.util.concurrent.ThreadLocalRandom.current().nextLong(50, 1000));
+    while (ownsTerm(term) && System.nanoTime() - until < 0)
+      java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+  }
+
+  /** Returns when to reindex next, which is at midnight UTC unless an interval is configured. */
+  private Instant nextReindex(Instant now) {
+    if (config.reindexInterval != null) return now.plus(config.reindexInterval);
+    return now.atOffset(java.time.ZoneOffset.UTC)
+        .toLocalDate()
+        .plusDays(1)
+        .atStartOfDay()
+        .toInstant(java.time.ZoneOffset.UTC);
+  }
+
+  private void reindex(Instant now, Instant term) throws SQLException {
+    nextReindex = nextReindex(now);
+    if (config.reindexNames.isEmpty()) return;
+    // An error handler may need a connection, so report failures after closing this one.
+    var failures = new java.util.concurrent.ConcurrentLinkedQueue<Exception>();
+    try {
+      reindex(term, failures);
+    } finally {
+      failures.forEach(this::report);
+    }
+  }
+
+  private void reindex(Instant term, java.util.Queue<Exception> failures) throws SQLException {
+    var logger = System.getLogger("com.riverqueue");
+    boolean postgres = river.database().dialect() == Database.Dialect.POSTGRES;
     try (var c = river.database().connection()) {
-      for (String index : config.reindexNames) {
-        String qualified;
-        try (var statement =
-                Sql.prepare(c, Sql.query(river.database(), "reindex_candidate"), index, index);
-            var rows = statement.executeQuery()) {
-          if (!rows.next()) continue;
-          qualified = rows.getString(1);
+      // Postgres can't build an index concurrently within a transaction.
+      c.setAutoCommit(true);
+      var existing = new java.util.HashSet<String>();
+      try (var statement =
+          Sql.prepareNamed(
+              c,
+              Sql.query(river.database(), "IndexesExist"),
+              Sql.param("index_names", river.database().array("text", config.reindexNames)),
+              Sql.param("schema", river.database().schemaParam()))) {
+        if (postgres) statement.setQueryTimeout(15);
+        try (var rows = statement.executeQuery()) {
+          while (rows.next()) if (rows.getBoolean("exists")) existing.add(rows.getString(1));
         }
-        try (var statement = c.createStatement()) {
-          statement.setQueryTimeout(300);
-          statement.execute(Sql.query(river.database(), "reindex").replace("{index}", qualified));
+      }
+      var missing = config.reindexNames.stream().filter(name -> !existing.contains(name)).toList();
+      if (!missing.isEmpty())
+        logger.log(
+            System.Logger.Level.WARNING,
+            "Configured reindex indexes do not exist; run migrations or update the configured"
+                + " names: "
+                + missing);
+      for (String index : config.reindexNames) {
+        if (!existing.contains(index)) continue;
+        if (!ownsTerm(term)) return;
+        try {
+          // Leftovers mean that an earlier build failed, most likely by timing out. Another one
+          // would probably fail too and leave more of them, so wait for an operator like Go does.
+          // SQLite rebuilds an index in place, and leaves nothing behind.
+          var artifacts = postgres ? reindexArtifacts(c, index) : List.<String>of();
+          if (!ownsTerm(term)) return;
+          if (artifacts.isEmpty()) reindexOne(c, index, term, failures);
+          else
+            logger.log(
+                System.Logger.Level.WARNING,
+                "Skipping reindex of "
+                    + index
+                    + " because an earlier attempt left indexes behind: "
+                    + artifacts);
+        } catch (SQLException error) {
+          if (!ownsTerm(term)) return;
+          failures.add(new IllegalStateException("Reindexing " + index + " failed", error));
         }
       }
     }
+  }
+
+  private List<String> reindexArtifacts(Connection connection, String index) throws SQLException {
+    try (var statement =
+        Sql.prepareNamed(
+            connection,
+            Sql.query(river.database(), "IndexReindexArtifacts"),
+            Sql.param("index", index),
+            Sql.param("schema", river.database().schemaParam()))) {
+      statement.setQueryTimeout(15);
+      var result = new ArrayList<String>();
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) result.add(rows.getString(1));
+      }
+      return result;
+    }
+  }
+
+  private void reindexOne(
+      Connection connection, String index, Instant term, java.util.Queue<Exception> failures)
+      throws SQLException {
+    var finished = new AtomicBoolean();
+    boolean postgres = river.database().dialect() == Database.Dialect.POSTGRES;
+    long started = System.nanoTime();
+    try (var statement =
+        connection.prepareStatement(
+            (postgres ? "REINDEX INDEX CONCURRENTLY " : "REINDEX ")
+                + river.database().prefix()
+                + identifier(index))) {
+      // JDBC only takes whole seconds, and treats zero as no limit. SQLite's driver would change
+      // how long it waits for locks instead.
+      if (postgres)
+        statement.setQueryTimeout(
+            config.reindexTimeout == null
+                ? 0
+                : (int)
+                    Math.min(
+                        Integer.MAX_VALUE,
+                        config.reindexTimeout.plusNanos(999_999_999).toSeconds()));
+      // A build can take minutes, so stopping or losing leadership has to interrupt it.
+      // SQLite's driver occupies a virtual thread's carrier, which may be the only one.
+      var canceller =
+          Thread.ofPlatform()
+              .daemon()
+              .start(
+                  () -> {
+                    while (!finished.get()) {
+                      boolean expired =
+                          !postgres
+                              && config.reindexTimeout != null
+                              && Duration.ofNanos(System.nanoTime() - started)
+                                      .compareTo(config.reindexTimeout)
+                                  > 0;
+                      if (expired || !ownsTerm(term))
+                        try {
+                          statement.cancel();
+                        } catch (SQLException error) {
+                          failures.add(error);
+                        }
+                      java.util.concurrent.locks.LockSupport.parkNanos(
+                          TimeUnit.MILLISECONDS.toNanos(50));
+                    }
+                  });
+      try {
+        statement.execute();
+      } finally {
+        finished.set(true);
+        try {
+          canceller.join();
+        } catch (InterruptedException error) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    } catch (SQLException error) {
+      // The interrupted build leaves an index behind that would block future runs. Other failures
+      // keep theirs, so that an index that can't be built in time isn't attempted forever.
+      if (postgres && !ownsTerm(term)) dropReindexArtifacts(connection, index, failures);
+      throw error;
+    }
+  }
+
+  private void dropReindexArtifacts(
+      Connection connection, String index, java.util.Queue<Exception> failures) {
+    try (var statement = connection.createStatement()) {
+      statement.setQueryTimeout(15);
+      for (String artifact : reindexArtifacts(connection, index))
+        statement.execute(
+            "DROP INDEX CONCURRENTLY IF EXISTS "
+                + river.database().prefix()
+                + identifier(artifact));
+    } catch (SQLException error) {
+      failures.add(new IllegalStateException("Dropping an unfinished index build failed", error));
+    }
+  }
+
+  private static String identifier(String name) {
+    return '"' + name.replace("\"", "\"\"") + '"';
   }
 
   private void schedule(Instant now) {
@@ -1415,14 +1663,17 @@ public final class RunHandle implements AutoCloseable {
 
   private record Scheduled(long id, byte[] key) {}
 
-  private void rescue(Instant now, Instant term) {
+  private void rescue(Instant term) {
+    if (!ownsTerm(term)) return;
+    Instant started = Instant.now();
+    Instant horizon = started.minus(config.rescueAfter);
     if (river
         .pilot()
         .rescue(
             river,
             new Pilot.Rescue(
-                now,
-                now.minus(config.rescueAfter),
+                started,
+                horizon,
                 java.util.Set.copyOf(active.keySet()),
                 java.util.Set.copyOf(config.handlers.keySet()),
                 this::rescueTimeout,
@@ -1430,23 +1681,38 @@ public final class RunHandle implements AutoCloseable {
     long after = 0;
     while (ownsTerm(term)) {
       final long cursor = after;
-      var batch =
-          river.transaction(
-              c -> {
-                var stuck = new ArrayList<Job<JsonNode>>();
-                try (var statement =
-                        Sql.prepare(
-                            c,
-                            Sql.query(river.database(), "rescue_select"),
-                            river.database().timestamp(now.minus(config.rescueAfter)),
-                            cursor);
-                    var rows = statement.executeQuery()) {
-                  while (rows.next()) stuck.add(river.read(rows));
-                }
-                return stuck;
-              });
+      int limit = rescueBatch.size();
+      List<Client.Decoded> batch;
+      try {
+        batch =
+            river.transaction(
+                c -> {
+                  var stuck = new ArrayList<Client.Decoded>();
+                  try (var statement =
+                      Sql.prepareNamed(
+                          c,
+                          Sql.query(river.database(), "JobGetStuck"),
+                          Sql.param("after_id", cursor),
+                          Sql.param("max", limit),
+                          Sql.param("stuck_horizon", river.database().timestamp(horizon)))) {
+                    river.database().limit(statement, BatchSize.QUERY_TIMEOUT);
+                    try (var rows = statement.executeQuery()) {
+                      // One job that can't be decoded must not stop others from being rescued.
+                      while (rows.next()) stuck.add(river.readPartial(rows));
+                    }
+                  }
+                  return stuck;
+                });
+      } catch (RuntimeException error) {
+        rescueBatch.failed(error, System.nanoTime());
+        throw error;
+      }
+      Instant now = Instant.now();
       var rescues = new ArrayList<Rescue>();
-      for (var job : batch) {
+      for (var decoded : batch) {
+        // Timeouts and retry policies may be slow, and their results are useless after the term.
+        if (!ownsTerm(term)) return;
+        var job = decoded.job();
         if (active.containsKey(job.id())) continue;
         boolean cancel = false;
         if (job.metadata().path("cancel_attempted_at").isString())
@@ -1456,10 +1722,12 @@ public final class RunHandle implements AutoCloseable {
                     .equals(Instant.parse("0001-01-01T00:00:00Z"));
           } catch (RuntimeException ignored) {
           }
-        if (!cancel && config.handlers.containsKey(job.kind())) {
+        // A worker can't choose a timeout for a job whose arguments can't be decoded.
+        if (!cancel && decoded.argsDecoded() && config.handlers.containsKey(job.kind())) {
           var timeout = rescueTimeout(job);
           if (timeout.isNegative()
-              || Duration.between(job.attemptedAt(), now).compareTo(timeout) < 0) continue;
+              || job.attemptedAt() != null
+                  && Duration.between(job.attemptedAt(), now).compareTo(timeout) < 0) continue;
         }
         Job.State state =
             cancel
@@ -1476,61 +1744,117 @@ public final class RunHandle implements AutoCloseable {
         String error =
             Json.encode(
                 new Job.AttemptError(now, job.attempt(), "Stuck job rescued by JobRescuer", ""));
-        String metadata =
-            Json.encode(
-                Map.of(
-                    Protocol.METADATA_RESCUE_COUNT,
-                    job.metadata().path(Protocol.METADATA_RESCUE_COUNT).asLong(0) + 1));
-        rescues.add(new Rescue(error, job, metadata, scheduled, state));
+        rescues.add(new Rescue(error, job.id(), scheduled, state));
       }
       if (!ownsTerm(term)) return;
-      var ready = new ArrayList<FetchWakeup>();
-      river.transaction(
-          c -> {
-            for (var rescue : rescues) {
-              var job = rescue.job();
-              if (active.containsKey(job.id())) continue;
-              var state = rescue.state();
-              try (var statement =
-                      Sql.prepare(
-                          c,
-                          Sql.query(river.database(), "rescue_update"),
-                          state.value(),
-                          river.database().timestamp(state.isFinalized() ? now : null),
-                          river.database().timestamp(rescue.scheduled()),
-                          job.attempt(),
-                          rescue.metadata(),
-                          rescue.error(),
-                          rescue.error(),
-                          job.id(),
-                          job.attempt(),
-                          river.database().timestamp(job.attemptedAt()));
-                  var rows = statement.executeQuery()) {
-                if (rows.next() && state == Job.State.AVAILABLE)
-                  ready.add(
-                      new FetchWakeup(
-                          Database.instant(rows.getString("scheduled_at")), job.queue(), true));
-              }
-            }
-            return null;
-          });
-      // Only committed rescues may wake fetching; use the database's timestamp precision.
-      fetchWakeups.addAll(ready);
-      if (batch.size() < 1000) break;
-      after = batch.getLast().id();
+      try {
+        if (!rescues.isEmpty()) {
+          var ready =
+              river.transaction(
+                  c -> {
+                    // Attempts may have started here since, including while waiting to connect.
+                    rescues.removeIf(rescue -> active.containsKey(rescue.id()));
+                    return rescueMany(c, rescues, now, horizon);
+                  });
+          // Only committed rescues may wake fetching; use the database's timestamp precision.
+          fetchWakeups.addAll(ready);
+        }
+      } catch (RuntimeException error) {
+        rescueBatch.failed(error, System.nanoTime());
+        throw error;
+      }
+      // Finding jobs must not reset the count by itself, or a batch that's too large to update in
+      // time would never get smaller.
+      rescueBatch.succeeded();
+      if (batch.size() < limit) break;
+      after = batch.getLast().job().id();
+      pauseBetweenBatches(term);
     }
   }
 
-  private record Rescue(
-      String error, Job<JsonNode> job, String metadata, Instant scheduled, Job.State state) {}
+  /** Returns wake-ups for the rescued jobs that skip the scheduler. */
+  private List<FetchWakeup> rescueMany(
+      Connection connection, List<Rescue> rescues, Instant now, Instant horizon)
+      throws SQLException {
+    var database = river.database();
+    var available =
+        rescues.stream()
+            .filter(rescue -> rescue.state() == Job.State.AVAILABLE)
+            .map(Rescue::id)
+            .collect(java.util.stream.Collectors.toSet());
+    var ready = new ArrayList<FetchWakeup>();
+    java.util.function.Function<Rescue, Instant> finalizedAt =
+        rescue -> rescue.state().isFinalized() ? now : null;
+    if (database.dialect() == Database.Dialect.POSTGRES)
+      try (var statement =
+          Sql.prepareNamed(
+              connection,
+              Sql.query(database, "JobRescueMany"),
+              Sql.param("error", database.array("text", map(rescues, Rescue::error))),
+              Sql.param("finalized_at", database.array("timestamptz", map(rescues, finalizedAt))),
+              Sql.param("id", database.array("bigint", map(rescues, Rescue::id))),
+              Sql.param(
+                  "scheduled_at", database.array("timestamptz", map(rescues, Rescue::scheduled))),
+              Sql.param(
+                  "state", database.array("text", map(rescues, rescue -> rescue.state().value()))),
+              Sql.param("stuck_horizon", database.timestamp(horizon)))) {
+        database.limit(statement, BatchSize.QUERY_TIMEOUT);
+        try (var rows = statement.executeQuery()) {
+          while (rows.next()) wakeRescued(rows, available, ready);
+        }
+      }
+    else
+      for (var rescue : rescues)
+        try (var statement =
+                Sql.prepareNamed(
+                    connection,
+                    Sql.query(database, "JobRescue"),
+                    Sql.param("error", rescue.error()),
+                    Sql.param("finalized_at", database.timestamp(finalizedAt.apply(rescue))),
+                    Sql.param("id", rescue.id()),
+                    Sql.param("scheduled_at", database.timestamp(rescue.scheduled())),
+                    Sql.param("state", rescue.state().value()),
+                    Sql.param("stuck_horizon", database.timestamp(horizon)));
+            var rows = statement.executeQuery()) {
+          while (rows.next()) wakeRescued(rows, available, ready);
+        }
+    return ready;
+  }
+
+  private static void wakeRescued(
+      java.sql.ResultSet rows, java.util.Set<Long> available, List<FetchWakeup> ready)
+      throws SQLException {
+    if (available.contains(rows.getLong("id")))
+      ready.add(
+          new FetchWakeup(
+              Database.instant(rows.getString("scheduled_at")), rows.getString("queue"), true));
+  }
+
+  private static <A, B> List<B> map(List<A> values, java.util.function.Function<A, B> operation) {
+    return values.stream().map(operation).toList();
+  }
+
+  private record Rescue(String error, long id, Instant scheduled, Job.State state) {}
 
   private Duration rescueTimeout(Job<JsonNode> job) {
+    var registration = config.handlers.get(job.kind());
+    return registration == null ? config.jobTimeout : rescueTimeout(registration, job);
+  }
+
+  private <A> Duration rescueTimeout(Registration<A> registration, Job<JsonNode> job) {
+    Job<A> decoded;
     try {
-      return timeout(job);
+      var args = Json.decode(river.pilot().decode(job), registration.type().argsType());
+      decoded = job.mapArgs(ignored -> args);
     } catch (Throwable error) {
-      // Malformed arguments or timeout callbacks must not prevent abandoned jobs being rescued.
       report(error);
-      return Duration.ZERO;
+      return Duration.ZERO; // Like Go, a job with malformed arguments doesn't wait for a timeout.
+    }
+    try {
+      return timeout(registration.handler(), decoded);
+    } catch (Throwable error) {
+      report(error);
+      return config.jobTimeout;
     }
   }
 
@@ -1564,13 +1888,6 @@ public final class RunHandle implements AutoCloseable {
         return;
       }
     }
-  }
-
-  private Duration timeout(Job<JsonNode> job) {
-    var registration = config.handlers.get(job.kind());
-    return registration == null
-        ? config.jobTimeout
-        : timeout(registration, job.mapArgs(ignored -> river.pilot().decode(job)));
   }
 
   private <A> Duration timeout(Registration<A> registration, Job<JsonNode> decoded) {
@@ -1620,9 +1937,8 @@ public final class RunHandle implements AutoCloseable {
       var delay = Objects.requireNonNull(config.retryPolicy.delay(job), "Retry delay");
       if (delay.isNegative())
         throw new IllegalArgumentException("Retry delay must not be negative");
-      delay.toNanos();
-      now.plus(delay);
-      return delay;
+      var longest = Duration.between(now, LATEST_RETRY);
+      return delay.compareTo(longest) > 0 ? longest : delay;
     } catch (Throwable error) {
       report(new IllegalArgumentException("Retry policy failed; using the default delay", error));
       return defaultRetryPolicy.delay(job);

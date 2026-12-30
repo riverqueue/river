@@ -9,8 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ⚠️ River no longer supports Postgres 14, which the Postgres project [stopped supporting](https://www.postgresql.org/support/versioning/) on November 12, 2026. The minimum version is now Postgres 15. Upgrade to it or a newer version, because River is no longer tested on Postgres 14. [PR #1674](https://github.com/riverqueue/river/pull/1674).
 
+### Changed
+
+- Rebuilding an index now times out after a minute by default, like River for Go. Previously, it timed out after five minutes. Use the new `Client.Builder.reindexTimeout` to raise or remove the limit if you have indexes that take longer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+
 ### Fixed
 
+- The leader now deletes expired jobs, queues, and SQLite notifications in batches until none are left, like River for Go. Previously, it deleted at most 1,000 jobs per `serviceInterval`, so busy installations could fall behind and keep expired jobs indefinitely. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Leaders on SQLite now rebuild River's indexes too, every day at midnight UTC or as set with `Client.Builder.reindex`, like River for Go. Other writers have to wait during a rebuild. Pass an empty list of names to turn it off. Previously, the setting had no effect on SQLite. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Cleaning, rescuing, and reindexing no longer delay scheduled and periodic jobs while they run, or wait for them if they're slow or fail. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- On SQLite, one stuck job whose data contains malformed JSON text or timestamps no longer prevents other stuck jobs from being rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- A retry delay that's too long, like one that means to never retry, is now shortened to end with the year 9999. Previously, an error was reported, and the default policy could retry the job within a second. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- A stuck job whose handler throws from `timeout` is now rescued by the client's `jobTimeout`, like River for Go. Previously, it was rescued even if `jobTimeout` was longer or disabled. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- A client that becomes the leader no longer rebuilds the configured indexes again right after another leader did. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Reindexing now works when the application's data source disables auto-commit by default. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Stopping a client or losing leadership now cancels an index build in progress and removes the unfinished index. Previously, the stop waited for the build, and an interrupted build could prevent that index from being rebuilt again. One failing index no longer prevents the remaining ones from being rebuilt. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed a duplicate event when a job's earlier attempt finished after a later attempt had already finished. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The earlier attempt's result wasn't stored, but subscribers received the later attempt's event a second time.

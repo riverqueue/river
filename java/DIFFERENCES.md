@@ -36,8 +36,8 @@
   mechanism. A callback should finish quickly, and callback failures are sent to
   the runtime error handler. Subscribe through `Client` before startup to avoid
   missing early events; subscriptions survive restarts until closed.
-- Retry policies return relative `Duration` values. Exceptions and null, negative,
-  or overflowing retry delays are reported and fall back to the default backoff.
+- Retry policies return relative `Duration` values. Exceptions, and null or
+  negative retry delays, are reported and fall back to the default backoff.
 - Explicit retries that update a job send a standard insert notification in the
   same transaction, so workers wake after commit. Go currently leaves discovery
   of explicitly retried jobs to polling.

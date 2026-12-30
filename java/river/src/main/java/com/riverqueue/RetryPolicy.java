@@ -6,9 +6,9 @@ import java.util.random.RandomGenerator;
 
 /**
  * Chooses a nonnegative retry delay from the failed attempt's snapshot, before its new error is
- * appended. Called only when another attempt is possible. Delays must fit in signed 64-bit
- * nanoseconds. A thrown failure, null, negative or overflowing delay, or unrepresentable retry time
- * is reported and replaced with the default policy's delay.
+ * appended. Called only when another attempt is possible. A delay that ends too late to be stored
+ * is shortened to end with the year 9999. A thrown failure, or a null or negative delay, is
+ * reported and replaced with the default policy's delay.
  */
 @FunctionalInterface
 public interface RetryPolicy {

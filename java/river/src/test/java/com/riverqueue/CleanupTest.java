@@ -85,10 +85,9 @@ class CleanupTest {
           client,
           "UPDATE {schema}river_queue SET updated_at = now() WHERE name = 'updated'");
       try (var workers = startMaintenance(client)) {
-        // A delete that waits for the update must see it commit partway through.
-        waitUntil(() -> !exists(client, "queue", "name", "expired") || blocks(client, connection));
-        connection.commit();
+        // The delete skips the locked queue instead of waiting for the update to commit.
         waitUntil(() -> !exists(client, "queue", "name", "expired"));
+        connection.commit();
       }
     }
     assertTrue(exists(client, "queue", "name", "updated"));
@@ -113,18 +112,6 @@ class CleanupTest {
         client.database().timestamp(Instant.now().minus(Duration.ofDays(2))),
         id);
     return id;
-  }
-
-  /** Whether another connection is waiting for a lock held by this one. */
-  private static boolean blocks(Client client, Connection connection) throws SQLException {
-    int pid;
-    try (var statement = connection.createStatement();
-        var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
-      assertTrue(rows.next());
-      pid = rows.getInt(1);
-    }
-    return any(
-        client, "SELECT 1 FROM pg_stat_activity WHERE ?::int = ANY(pg_blocking_pids(pid))", pid);
   }
 
   private static boolean exists(Client client, String table, String column, Object value)

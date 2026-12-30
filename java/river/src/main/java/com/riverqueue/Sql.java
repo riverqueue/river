@@ -36,7 +36,10 @@ final class Sql {
       throws SQLException {
     var statement = connection.prepareStatement(sql);
     try {
-      for (int i = 0; i < params.length; i++) statement.setObject(i + 1, params[i]);
+      for (int i = 0; i < params.length; i++)
+        if (params[i] instanceof PostgresArray array)
+          statement.setArray(i + 1, connection.createArrayOf(array.type(), array.values()));
+        else statement.setObject(i + 1, params[i]);
       return statement;
     } catch (SQLException e) {
       statement.close();
@@ -75,6 +78,9 @@ final class Sql {
   }
 
   record Param(String name, Object value) {}
+
+  /** A parameter bound as a native array. Use {@link Database#array} to support both dialects. */
+  record PostgresArray(String type, Object[] values) {}
 
   static String query(Database database, String name) {
     String query = QUERIES.get(database.dialect()).get(name);
