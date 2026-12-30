@@ -9,6 +9,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -21,8 +22,10 @@ import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Stream;
 import org.postgresql.PGConnection;
 import tools.jackson.databind.JsonNode;
 
@@ -41,9 +44,17 @@ public final class RunHandle implements AutoCloseable {
   private static final Protocol.QueueNotice NO_QUEUE_EVENT = new Protocol.QueueNotice("", "");
   private static final Duration LISTENER_CHECK_INTERVAL = Duration.ofSeconds(5);
   private static final Duration LISTENER_CHECK_TIMEOUT = Duration.ofSeconds(10);
+  private static final int COMPLETE_BATCH_SIZE = 5000;
+  private static final long COMPLETE_BATCH_LENGTH = 64L * 1024 * 1024;
+  private static final int COMPLETE_TRIES = 3;
+  private static final Duration COMPLETE_TIMEOUT = Duration.ofSeconds(10);
+  private static final Duration DATABASE_CLOCK_INTERVAL = Duration.ofSeconds(10);
+  private static final int MAX_ATTEMPTED_BY = 100;
   static final Duration QUEUE_RETENTION = Duration.ofDays(1);
 
   private final Map<Long, WorkContext<?>> active = new ConcurrentHashMap<>();
+  // Unlike the map above, this counts each of several attempts of a job that overlap.
+  private final AtomicInteger working = new AtomicInteger();
   private final Map<Long, Thread> activeThreads = new ConcurrentHashMap<>();
   private final Map<Long, Long> pendingCancellation = new ConcurrentHashMap<>();
   private final BatchSize cleanJobsBatch = new BatchSize();
@@ -71,6 +82,7 @@ public final class RunHandle implements AutoCloseable {
   private final ReentrantLock sqliteWriteHint = new ReentrantLock(true);
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final PriorityBlockingQueue<FetchWakeup> fetchWakeups = new PriorityBlockingQueue<>();
+  private volatile DatabaseTime databaseTime;
   private final String id;
   private final Protocol.Dispatcher notifications;
   // Blocking under monitor locks pins virtual threads on Java 21; use locks that allow yielding.
@@ -544,9 +556,35 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
+  /** A time by the database's clock, and when it was read by this process's monotonic clock. */
+  private record DatabaseTime(Instant time, long read) {}
+
+  /**
+   * The time by the database's clock, which decides whether a job is due. Waking a queue even
+   * slightly before that would leave the job waiting for the next periodic poll. This may be behind
+   * by as long as a query takes, but not ahead unless the database's clock changes.
+   */
+  private Instant databaseNow() {
+    if (river.database().dialect() == Database.Dialect.SQLITE) return Instant.now();
+    var known = databaseTime;
+    if (known == null || System.nanoTime() - known.read() >= DATABASE_CLOCK_INTERVAL.toNanos()) {
+      known =
+          river.transaction(
+              connection -> {
+                try (var statement = connection.prepareStatement("SELECT now()");
+                    var rows = statement.executeQuery()) {
+                  rows.next();
+                  return new DatabaseTime(Database.instant(rows.getString(1)), System.nanoTime());
+                }
+              });
+      databaseTime = known;
+    }
+    return known.time().plusNanos(System.nanoTime() - known.read());
+  }
+
   private void wakeDueFetches() {
     if (fetchWakeups.isEmpty()) return;
-    Instant now = Instant.now();
+    Instant now = databaseNow();
     var ready = new ArrayList<FetchWakeup>();
     FetchWakeup due;
     while ((due = fetchWakeups.peek()) != null && !due.scheduledAt().isAfter(now))
@@ -614,28 +652,22 @@ public final class RunHandle implements AutoCloseable {
                               config.fetchOnlyKnownKinds),
                           ignored -> {
                             var result = new ArrayList<Client.Decoded>();
+                            var database = river.database();
                             try (var statement =
-                                    Sql.prepare(
+                                    Sql.prepareNamed(
                                         c,
-                                        Sql.query(
-                                            river.database(),
-                                            config.fetchOnlyKnownKinds ? "claim_known" : "claim"),
-                                        config.fetchOnlyKnownKinds
-                                            ? new Object[] {
-                                              river.database().timestamp(Instant.now()),
-                                              id,
-                                              queue,
-                                              river.database().timestamp(Instant.now()),
-                                              Json.encode(config.handlers.keySet()),
-                                              count
-                                            }
-                                            : new Object[] {
-                                              river.database().timestamp(Instant.now()),
-                                              id,
-                                              queue,
-                                              river.database().timestamp(Instant.now()),
-                                              count
-                                            });
+                                        Sql.query(database, "JobGetAvailable"),
+                                        Sql.param("attempted_by", id),
+                                        Sql.param(
+                                            "kind",
+                                            config.fetchOnlyKnownKinds
+                                                ? database.array("text", config.handlers.keySet())
+                                                : null),
+                                        Sql.param("kind_filter", config.fetchOnlyKnownKinds),
+                                        Sql.param("max_attempted_by", MAX_ATTEMPTED_BY),
+                                        Sql.param("max_to_lock", count),
+                                        Sql.param("now", null),
+                                        Sql.param("queue", queue));
                                 var rows = statement.executeQuery()) {
                               while (rows.next()) result.add(river.readPartial(rows));
                             }
@@ -720,6 +752,7 @@ public final class RunHandle implements AutoCloseable {
     context.attach(this, null);
     context.claimed(claim.finished());
     active.put(row.id(), context);
+    working.incrementAndGet();
     cancelIfRequested(row, context, claim);
     if (cancelOnStop) context.requestCancellation(WorkContext.Cancellation.SHUTDOWN);
     executor.submit(
@@ -741,7 +774,8 @@ public final class RunHandle implements AutoCloseable {
           failure = context.finish(failure);
           activeThreads.remove(row.id());
           Thread.interrupted();
-          // A claimed job keeps its slot until completion is durably acknowledged.
+          // A claimed job keeps its slot until its outcome is stored, or dropped after a rejection.
+          Outcome outcome = null;
           while (true) {
             try {
               for (var peer : List.copyOf(context.peers.values()))
@@ -751,7 +785,9 @@ public final class RunHandle implements AutoCloseable {
                     failure == null
                         ? new IllegalStateException("Batch worker did not provide a peer outcome")
                         : failure);
-              complete(row, context, failure);
+              // Decide it once. Storing it again must not change the outcome or its times.
+              if (outcome == null) outcome = outcome(row, context, failure);
+              storeOrDrop(outcome);
               break;
             } catch (Exception e) {
               report(e);
@@ -763,6 +799,7 @@ public final class RunHandle implements AutoCloseable {
             }
           }
           active.remove(row.id(), context);
+          working.decrementAndGet();
           // Refill the freed slot immediately, without waiting for the next tick.
           wakeQueue(row.queue());
           if (producers.size() > 1) pendingCompletionWake.set(true);
@@ -798,7 +835,8 @@ public final class RunHandle implements AutoCloseable {
       var context = new WorkContext<>(river, decoded.job(), false);
       context.timeout = config.jobTimeout;
       context.claimed(claim.finished());
-      parent.peers.put(decoded.job().id(), new WorkContext.Peer(decoded.job(), context, null));
+      parent.peers.put(
+          decoded.job().id(), new WorkContext.Peer(decoded.job(), context, null, null));
       activeThreads.put(decoded.job().id(), Thread.currentThread());
       active.put(decoded.job().id(), context);
       // Publish before checking the parent so a concurrent cancellation cannot miss both.
@@ -816,7 +854,8 @@ public final class RunHandle implements AutoCloseable {
             provisional.withDecodedJob(job.mapArgs(args -> Json.decode(args, type.argsType())));
         var registration = config.handlers.get(job.kind());
         context.timeout = registration == null ? config.jobTimeout : timeout(registration, job);
-        parent.peers.put(decoded.job().id(), new WorkContext.Peer(decoded.job(), context, null));
+        parent.peers.put(
+            decoded.job().id(), new WorkContext.Peer(decoded.job(), context, null, null));
         active.put(decoded.job().id(), context);
         contexts.add(context);
       } catch (Exception failure) {
@@ -827,7 +866,7 @@ public final class RunHandle implements AutoCloseable {
             || Thread.currentThread().isInterrupted()) throw failure;
         parent.peers.put(
             decoded.job().id(),
-            new WorkContext.Peer(decoded.job(), provisional, provisional.finish(failure)));
+            new WorkContext.Peer(decoded.job(), provisional, provisional.finish(failure), null));
         activeThreads.remove(decoded.job().id());
       }
     }
@@ -839,20 +878,41 @@ public final class RunHandle implements AutoCloseable {
     if (peer == null || peer.context() != context)
       throw new IllegalArgumentException("Peer is not owned by this batch attempt");
     if (parent.cancellation() != null) context.requestCancellation(parent.cancellation());
-    // Preserve decode errors across handler failures and retries of durable completion.
-    failure = context.finish(peer.failure() == null ? failure : peer.failure());
-    activeThreads.remove(context.job().id());
-    complete(peer.row(), context, failure);
+    if (peer.outcome() == null) {
+      // Preserve decode errors across handler failures.
+      failure = context.finish(peer.failure() == null ? failure : peer.failure());
+      activeThreads.remove(context.job().id());
+      // Keep the outcome in case it can't be stored and the parent has to try again.
+      peer =
+          new WorkContext.Peer(peer.row(), context, failure, outcome(peer.row(), context, failure));
+      parent.peers.put(context.job().id(), peer);
+    }
+    storeOrDrop(peer.outcome());
     parent.peers.remove(context.job().id(), peer);
     active.remove(context.job().id(), context);
   }
 
-  private void complete(Job<JsonNode> original, WorkContext<?> context, Exception failure) {
+  /**
+   * What to store for a finished attempt.
+   *
+   * @param claimed when the attempt was claimed, by this process's monotonic clock
+   * @param event the event to publish if the outcome is stored as is
+   * @param superseded whether a later attempt of the job has an outcome, so that this one must not
+   *     be stored, even if it's tried again
+   */
+  record Outcome(
+      Job<JsonNode> original,
+      long claimed,
+      JobSetState state,
+      EventKind event,
+      AtomicBoolean superseded) {}
+
+  private Outcome outcome(Job<JsonNode> original, WorkContext<?> context, Exception failure) {
     Instant now = Instant.now();
     var updates = context == null ? Json.object() : context.metadataUpdates();
     Job.State state = Job.State.COMPLETED;
-    Instant scheduled = original.scheduledAt();
-    int attempt = original.attempt();
+    Instant scheduled = null;
+    Integer attempt = null;
     EventKind event = EventKind.JOB_COMPLETED;
     String error = null;
     if (failure != null
@@ -865,7 +925,7 @@ public final class RunHandle implements AutoCloseable {
       if (control.delay != null) {
         scheduled = now.plus(control.delay);
         state = bypassScheduler(control.delay) ? Job.State.AVAILABLE : Job.State.SCHEDULED;
-        attempt--;
+        attempt = original.attempt() - 1;
         updates.put("snoozes", nextSnoozeCount(original.metadata()));
         event = EventKind.JOB_SNOOZED;
       } else {
@@ -878,7 +938,7 @@ public final class RunHandle implements AutoCloseable {
         && context.cancellation() == WorkContext.Cancellation.SHUTDOWN) {
       state = Job.State.AVAILABLE;
       scheduled = now;
-      attempt--;
+      attempt = original.attempt() - 1;
       event = EventKind.JOB_INTERRUPTED;
     } else if (failure != null) {
       error = failure.getMessage() == null ? failure.toString() : failure.getMessage();
@@ -906,44 +966,69 @@ public final class RunHandle implements AutoCloseable {
         error == null
             ? null
             : Json.encode(
-                new Job.AttemptError(original.attemptedAt(), original.attempt(), error, trace));
+                new Job.AttemptError(
+                    context == null ? now : context.attemptStarted(),
+                    original.attempt(),
+                    error,
+                    trace));
+    return new Outcome(
+        original,
+        context == null ? System.nanoTime() : context.claimedAt(),
+        new JobSetState(
+            original, attempt, errors, state.isFinalized() ? now : null, updates, scheduled, state),
+        event,
+        new AtomicBoolean());
+  }
+
+  /**
+   * Stores an outcome, or drops it if the database keeps rejecting it. Trying that forever would
+   * occupy the worker's slot, so the job is left to the rescuer, like in Go. An outcome that keeps
+   * timing out, such as because its row is locked, is dropped only while the client stops.
+   */
+  private void storeOrDrop(Outcome outcome) {
+    for (int tries = 1; ; tries++)
+      try {
+        store(outcome);
+        return;
+      } catch (RuntimeException error) {
+        boolean rejected = outcomeRejected(error);
+        if (!rejected && (running.get() || !outcomeTimedOut(error))) throw error;
+        if (tries < COMPLETE_TRIES) continue;
+        report(
+            new IllegalStateException(
+                (rejected ? "The database rejected" : "Timed out storing")
+                    + " the outcome of job "
+                    + outcome.original().id()
+                    + ", which stays running until it's rescued",
+                error));
+        return;
+      }
+  }
+
+  private void store(Outcome outcome) {
     var done = new java.util.concurrent.CompletableFuture<Job<JsonNode>>();
-    completions.add(
-        new Completion(
-            original,
-            attempt,
-            new Object[] {
-              state.value(),
-              river.database().timestamp(now),
-              context == null || context.checkpointStep() == null
-                  ? null
-                  : Json.encode(context.checkpointStep()),
-              context == null ? "{}" : Json.encode(context.checkpointFallback()),
-              Json.encode(updates),
-              errors,
-              state.value(),
-              river.database().timestamp(state.isFinalized() ? now : null),
-              river.database().timestamp(scheduled),
-              attempt,
-              original.id(),
-              original.attempt(),
-              river.database().timestamp(original.attemptedAt())
-            },
-            done));
+    // Encoding can fail, which must not affect the workers that share a batch with this one.
+    long length;
+    try {
+      length = outcome.state().encodedLength();
+    } catch (RuntimeException e) {
+      throw new UnencodableException(e);
+    }
+    completions.add(new Completion(outcome, length, done));
     var updated = done.join();
     // An ephemeral job may already have been completed and deleted in the application's
-    // transaction, or a later attempt may have started, whose state isn't this one's result.
+    // transaction, or a later attempt reports the job.
     if (updated == null) return;
     // Short retries and snoozes bypass the scheduler. The immediate completion wake-up may
     // precede scheduled_at, so also wake fetching when the persisted timestamp becomes due.
     if (updated.state() == Job.State.AVAILABLE)
       fetchWakeups.add(new FetchWakeup(updated.scheduledAt(), updated.queue(), false));
     // Another process may have changed the attempt. Match Go's events to the persisted state.
-    event =
+    var event =
         switch (updated.state()) {
           case AVAILABLE ->
-              switch (event) {
-                case JOB_INTERRUPTED, JOB_SNOOZED -> event;
+              switch (outcome.event()) {
+                case JOB_INTERRUPTED, JOB_SNOOZED -> outcome.event();
                 default -> EventKind.JOB_FAILED;
               };
           case CANCELLED -> EventKind.JOB_CANCELLED;
@@ -965,50 +1050,170 @@ public final class RunHandle implements AutoCloseable {
   private void completeBatches() {
     while (running.get()
         || !producerExecutor.isTerminated()
-        || !active.isEmpty()
+        || working.get() > 0
         || !completions.isEmpty()) {
       try {
         var first = completions.poll(20, TimeUnit.MILLISECONDS);
         if (first == null) continue;
         var batch = new ArrayList<Completion>();
         batch.add(first);
-        completions.drainTo(batch, 999);
-        try {
-          var results =
-              workerTransaction(
-                  c -> {
-                    var rows = new ArrayList<Job<JsonNode>>();
-                    for (var completion : batch)
-                      try (var statement =
-                              Sql.prepare(
-                                  c, Sql.query(river.database(), "complete"), completion.params);
-                          var result = statement.executeQuery()) {
-                        if (result.next()) rows.add(river.readPartial(result).job());
-                        else {
-                          try {
-                            var job = river.jobs().get(c, completion.original.id());
-                            rows.add(completion.isSuperseded(job) ? null : job);
-                          } catch (RiverException error) {
-                            if (error.code() != RiverException.Code.NOT_FOUND) throw error;
-                            rows.add(null);
-                          }
-                        }
-                      }
-                    for (var job : rows)
-                      if (job != null) river.pilot().afterStateChange(c, river.driver(), job);
-                    for (var completion : batch)
-                      river.pilot().afterAttempt(c, river.driver(), completion.original);
-                    return rows;
-                  });
-          for (int i = 0; i < batch.size(); i++) batch.get(i).done.complete(results.get(i));
-        } catch (Exception e) {
-          for (var completion : batch) completion.done.completeExceptionally(e);
-        }
+        completions.drainTo(batch, COMPLETE_BATCH_SIZE - 1);
+        markSuperseded(batch);
+        for (var part : partition(batch, COMPLETE_BATCH_LENGTH)) completeBatch(part);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         return;
       }
     }
+  }
+
+  /**
+   * Leaves only one outcome to store for each job. Another client may have rescued a job that then
+   * started again here, so that several attempts finish in one batch. Only the one claimed last is
+   * stored and reported. The others can't apply to the job anymore, except by mistake: a snooze
+   * lowers the attempt, so an earlier one claimed at the same time would match afterwards. For the
+   * same reason, attempt numbers don't tell which one is the last.
+   */
+  static void markSuperseded(List<Completion> batch) {
+    var last = new HashMap<Long, Outcome>();
+    for (var completion : batch)
+      last.merge(
+          completion.outcome().original().id(),
+          completion.outcome(),
+          (one, other) -> {
+            boolean later = other.claimed() - one.claimed() >= 0;
+            (later ? one : other).superseded().set(true);
+            return later ? other : one;
+          });
+  }
+
+  /**
+   * Splits a batch whose metadata and errors are too long for one statement. Workers can record
+   * outputs of many megabytes, and Postgres limits the size of a message.
+   */
+  static List<List<Completion>> partition(List<Completion> batch, long maxLength) {
+    var parts = new ArrayList<List<Completion>>();
+    int start = 0;
+    long length = 0;
+    for (int i = 0; i < batch.size(); i++) {
+      long next = batch.get(i).length();
+      if (i > start && length + next > maxLength) {
+        parts.add(batch.subList(start, i));
+        start = i;
+        length = 0;
+      }
+      length += next;
+    }
+    parts.add(batch.subList(start, batch.size()));
+    return parts;
+  }
+
+  private void completeBatch(List<Completion> batch) {
+    Map<Long, Client.Decoded> rows;
+    var outcomes =
+        batch.stream()
+            .map(Completion::outcome)
+            .filter(outcome -> !outcome.superseded().get())
+            .map(Outcome::state)
+            .toList();
+    var connected = new AtomicBoolean();
+    try {
+      rows =
+          workerTransaction(
+              c -> {
+                connected.set(true);
+                var updated =
+                    outcomes.isEmpty()
+                        ? Map.<Long, Client.Decoded>of()
+                        : new HashMap<>(
+                            JobSetState.applyMany(river, c, outcomes, null, COMPLETE_TIMEOUT));
+                // The job is on another attempt, which reports it.
+                for (var outcome : outcomes)
+                  updated.computeIfPresent(
+                      outcome.job().id(),
+                      (id, row) -> outcome.isSuperseded(row.job()) ? null : row);
+                for (var row : updated.values())
+                  river.pilot().afterStateChange(c, river.driver(), row.job());
+                for (var completion : batch)
+                  river.pilot().afterAttempt(c, river.driver(), completion.outcome().original());
+                return updated;
+              });
+    } catch (Throwable error) {
+      // Workers wait for their outcomes, so not even an error may end this task.
+      if (batch.size() > 1
+          && connected.get()
+          && (outcomeRejected(error) || outcomeTimedOut(error))) {
+        // One outcome that the database rejects would otherwise fail every batch that it's in, and
+        // the other jobs could never finish. Halving finds it without a transaction for each job.
+        int middle = batch.size() / 2;
+        completeBatch(batch.subList(0, middle));
+        completeBatch(batch.subList(middle, batch.size()));
+      } else for (var completion : batch) completion.done().completeExceptionally(error);
+      return;
+    }
+    // As in Go, a row that can't be fully decoded still counts as stored.
+    for (var completion : batch) {
+      var outcome = completion.outcome();
+      var row = outcome.superseded().get() ? null : rows.get(outcome.original().id());
+      completion.done().complete(row == null ? null : row.job());
+    }
+  }
+
+  /** An outcome couldn't be stored because there was no connection to store it with. */
+  private static final class NoConnectionException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    NoConnectionException(Throwable cause) {
+      super(cause);
+    }
+  }
+
+  /** An outcome has a value that can't be encoded. */
+  private static final class UnencodableException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+
+    UnencodableException(Throwable cause) {
+      super(cause);
+    }
+  }
+
+  /**
+   * Whether the database rejected a job's outcome, such as for a null character in its output. Only
+   * errors that one outcome can cause count. Any other, including one without a code from the
+   * database, would affect other jobs too, such as a lost connection.
+   */
+  static boolean outcomeRejected(Throwable error) {
+    for (; error != null; error = error.getCause())
+      if (error instanceof UnencodableException) return true;
+      else if (error instanceof NoConnectionException) return false;
+      else if (error instanceof SQLException sql) {
+        String state = sql.getSQLState();
+        if (state != null)
+          // Classes for data, constraints, check options, program limits such as the depth of JSON,
+          // and errors that a trigger or function raised.
+          return Stream.of("22", "23", "44", "54", "P0").anyMatch(state::startsWith);
+        // SQLite has no states.
+        return switch (sql.getErrorCode() & 0xff) {
+          // ERROR is also the code for a missing table or column.
+          case 1 -> sql.getMessage() == null || !sql.getMessage().contains("no such ");
+          case 18, 19, 20 -> true; // TOOBIG, CONSTRAINT, and MISMATCH.
+          default -> false;
+        };
+      }
+    return false;
+  }
+
+  /**
+   * Whether a statement or lock timeout failed a job's outcome. It can be the fault of one job
+   * whose row is locked, so a batch is split, but it's temporary, so an outcome isn't dropped for
+   * it.
+   */
+  static boolean outcomeTimedOut(Throwable error) {
+    for (; error != null; error = error.getCause())
+      if (error instanceof NoConnectionException) return false;
+      else if (error instanceof SQLException sql)
+        return "57014".equals(sql.getSQLState()) || "55P03".equals(sql.getSQLState());
+    return false;
   }
 
   private void heartbeat(String queue, int maxWorkers, boolean removed) {
@@ -1994,11 +2199,7 @@ public final class RunHandle implements AutoCloseable {
       }
       for (var context : active.values()) {
         // Attempts retain their deadlines while fetching is blocked or gracefully stopping.
-        var timeout = context.timeout;
-        if (timeout != null
-            && !timeout.isNegative()
-            && Duration.between(context.job().attemptedAt(), Instant.now()).compareTo(timeout) >= 0)
-          context.requestCancellation(WorkContext.Cancellation.TIMEOUT);
+        if (context.timedOut()) context.requestCancellation(WorkContext.Cancellation.TIMEOUT);
         if (context.forceIfStuck(config.stuckThreshold)) {
           observe("stuck_job");
           var thread = activeThreads.get(context.job().id());
@@ -2118,19 +2319,6 @@ public final class RunHandle implements AutoCloseable {
     Client.validate(InsertOptions.builder().queue(name).build().resolve(InsertOptions.defaults()));
   }
 
-  /** An attempt's result. {@code attempt} is the number it stores, which snoozes give back. */
-  private record Completion(
-      Job<JsonNode> original,
-      int attempt,
-      Object[] params,
-      java.util.concurrent.CompletableFuture<Job<JsonNode>> done) {
-    /**
-     * Whether a job that this completion didn't change is on another attempt. Otherwise an earlier
-     * try at storing the completion may have changed it.
-     */
-    private boolean isSuperseded(Job<JsonNode> job) {
-      return !Objects.equals(original.attemptedAt(), job.attemptedAt())
-          || (job.attempt() != original.attempt() && job.attempt() != attempt);
-    }
-  }
+  record Completion(
+      Outcome outcome, long length, java.util.concurrent.CompletableFuture<Job<JsonNode>> done) {}
 }

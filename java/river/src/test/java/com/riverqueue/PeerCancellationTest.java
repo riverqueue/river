@@ -121,16 +121,8 @@ class PeerCancellationTest {
   private static List<Client.Decoded> claimPeers(Client client, Connection connection, int limit)
       throws java.sql.SQLException {
     var jobs = new ArrayList<Client.Decoded>();
-    var now = client.database().timestamp(Instant.now());
     try (var statement =
-            Sql.prepare(
-                connection,
-                Sql.query(client.database(), "claim"),
-                now,
-                "batch",
-                "peers",
-                now,
-                limit);
+            TestDatabase.claim(connection, client.database(), null, "batch", "peers", limit);
         var rows = statement.executeQuery()) {
       while (rows.next()) jobs.add(client.readPartial(rows));
     }
@@ -193,14 +185,8 @@ class PeerCancellationTest {
                             var jobs = new ArrayList<Client.Decoded>();
                             var now = database.timestamp(Instant.now());
                             try (var statement =
-                                    Sql.prepare(
-                                        connection,
-                                        Sql.query(database, "claim"),
-                                        now,
-                                        "batch",
-                                        "peers",
-                                        now,
-                                        1);
+                                    TestDatabase.claim(
+                                        connection, database, now, "batch", "peers", 1);
                                 var rows = statement.executeQuery()) {
                               while (rows.next()) jobs.add(client.readPartial(rows));
                             }
@@ -309,14 +295,8 @@ class PeerCancellationTest {
                               var jobs = new ArrayList<Client.Decoded>();
                               var now = database.timestamp(Instant.now());
                               try (var statement =
-                                      Sql.prepare(
-                                          connection,
-                                          Sql.query(database, "claim"),
-                                          now,
-                                          "batch",
-                                          "peers",
-                                          now,
-                                          1);
+                                      TestDatabase.claim(
+                                          connection, database, now, "batch", "peers", 1);
                                   var rows = statement.executeQuery()) {
                                 while (rows.next()) jobs.add(client.readPartial(rows));
                               }

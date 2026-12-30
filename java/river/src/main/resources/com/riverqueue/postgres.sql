@@ -2,6 +2,7 @@
 -- riverdriver/riverpgxv5/internal/dbsqlc. Change them together: only the
 -- `{schema}` and `@parameter` markers, JDBC's `??` escape for the `?` operator,
 -- and the returned columns may differ.
+-- Additions that only Java needs are marked and explained in DIFFERENCES.md.
 -- Queries with snake_case names have no equivalent in Go, or haven't been
 -- aligned with it yet.
 --
@@ -14,8 +15,11 @@ created_at, array_to_json(errors) AS errors, finalized_at, kind, max_attempts,
 metadata, priority, queue, scheduled_at, state, array_to_json(tags) AS tags,
 unique_key, unique_states
 
--- name: get
-SELECT {columns} FROM {schema}river_job WHERE id = ?
+-- name: JobGetByID
+SELECT {columns}
+FROM {schema}river_job
+WHERE id = @id
+LIMIT 1
 
 -- Notes on insert:
 --
@@ -214,39 +218,171 @@ SET
 WHERE name = @name
 RETURNING name,created_at,metadata,paused_at,updated_at
 
--- name: claim
-UPDATE {schema}river_job SET state='running',attempt=attempt+1,attempted_at=?,
-attempted_by=array_append(CASE WHEN array_length(attempted_by,1)>=100 THEN attempted_by[array_length(attempted_by,1)-98:] ELSE attempted_by END,?::text)
-WHERE id IN (SELECT id FROM {schema}river_job WHERE queue=? AND state='available' AND scheduled_at<=?
-AND NOT EXISTS(SELECT 1 FROM {schema}river_queue q WHERE q.name=river_job.queue AND paused_at IS NOT NULL)
-ORDER BY priority,scheduled_at,id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING {columns}
--- name: claim_known
-UPDATE {schema}river_job SET state='running',attempt=attempt+1,attempted_at=?,
-attempted_by=array_append(CASE WHEN array_length(attempted_by,1)>=100 THEN attempted_by[array_length(attempted_by,1)-98:] ELSE attempted_by END,?::text)
-WHERE id IN (SELECT id FROM {schema}river_job WHERE queue=? AND state='available' AND scheduled_at<=?
-AND NOT EXISTS(SELECT 1 FROM {schema}river_queue q WHERE q.name=river_job.queue AND paused_at IS NOT NULL)
-AND kind IN (SELECT jsonb_array_elements_text(?::jsonb))
-ORDER BY priority,scheduled_at,id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING {columns}
+-- Notes on JobGetAvailable:
+--
+-- The slice of `attempted_by` uses +2 instead of +1 because Postgres array
+-- indexing starts at 1, not 0.
+--
+-- Java also checks that the job's queue isn't paused, so that it doesn't start jobs
+-- of a paused queue.
+-- name: JobGetAvailable
+WITH locked_jobs AS (
+    SELECT
+        *
+    FROM
+        {schema}river_job
+    WHERE
+        state = 'available'
+        AND queue = @queue::text
+        AND (@kind::text[] IS NULL OR kind = ANY(@kind::text[]))
+        AND scheduled_at <= coalesce(@now::timestamptz, now())
+        AND NOT EXISTS (
+            SELECT 1
+            FROM {schema}river_queue
+            WHERE name = @queue::text AND paused_at IS NOT NULL
+        )
+    ORDER BY
+        priority ASC,
+        scheduled_at ASC,
+        id ASC
+    LIMIT @max_to_lock::integer
+    FOR UPDATE
+    SKIP LOCKED
+)
+UPDATE
+    {schema}river_job
+SET
+    state = 'running',
+    attempt = river_job.attempt + 1,
+    attempted_at = coalesce(@now::timestamptz, now()),
+    attempted_by = array_append(
+        CASE WHEN array_length(river_job.attempted_by, 1) >= @max_attempted_by::int
+        THEN river_job.attempted_by[array_length(river_job.attempted_by, 1) + 2 - @max_attempted_by:]
+        ELSE river_job.attempted_by
+        END,
+        @attempted_by::text
+    )
+FROM
+    locked_jobs
+WHERE
+    river_job.id = locked_jobs.id
+RETURNING
+    river_job.*
+
 -- name: checkpoint
 UPDATE {schema}river_job SET metadata=metadata || jsonb_build_object('river:resumable_step',?::text,'river:resumable_cursor',?::jsonb)
 WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING {columns}
--- Notes on complete:
+-- Notes on JobSetStateIfRunningMany:
 --
--- The checkpoint step, error, and metadata are JSON, which is only cast to
--- `jsonb` where it's used. The cast fails for values that Postgres can't store,
--- like a NUL character, and a result that won't be stored shouldn't fail the
--- rest of its batch. They're read from `choice` because Postgres converts a
--- parameter that's cast directly while it plans the query.
--- name: complete
-WITH choice AS (SELECT ?::text AS target_state, ?::timestamptz AS now, ?::text AS checkpoint_step, ?::text AS checkpoint_fallback, ?::text AS metadata_updates, ?::text AS error)
-UPDATE {schema}river_job SET
-state=CASE WHEN state != 'running' THEN state WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND metadata->>'cancel_attempted_at' IS NOT NULL THEN 'cancelled' ELSE ?::{schema}river_job_state END,
-finalized_at=CASE WHEN state != 'running' THEN finalized_at WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND metadata->>'cancel_attempted_at' IS NOT NULL THEN (SELECT now FROM choice) ELSE ? END,
-scheduled_at=CASE WHEN state != 'running' THEN scheduled_at WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND metadata->>'cancel_attempted_at' IS NOT NULL THEN scheduled_at ELSE ? END,
-attempt=CASE WHEN state != 'running' THEN attempt WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND metadata->>'cancel_attempted_at' IS NOT NULL THEN attempt ELSE ? END,
-metadata=coalesce(metadata || nullif(CASE WHEN (SELECT checkpoint_step FROM choice) IS NOT NULL AND metadata->'river:resumable_step' IS DISTINCT FROM (SELECT checkpoint_step FROM choice)::jsonb THEN (SELECT checkpoint_fallback FROM choice)::jsonb ELSE '{}'::jsonb END || (SELECT metadata_updates FROM choice)::jsonb,'{}'::jsonb),metadata),
-errors=CASE WHEN state != 'running' OR (SELECT error FROM choice) IS NULL THEN errors ELSE array_append(errors,(SELECT error FROM choice)::jsonb) END
-WHERE id=? AND attempt=? AND attempted_at=? RETURNING {columns}
+-- `expected_attempt` and `expected_attempted_at` identify the attempt a result
+-- belongs to. The row of a job that's since been claimed again is returned as
+-- is, without even its metadata updated. The attempt number alone isn't enough
+-- because snoozed and interrupted attempts are given back, so a later attempt
+-- can have the same number.
+--
+-- `errors` and `metadata_updates` are only cast to `jsonb` where they're stored.
+-- The cast fails for values that Postgres can't store, like a NUL character, and
+-- a result that won't be stored shouldn't fail the rest of its batch.
+--
+-- Jobs that weren't updated are found with `NOT IN` on `job_input` instead of
+-- `NOT EXISTS` so that the planner looks them up in a hash table that's built
+-- once. `NOT EXISTS` becomes a join, and as `updated` is estimated to have a
+-- single row in a generic plan, it'd be a nested loop that compares every job in
+-- a batch with every other. `id` is never null, so the two are equivalent.
+--
+-- Their rows are locked to read the latest version of each. If `updated` waited
+-- for another transaction that changed a job, such as by claiming it again, the
+-- statement's snapshot still has the row from before that, which would look like
+-- the job was still on the expected attempt. `not_updated` is materialized
+-- because Postgres can't look at `updated` again while it rechecks a locked row.
+-- name: JobSetStateIfRunningMany
+WITH job_input AS (
+    SELECT
+        unnest(@ids::bigint[])                     AS id,
+        unnest(@attempt_do_update::boolean[])      AS attempt_do_update,
+        unnest(@attempt::int[])                    AS attempt,
+        unnest(@errors_do_update::boolean[])       AS errors_do_update,
+        unnest(@errors::text[])                    AS errors,
+        unnest(@expected_attempt_do_check::boolean[])      AS expected_attempt_do_check,
+        unnest(@expected_attempt::int[])                   AS expected_attempt,
+        unnest(@expected_attempted_at_do_check::boolean[]) AS expected_attempted_at_do_check,
+        unnest(@expected_attempted_at::timestamptz[])      AS expected_attempted_at,
+        unnest(@finalized_at_do_update::boolean[]) AS finalized_at_do_update,
+        unnest(@finalized_at::timestamptz[])       AS finalized_at,
+        unnest(@metadata_do_merge::boolean[])      AS metadata_do_merge,
+        unnest(@metadata_updates::text[])          AS metadata_updates,
+        unnest(@scheduled_at_do_update::boolean[]) AS scheduled_at_do_update,
+        unnest(@scheduled_at::timestamptz[])       AS scheduled_at,
+        unnest(@state::text[])::{schema}river_job_state AS state
+),
+updated AS (
+    UPDATE {schema}river_job
+    SET
+        attempt = CASE
+            WHEN river_job.state = 'running'
+                 AND NOT (job_input.state IN ('available','retryable','scheduled') AND river_job.metadata ?? 'cancel_attempted_at')
+                 AND job_input.attempt_do_update
+            THEN job_input.attempt
+            ELSE river_job.attempt
+        END,
+        errors = CASE
+            WHEN river_job.state = 'running'
+                 AND job_input.errors_do_update
+            THEN array_append(river_job.errors, job_input.errors::jsonb)
+            ELSE river_job.errors
+        END,
+        finalized_at = CASE
+            WHEN river_job.state = 'running'
+                 AND (job_input.state IN ('available','retryable','scheduled') AND river_job.metadata ?? 'cancel_attempted_at')
+            THEN coalesce(@now::timestamptz, now())
+            WHEN river_job.state = 'running'
+                 AND job_input.finalized_at_do_update
+            THEN job_input.finalized_at
+            ELSE river_job.finalized_at
+        END,
+        metadata = CASE
+            WHEN job_input.metadata_do_merge
+            THEN river_job.metadata || job_input.metadata_updates::jsonb
+            ELSE river_job.metadata
+        END,
+        scheduled_at = CASE
+            WHEN river_job.state = 'running'
+                 AND NOT (job_input.state IN ('available','retryable','scheduled') AND river_job.metadata ?? 'cancel_attempted_at')
+                 AND job_input.scheduled_at_do_update
+            THEN job_input.scheduled_at
+            ELSE river_job.scheduled_at
+        END,
+        state = CASE
+            WHEN river_job.state = 'running'
+                 AND (job_input.state IN ('available','retryable','scheduled') AND river_job.metadata ?? 'cancel_attempted_at')
+            THEN 'cancelled'::{schema}river_job_state
+            WHEN river_job.state = 'running'
+            THEN job_input.state
+            ELSE river_job.state
+        END
+    FROM job_input
+    WHERE river_job.id = job_input.id
+      AND (river_job.state = 'running' OR job_input.metadata_do_merge)
+      AND (NOT job_input.expected_attempt_do_check OR river_job.attempt = job_input.expected_attempt)
+      AND (NOT job_input.expected_attempted_at_do_check OR river_job.attempted_at = job_input.expected_attempted_at)
+    RETURNING river_job.*
+),
+not_updated AS MATERIALIZED (
+    SELECT id
+    FROM job_input
+    WHERE id NOT IN (SELECT id FROM updated)
+)
+SELECT *
+FROM (
+    SELECT river_job.*
+    FROM {schema}river_job
+    JOIN not_updated ON river_job.id = not_updated.id
+    FOR NO KEY UPDATE OF river_job
+) AS unchanged_job
+UNION ALL
+SELECT *
+FROM updated
+ORDER BY id
 
 -- name: migration_unlock
 SELECT pg_advisory_unlock(1789812276)

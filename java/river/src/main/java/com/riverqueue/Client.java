@@ -1126,19 +1126,22 @@ public final class Client {
     boolean argsDecoded = true;
     var columns = new java.util.HashMap<String, JsonNode>();
     for (String column : List.of("args", "attempted_by", "errors", "metadata", "tags")) {
-      String raw;
-      if (rows.getObject(column) instanceof java.sql.Array array) {
-        try {
-          var values = (Object[]) array.getArray();
-          var json = Json.MAPPER.createArrayNode();
-          for (var value : values)
-            json.add(column.equals("errors") ? Json.parse(value.toString()) : Json.tree(value));
-          raw = Json.encode(json);
-        } finally {
-          array.free();
-        }
-      } else raw = rows.getString(column);
       try {
+        String raw;
+        if (rows.getObject(column) instanceof java.sql.Array array) {
+          try {
+            var values = (Object[]) array.getArray();
+            var json = Json.MAPPER.createArrayNode();
+            for (var value : values)
+              json.add(
+                  value != null && column.equals("errors")
+                      ? Json.parse(value.toString())
+                      : Json.tree(value));
+            raw = Json.encode(json);
+          } finally {
+            array.free();
+          }
+        } else raw = rows.getString(column);
         var value =
             Json.parse(
                 raw == null

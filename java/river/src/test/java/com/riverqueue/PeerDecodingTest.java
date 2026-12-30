@@ -14,6 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -98,14 +99,8 @@ class PeerDecodingTest {
                                 var jobs = new ArrayList<Client.Decoded>();
                                 var now = database.timestamp(Instant.now());
                                 try (var statement =
-                                        Sql.prepare(
-                                            connection,
-                                            Sql.query(database, "claim"),
-                                            now,
-                                            "batch",
-                                            "peers",
-                                            now,
-                                            3);
+                                        TestDatabase.claim(
+                                            connection, database, now, "batch", "peers", 3);
                                     var rows = statement.executeQuery()) {
                                   while (rows.next()) {
                                     var decoded = client.readPartial(rows);
@@ -161,5 +156,60 @@ class PeerDecodingTest {
       assertEquals(retryCompletion ? 1 : 0, errors.size(), errors.toString());
       if (retryCompletion) assertEquals(2, completions.get());
     }
+  }
+
+  @Test
+  @SuppressWarnings("try") // Resources intentionally scope background activity.
+  void aPeersOutcomeSurvivesAFailedCompletion() throws Exception {
+    var database = databases.open(directory.resolve("river.db"));
+    var completions = new AtomicInteger();
+    var client =
+        new Client(database)
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public void afterAttempt(
+                      Connection connection, Client.Driver driver, Job<JsonNode> job) {
+                    if (job.queue().equals("peers") && completions.getAndIncrement() == 0)
+                      throw new IllegalStateException("completion failed once");
+                  }
+                });
+    var peer = client.insert(TYPE, "peer", InsertOptions.builder().queue("peers").build()).job();
+    var events = new LinkedBlockingQueue<Client.Event>();
+    var errors = new LinkedBlockingQueue<Throwable>();
+    try (var workers =
+            client.toBuilder()
+                .queue("default", 1)
+                .leadership(false)
+                .pollOnly(true)
+                .errorHandler(errors::add)
+                .worker(
+                    TYPE,
+                    context -> {
+                      var peers =
+                          context.claimPeers(
+                              TYPE,
+                              connection -> {
+                                var jobs = new ArrayList<Client.Decoded>();
+                                try (var statement =
+                                        TestDatabase.claim(
+                                            connection, database, null, "batch", "peers", 1);
+                                    var rows = statement.executeQuery()) {
+                                  while (rows.next()) jobs.add(client.readPartial(rows));
+                                }
+                                return jobs;
+                              });
+                      context.completePeer(peers.peers().getFirst(), null);
+                    })
+                .build()
+                .start();
+        var subscription = workers.client().subscribe(events::add)) {
+      var parent =
+          client.insert(TYPE, "parent", InsertOptions.builder().maxAttempts(1).build()).job();
+      for (int i = 0; i < 2; i++) assertNotNull(events.poll(5, TimeUnit.SECONDS));
+      assertEquals(Job.State.COMPLETED, client.jobs().get(peer.id()).state());
+      assertEquals(Job.State.DISCARDED, client.jobs().get(parent.id()).state());
+    }
+    assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
   }
 }
