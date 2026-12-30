@@ -206,7 +206,8 @@ class FakeDriver implements RuntimeDriver<Transaction> {
     return null;
   }
 
-  runtimeQueueUpsert(name: string, now: Temporal.Instant): QueueRow {
+  runtimeQueueUpsert(name: string, at: Temporal.Instant | null): QueueRow {
+    const now = at ?? Temporal.Now.instant();
     const row = this.queues.get(name) ?? {
       createdAt: now,
       metadata: {},
@@ -437,7 +438,7 @@ describe("pilot producer sessions", () => {
     const run = await client.start();
     const upsert = driver.runtimeQueueUpsert.bind(driver);
     Object.defineProperty(driver, "runtimeQueueUpsert", {
-      value: async (name: string, at: Temporal.Instant) => {
+      value: async (name: string, at: Temporal.Instant | null) => {
         started.resolve(undefined);
         await release.promise;
         return upsert(name, at);
@@ -759,9 +760,6 @@ describe("pilot producer sessions", () => {
             if (configuration.queue.metadata.bad === true) {
               sessionLog.push("offered bad");
             }
-            if (configuration.queue.metadata.stale === true) {
-              sessionLog.push("offered stale");
-            }
             if (configuration.maxWorkers === 13) {
               throw new ValidationError("13 workers are unlucky");
             }
@@ -828,15 +826,6 @@ describe("pilot producer sessions", () => {
     await waitUntil(() => driver.queueGets >= polls + 5);
     expect(rejections()).toBe(1);
     expect(log.filter((entry) => entry === "offered bad")).toHaveLength(1);
-    // A row written before the one the session has is never offered.
-    driver.queues.set("default", {
-      ...row,
-      metadata: { stale: true },
-      updatedAt: row.updatedAt.subtract({ seconds: 1 }),
-    });
-    const stalePolls = driver.queueGets;
-    await waitUntil(() => driver.queueGets >= stalePolls + 5);
-    expect(log).not.toContain("offered stale");
     await run.stop();
 
     expect(
@@ -847,6 +836,80 @@ describe("pilot producer sessions", () => {
       [3, { limit: 2 }],
     ]);
     expect(configurations.at(-1)?.queue.metadata).toEqual({ region: "west" });
+  });
+
+  it("offers a metadata change whose row has an earlier time", async () => {
+    const offered: unknown[] = [];
+    const { client, driver } = setup(
+      () => ({
+        configurationChanged: ({ queue }) => {
+          offered.push(queue.metadata);
+        },
+      }),
+      { queueControlPollInterval: { milliseconds: 1 } }
+    );
+
+    const run = await client.start();
+    // A client whose clock is behind the last writer's changes the metadata.
+    const row = driver.queues.get("default") as QueueRow;
+    driver.queues.set("default", {
+      ...row,
+      metadata: { retries: 2 },
+      updatedAt: row.updatedAt.subtract({ hours: 1 }),
+    });
+    await waitUntil(() => offered.length > 0);
+    await run.stop();
+
+    expect(offered).toEqual([{ retries: 2 }]);
+  });
+
+  it("applies changes read during a claim and an update in order", async () => {
+    const claimGate = deferred();
+    const log: unknown[] = [];
+    let claims = 0;
+    const { client, driver } = setup(
+      () => ({
+        async claim() {
+          log.push(`claim ${++claims}`);
+          await claimGate.promise;
+          return { jobs: [] };
+        },
+        configurationChanged: ({ maxWorkers, queue }) => {
+          log.push([maxWorkers, queue.metadata]);
+        },
+      }),
+      { queueControlPollInterval: { milliseconds: 1 } }
+    );
+    const read = async (metadata: QueueRow["metadata"]) => {
+      driver.queues.set("default", { ...row, metadata });
+      const reads = driver.queueGets;
+      await waitUntil(() => driver.queueGets >= reads + 2);
+    };
+
+    const run = await client.start();
+    const row = driver.queues.get("default") as QueueRow;
+    await waitUntil(() => claims === 1);
+    // Another client changes the metadata, then changes it back.
+    await read({ retries: 2 });
+    await read({});
+    const update = run.updateQueue("default", { maxWorkers: 3 });
+    await new Promise((resolve) => setImmediate(resolve));
+    await read({ retries: 4 });
+    claimGate.resolve(undefined);
+    await update;
+    await waitUntil(() => claims === 2);
+    const reads = driver.queueGets;
+    await waitUntil(() => driver.queueGets >= reads + 5);
+    await run.stop();
+
+    expect(log).toEqual([
+      "claim 1",
+      [5, { retries: 2 }],
+      [5, {}],
+      [3, {}],
+      [3, { retries: 4 }],
+      "claim 2",
+    ]);
   });
 
   it("keeps reporting through a long drain, then stops reports before shutdown", async () => {

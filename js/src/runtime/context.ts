@@ -44,6 +44,12 @@ export interface RuntimeContext {
   /** Fail the runtime if `task` rejects, rethrowing the rejection. */
   guard(task: Promise<void>): Promise<void>;
   now(): Temporal.Instant;
+  /**
+   * The replacement clock's time, or null without one, like River for Go's
+   * `NowOrNil`. For timestamps the database should set from its own clock
+   * unless a test replaced the runtime's.
+   */
+  nowOrNull(): Temporal.Instant | null;
   /** Add `task` to the background work a stop waits for. */
   trackTask(task: Promise<void>): void;
 }

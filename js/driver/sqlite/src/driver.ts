@@ -1037,22 +1037,28 @@ export class SqliteRuntime implements RuntimeDriver<
     options: SqliteOperationOptions = {}
   ): Promise<SqliteQueueRow> {
     validateName(name, "name");
-    const now = params.now ?? Temporal.Now.instant();
+    const now = sqliteTimestampOrNull(params.now);
     return this.#write("queue_upsert", options, (database) => {
       const raw = resultStatement(
         database,
         `
         INSERT INTO river_queue (created_at, metadata, name, paused_at, updated_at)
-        VALUES (?, jsonb(?), ?, ?, ?)
+        VALUES (
+          coalesce(?, datetime('now', 'subsec')),
+          jsonb(?),
+          ?,
+          ?,
+          coalesce(?, datetime('now', 'subsec'))
+        )
         ON CONFLICT (name) DO UPDATE SET updated_at = excluded.updated_at
         RETURNING ${QUEUE_COLUMNS}
         `
       ).get(
-        sqliteTimestamp(now),
+        now,
         encodeJson(params.metadata ?? {}, "metadata"),
         name,
         sqliteTimestampOrNull(params.pausedAt),
-        sqliteTimestamp(now)
+        now
       );
       if (raw === undefined) {
         throw databaseError(
@@ -1224,9 +1230,9 @@ export class SqliteRuntime implements RuntimeDriver<
   /** @internal */
   async runtimeQueueUpsert(
     name: string,
-    now: Temporal.Instant
+    now: Temporal.Instant | null
   ): Promise<QueueRow> {
-    return this.queueUpsert(name, { now });
+    return this.queueUpsert(name, now === null ? {} : { now });
   }
 
   /** @internal */

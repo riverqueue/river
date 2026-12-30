@@ -29,7 +29,7 @@ import {
   type PilotDatabase,
   type PilotHost,
 } from "riverqueue/unstable-driver";
-import { describe, expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import {
   SQLITE_DRIVER_TEST_HOOKS,
@@ -1662,25 +1662,23 @@ describe("SQLite producer configuration", () => {
         workers: new Workers().add(job, () => undefined),
       }
     );
-    // River stamps its own writes with the client's clock, so a change a
-    // few milliseconds later by SQLite's clock could read as older.
-    const store = (metadata: string, updatedAt = "+0 seconds") =>
+    const store = (metadata: string) =>
       database
         .prepare(
           `INSERT INTO river_queue (name, metadata, created_at, updated_at)
            VALUES ('default', jsonb(?), datetime('now', 'subsec'),
-             datetime('now', ?, 'subsec'))
+             datetime('now', 'subsec'))
            ON CONFLICT (name) DO UPDATE SET metadata = excluded.metadata,
              updated_at = excluded.updated_at`
         )
-        .run(metadata, updatedAt);
+        .run(metadata);
     // Number literals River's parsed metadata folds into plain numbers.
     store('{"retries":1.0,"scale":1e2}');
 
     const run = await client.start();
     await waitFor(() => texts.length === 1);
     // The same values, written differently, are offered too.
-    store('{"retries":1,"scale":100}', "+1 seconds");
+    store('{"retries":1,"scale":100}');
     await waitFor(() => texts.length === 2);
     await run.stop();
 
@@ -1723,6 +1721,68 @@ describe("SQLite producer metadata notifications", () => {
     await run.stop();
 
     expect(texts).toEqual(['{"retries":2}']);
+  });
+
+  test("offers a queue's metadata change after a write from a clock that was ahead", async () => {
+    const texts: string[] = [];
+    const { client, database } = await setup(
+      () => ({
+        startProducer: () =>
+          Promise.resolve({
+            configurationChanged: (configuration) => {
+              texts.push(configuration.metadataText);
+            },
+          }),
+      }),
+      {
+        leaderElectionDisabled: true,
+        queueControlPollInterval: { milliseconds: 20 },
+        queues: { default: { maxWorkers: 1 } },
+        workers: new Workers().add(job, () => undefined),
+      }
+    );
+    const run = await client.start();
+    // The changed metadata shows this client read the row with the later time.
+    database.exec(
+      `UPDATE river_queue
+       SET metadata = jsonb('{"retries":1}'),
+         updated_at = datetime('now', 'subsec', '+1 hour')
+       WHERE name = 'default'`
+    );
+    await waitFor(() => texts.length === 1);
+    const other = testSqliteDriver(database, STRICT);
+    onTestFinished(() => other.close());
+    await new Client(other).queues.update("default", {
+      metadata: { retries: 2 },
+    });
+    await waitFor(() => texts.length === 2);
+    await run.stop();
+
+    expect(texts).toEqual(['{"retries":1}', '{"retries":2}']);
+  });
+
+  test("sets a queue's times from SQLite's clock when this client's is ahead", async () => {
+    const { client, rows } = await setup(() => ({}), {
+      leaderElectionDisabled: true,
+      queues: { default: { maxWorkers: 1 } },
+      workers: new Workers().add(job, () => undefined),
+    });
+    const systemNow = Temporal.Now.instant.bind(Temporal.Now);
+    vi.spyOn(Temporal.Now, "instant").mockImplementation(() =>
+      systemNow().add({ hours: 1 })
+    );
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    const run = await client.start();
+    const written = rows<{ database_clock: number }>(
+      `SELECT created_at <= datetime('now', 'subsec')
+         AND updated_at <= datetime('now', 'subsec') AS database_clock
+       FROM river_queue WHERE name = 'default'`
+    );
+    await run.stop();
+
+    expect(written).toEqual([{ database_clock: 1 }]);
   });
 });
 

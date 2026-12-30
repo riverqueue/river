@@ -88,8 +88,6 @@ interface QueueRuntime {
    * together with `config`.
    */
   pilotSettings: unknown;
-  /** The latest persisted queue row the session accepted. */
-  queue: QueueRow | undefined;
   /** The removal of this generation, once one began. */
   removal: Promise<boolean> | undefined;
   session: ProducerSession | undefined;
@@ -263,7 +261,6 @@ export class QueueProducer {
       offeredText: undefined,
       paused: false,
       pilotSettings: resolved.pilotSettings,
-      queue: undefined,
       removal: undefined,
       session: undefined,
       signal: link.signal,
@@ -276,7 +273,8 @@ export class QueueProducer {
     let queue: QueueRow;
     try {
       queue = await this.#upsert(name);
-      runtime.queue = queue;
+      runtime.offered = queue.metadata;
+      runtime.offeredText = queueMetadataText(queue);
       runtime.paused = queue.pausedAt !== null;
       runtime.session = await this.#startSession(name, runtime, queue);
     } catch (error: unknown) {
@@ -353,7 +351,6 @@ export class QueueProducer {
       runtime.pilotSettings = resolved.pilotSettings;
       runtime.offered = queue.metadata;
       runtime.offeredText = queueMetadataText(queue);
-      runtime.queue = queue;
       runtime.controlRevision++;
       runtime.paused = queue.pausedAt !== null;
     });
@@ -665,29 +662,15 @@ export class QueueProducer {
    * Offer a running generation's session a persisted queue row whose
    * metadata changed, between claims. A session that rejects it keeps its
    * configuration, and River logs why.
+   *
+   * Changes apply in the order they're read, like River for Go. A row's
+   * `updated_at` can't order them, because clients whose clocks disagree
+   * write it.
    */
   #offerPersistedQueue(runtime: QueueRuntime, queue: QueueRow): void {
     const session = runtime.session;
-    const previous = runtime.queue;
-    if (session === undefined) {
-      runtime.queue = queue;
-      return;
-    }
-    // A row read before a later update applied is stale.
-    if (previous !== undefined && isOlderRow(queue, previous)) return;
+    if (session === undefined) return;
     const text = queueMetadataText(queue);
-    if (
-      previous !== undefined &&
-      jsonValuesEqual(previous.metadata, queue.metadata) &&
-      queueMetadataText(previous) === text
-    ) {
-      runtime.offered = previous.metadata;
-      runtime.offeredText = text;
-      const kept = { ...queue, metadata: previous.metadata };
-      copyQueueMetadataText(queue, kept);
-      runtime.queue = kept;
-      return;
-    }
     // A rejected value is offered, and logged, once.
     if (
       runtime.offered !== undefined &&
@@ -700,9 +683,9 @@ export class QueueProducer {
     runtime.offeredText = text;
     void this.#withGate(runtime, () => {
       if (runtime.state !== "running") return;
-      if (runtime.queue !== undefined && isOlderRow(queue, runtime.queue)) {
-        return;
-      }
+      // An update that ran while this waited replaced the value.
+      runtime.offered = queue.metadata;
+      runtime.offeredText = text;
       try {
         session.configurationChanged({
           maxWorkers: runtime.config.maxWorkers,
@@ -710,7 +693,6 @@ export class QueueProducer {
           queue: frozenQueueRow(queue),
           settings: runtime.pilotSettings,
         });
-        runtime.queue = queue;
       } catch (error: unknown) {
         this.#context.logger.error(
           "River producer rejected the queue's persisted configuration",
@@ -782,7 +764,7 @@ export class QueueProducer {
     }
     return driver.runtimeQueueUpsert(
       name,
-      this.#context.now(),
+      this.#context.nowOrNull(),
       signal === undefined ? undefined : { signal }
     );
   }
@@ -866,9 +848,4 @@ function frozenQueueRow(queue: QueueRow): QueueRow {
   });
   copyQueueMetadataText(queue, frozen);
   return frozen;
-}
-
-/** Whether a queue row was written before another. */
-function isOlderRow(queue: QueueRow, than: QueueRow): boolean {
-  return Temporal.Instant.compare(queue.updatedAt, than.updatedAt) < 0;
 }
