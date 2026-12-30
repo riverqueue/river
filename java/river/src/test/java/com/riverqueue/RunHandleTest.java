@@ -677,7 +677,7 @@ class RunHandleTest {
                           Sql.query(client.database(), "LeaderAttemptElect"),
                           Sql.param("leader_id", leaderId),
                           Sql.param("now", null),
-                          Sql.param("ttl", client.database().ttl(Duration.ofHours(1))));
+                          Sql.param("ttl", client.database().interval(Duration.ofHours(1))));
                   var rows = statement.executeQuery()) {
                 assertTrue(rows.next());
                 return Database.instant(rows.getString("elected_at"));

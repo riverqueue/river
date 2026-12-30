@@ -267,12 +267,36 @@ metadata=CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN met
 errors=CASE WHEN state != 'running' OR (SELECT error FROM choice) IS NULL THEN errors ELSE jsonb_insert(CASE WHEN typeof(errors)='text' AND NOT json_valid(errors) THEN jsonb_array(errors) WHEN coalesce(json_type(errors),'array') <> 'array' THEN jsonb_array(json(errors)) ELSE coalesce(errors,jsonb('[]')) END,'$[#]',jsonb((SELECT error FROM choice))) END
 WHERE id=? AND attempt=? AND attempted_at=? RETURNING {columns}
 
--- name: delete_finalized
-DELETE FROM {schema}river_job WHERE id IN (SELECT id FROM {schema}river_job
-WHERE state IN ('cancelled','completed','discarded') AND finalized_at < ?
-AND queue NOT IN (SELECT value FROM json_each(?)) AND (? OR queue IN (SELECT value FROM json_each(?))) ORDER BY id LIMIT ?)
--- name: rescue_select
-SELECT {columns} FROM {schema}river_job WHERE state='running' AND attempted_at<? AND id>? ORDER BY id LIMIT 1000
+-- name: JobDeleteBefore
+DELETE FROM {schema}river_job
+WHERE id IN (
+    SELECT id
+    FROM {schema}river_job
+    WHERE (
+            (state = 'cancelled' AND cast(@cancelled_do_delete AS boolean) AND finalized_at < cast(@cancelled_finalized_at_horizon AS text)) OR
+            (state = 'completed' AND cast(@completed_do_delete AS boolean) AND finalized_at < cast(@completed_finalized_at_horizon AS text)) OR
+            (state = 'discarded' AND cast(@discarded_do_delete AS boolean) AND finalized_at < cast(@discarded_finalized_at_horizon AS text))
+        )
+        AND (
+            cast(@queues_excluded_empty AS boolean)
+            OR queue NOT IN (SELECT value FROM json_each(cast(@queues_excluded AS blob)))
+        )
+        AND (
+            NOT cast(@queues_included_filter AS boolean)
+            OR queue IN (SELECT value FROM json_each(cast(@queues_included AS blob)))
+        )
+    ORDER BY id
+    LIMIT @max
+)
+
+-- name: JobGetStuck
+SELECT {columns}
+FROM {schema}river_job
+WHERE state = 'running'
+    AND id > @after_id
+    AND attempted_at < cast(@stuck_horizon AS text)
+ORDER BY id
+LIMIT @max
 
 -- Notes on JobGetCancelRequested:
 --
@@ -298,33 +322,68 @@ UPDATE {schema}river_job SET state='available' WHERE id=? AND state IN ('schedul
 -- name: schedule_discard
 UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=jsonb_patch(metadata,'{"unique_key_conflict":"scheduler_discarded"}'),unique_states=unique_states & ~(1 << 3) WHERE id=? AND state IN ('scheduled','retryable')
 
--- name: clean_jobs
-DELETE FROM {schema}river_job WHERE id IN (SELECT id FROM {schema}river_job WHERE
-(state='cancelled' AND finalized_at<?) OR (state='completed' AND finalized_at<?) OR (state='discarded' AND finalized_at<?) LIMIT 1000)
--- name: clean_queues
-DELETE FROM {schema}river_queue WHERE updated_at<datetime('now','subsec','-' || ? || ' seconds')
--- name: clean_notifications
-DELETE FROM {schema}river_notification WHERE id IN (
-SELECT id FROM {schema}river_notification WHERE created_at<? ORDER BY created_at,id LIMIT 1000)
+-- name: QueueDeleteExpired
+DELETE FROM {schema}river_queue
+WHERE name IN (
+    SELECT name
+    FROM {schema}river_queue
+    WHERE river_queue.updated_at < datetime(coalesce(cast(@now AS text), datetime('now', 'subsec')), 'subsec', '-' || cast(@retention_period AS text))
+    ORDER BY name ASC
+    LIMIT @max
+)
+RETURNING *
 
--- Notes on rescue_update:
+-- name: NotificationDeleteBefore
+DELETE FROM {schema}river_notification
+WHERE id IN (
+    SELECT id
+    FROM {schema}river_notification
+    WHERE created_at < cast(@created_at_horizon AS text)
+    ORDER BY created_at, id
+    LIMIT @max
+)
+
+-- name: JobRescue
+UPDATE {schema}river_job
+SET
+    errors = CASE WHEN typeof(errors) = 'text' AND NOT json_valid(errors)
+                  THEN jsonb(json_array(errors, json(@error)))
+                  WHEN coalesce(json_type(errors), 'array') <> 'array'
+                  THEN jsonb(json_array(json(errors), json(@error)))
+                  ELSE jsonb(json_insert(json(coalesce(errors, jsonb('[]'))), '$[#]', json(@error))) END,
+    finalized_at = cast(@finalized_at as text),
+    scheduled_at = cast(@scheduled_at AS text),
+    metadata = CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata)
+                    THEN metadata
+                    ELSE jsonb_set(
+                        metadata,
+                        '$."river:rescue_count"',
+                        coalesce(
+                            CASE json_type(metadata, '$."river:rescue_count"')
+                                WHEN 'integer' THEN json_extract(metadata, '$."river:rescue_count"')
+                                WHEN 'real' THEN json_extract(metadata, '$."river:rescue_count"')
+                            END,
+                            0
+                        ) + 1
+                    ) END,
+    state = @state
+WHERE id = @id
+    AND state = 'running'
+    AND attempted_at < cast(@stuck_horizon AS text)
+RETURNING id, queue, scheduled_at
+
+-- Notes on IndexesExist:
 --
--- Each top-level key is replaced, like `||` in Postgres. `jsonb_patch` would merge
--- nested objects and delete nulls.
--- name: rescue_update
-UPDATE river_job SET
-state=CASE WHEN state IN ('completed','cancelled','discarded') THEN state ELSE ? END,
-finalized_at=CASE WHEN state IN ('completed','cancelled','discarded') THEN finalized_at ELSE ? END,
-scheduled_at=CASE WHEN state IN ('completed','cancelled','discarded') THEN scheduled_at ELSE ? END,
-attempt=CASE WHEN state IN ('completed','cancelled','discarded') THEN attempt ELSE ? END,
-metadata=CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE (WITH updates(doc) AS (SELECT jsonb(?))
-  SELECT jsonb_group_object(key,jsonb(doc->fullkey)) FROM (
-    SELECT key,fullkey,metadata AS doc FROM json_each(metadata)
-    WHERE key NOT IN (SELECT key FROM updates,json_each(doc))
-    UNION ALL SELECT key,fullkey,doc FROM updates,json_each(doc)
-  )) END,
-errors=CASE WHEN state IN ('completed','cancelled','discarded') OR ? IS NULL THEN errors ELSE jsonb_insert(CASE WHEN typeof(errors)='text' AND NOT json_valid(errors) THEN jsonb_array(errors) WHEN coalesce(json_type(errors),'array') <> 'array' THEN jsonb_array(json(errors)) ELSE coalesce(errors,jsonb('[]')) END,'$[#]',jsonb(?)) END
-WHERE state='running' AND id=? AND attempt=? AND attempted_at=? RETURNING {columns}
+-- Go checks one index at a time.
+-- name: IndexesExist
+SELECT
+    index_names.value AS index_name,
+    EXISTS (
+        SELECT 1
+        FROM {schema}sqlite_master WHERE type = 'index' AND name = index_names.value
+    ) AS "exists"
+FROM json_each(@index_names) AS index_names
+
 -- name: periodic_scheduled_at
 UPDATE river_job SET scheduled_at=? WHERE id=?
 

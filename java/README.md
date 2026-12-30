@@ -931,7 +931,10 @@ ignores interrupts; handlers must cooperate with cancellation.
 and other River clients through the database. The leader runs periodic insertion
 and [maintenance](https://riverqueue.com/docs/maintenance-services): scheduling
 due jobs, rescuing abandoned attempts, cleaning expired jobs and queues, and
-reindexing configured Postgres indexes. Leadership is enabled by default.
+reindexing configured indexes. Leadership is enabled by default.
+
+Rebuilding one index may take up to a minute by default. If you have indexes that need
+longer, raise the limit with `reindexTimeout`, or pass null to remove it.
 
 `rescueAfter` must not be shorter than `jobTimeout`, so another client does not
 rescue an attempt that is still allowed to run. Its default is one hour, plus an

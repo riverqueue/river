@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -407,20 +408,19 @@ class LeadershipTest {
     var entered = new CountDownLatch(1);
     var ready = new CountDownLatch(1);
     var release = new CompletableFuture<Void>();
-    var rescues = new AtomicInteger();
+    var stages = new AtomicInteger();
     var errors = new LinkedBlockingQueue<Throwable>();
     var blocked =
         base.withPilot(
             new Pilot() {
               @Override
               public void maintain(Client client, Instant now) {
-                entered.countDown();
-                release.join();
+                stages.incrementAndGet();
               }
 
               @Override
               public boolean rescue(Client client, Rescue request) {
-                rescues.incrementAndGet();
+                stages.incrementAndGet();
                 return true;
               }
             });
@@ -436,6 +436,17 @@ class LeadershipTest {
                   if (event.equals("listen_ready")) ready.countDown();
                 })
             .worker(TYPE, context -> {})
+            .periodic(
+                "blocked",
+                after -> {
+                  entered.countDown();
+                  release.join();
+                  return Optional.empty();
+                },
+                TYPE,
+                "args",
+                InsertOptions.defaults(),
+                false)
             .build()
             .start();
     try {
@@ -467,7 +478,7 @@ class LeadershipTest {
         assertTrue(second.isLeader());
         release.complete(null);
         first.stop();
-        assertEquals(0, rescues.get(), "A resigned term must not start another maintenance stage");
+        assertEquals(0, stages.get(), "A resigned term must not start another maintenance stage");
       }
     } finally {
       release.complete(null);
