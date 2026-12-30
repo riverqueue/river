@@ -1771,11 +1771,17 @@ describe("SqliteDriver", () => {
   // When several due jobs share a unique key, exactly one is made available
   // unless a job outside the batch holds the key's unique slot. If one of the due
   // jobs holds it, that's the one that's kept. Each job is its state, the unique
-  // states it was inserted with, and its expected state after scheduling.
+  // states it was inserted with, its expected state after scheduling, and its
+  // unique key if it isn't the default.
   const withoutRetryable = 0b1101_0001;
   const withRetryable = 0b1111_0001;
   test.each<{
-    jobs: [state: string, uniqueStates: number, expected: string][];
+    jobs: [
+      state: string,
+      uniqueStates: number,
+      expected: string,
+      uniqueKey?: number,
+    ][];
     max?: number;
     name: string;
   }>([
@@ -1833,18 +1839,28 @@ describe("SqliteDriver", () => {
       ],
       name: "nothing holds the key",
     },
+    {
+      jobs: [
+        ["retryable", withoutRetryable, "discarded"],
+        ["scheduled", withoutRetryable, "available", 2],
+        ["scheduled", withoutRetryable, "available"],
+        ["retryable", withoutRetryable, "discarded", 2],
+      ],
+      name: "two keys have duplicates",
+    },
   ])("schedules one job per unique key when $name", async ({ jobs, max }) => {
     const { database, driver } = await setup();
     const now = Temporal.Instant.from("2026-08-30T12:00:00Z");
     const insert = database.prepare(
       `INSERT INTO river_job (args, kind, max_attempts, metadata, scheduled_at, state, unique_key, unique_states)
-       VALUES (jsonb('{}'), 'schedule_one', 25, jsonb('{}'), ?, ?, x'01', ?)`
+       VALUES (jsonb('{}'), 'schedule_one', 25, jsonb('{}'), ?, ?, ?, ?)`
     );
-    const ids = jobs.map(([state, uniqueStates], index) =>
+    const ids = jobs.map(([state, uniqueStates, , uniqueKey], index) =>
       BigInt(
         insert.run(
           `2026-08-30 11:${String(60 - jobs.length + index)}:00.000`,
           state,
+          new Uint8Array([uniqueKey ?? 1]),
           uniqueStates
         ).lastInsertRowid
       )

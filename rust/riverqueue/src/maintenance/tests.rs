@@ -480,7 +480,8 @@ async fn scheduler_keeps_one_job_per_unique_key() {
         let database = TestDatabase::new("rmt_scheduler_unique").await;
         let client = database.client().build().unwrap();
         let mut ids = Vec::new();
-        for (minutes_ago, (state, unique_states, _)) in (1..=jobs.len()).rev().zip(jobs) {
+        for (minutes_ago, (state, unique_states, _, unique_key)) in (1..=jobs.len()).rev().zip(jobs)
+        {
             ids.push(
                 database
                     .insert_job(RawJob {
@@ -491,7 +492,7 @@ async fn scheduler_keeps_one_job_per_unique_key() {
                                 ),
                         ),
                         state,
-                        unique_key: Some(vec![1; 32]),
+                        unique_key: Some(vec![*unique_key; 32]),
                         unique_states: *unique_states,
                         ..RawJob::default()
                     })
@@ -501,13 +502,18 @@ async fn scheduler_keeps_one_job_per_unique_key() {
 
         scheduler::run_once(&context(&client, 100)).await.unwrap();
 
-        let mut states = Vec::new();
+        let mut scheduled = Vec::new();
         for id in ids {
-            states.push(database.state(id).await.unwrap());
+            let (state, _, metadata) = database.job(id).await.unwrap();
+            let conflict = metadata["unique_key_conflict"].as_str().map(str::to_owned);
+            scheduled.push((state, conflict));
         }
         database.cleanup().await;
-        let expected: Vec<_> = jobs.iter().map(|(_, _, expected)| *expected).collect();
-        assert_eq!(states, expected, "{jobs:?}");
+        assert_eq!(
+            scheduled,
+            scheduler::expected_shared_key_jobs(jobs),
+            "{jobs:?}"
+        );
     }
 }
 

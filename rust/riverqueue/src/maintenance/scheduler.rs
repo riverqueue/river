@@ -294,13 +294,13 @@ async fn schedule_batch_sqlite(
     Ok(count)
 }
 
-/// Jobs sharing a unique key, in the order they're scheduled. Each is its state,
-/// its unique states, and its expected state after scheduling.
+/// Jobs sharing unique keys, in the order they're scheduled. Each is its state,
+/// its unique states, its expected state after scheduling, and its unique key.
 #[cfg(all(
     test,
     any(feature = "sqlite", all(feature = "postgres", river_postgres_tests))
 ))]
-pub(super) type SharedKeyJobs = &'static [(&'static str, i32, &'static str)];
+pub(super) type SharedKeyJobs = &'static [(&'static str, i32, &'static str, u8)];
 
 /// When several due jobs share a unique key, exactly one is made available unless
 /// a job outside the batch holds the key's unique slot. If one of the due jobs
@@ -315,38 +315,59 @@ pub(super) fn shared_key_cases() -> Vec<SharedKeyJobs> {
     vec![
         // Unique states differ.
         &[
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
-            ("retryable", WITH_RETRYABLE, "available"),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("retryable", WITH_RETRYABLE, "available", 1),
         ],
         // The key's holder is between others.
         &[
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
-            ("scheduled", WITHOUT_RETRYABLE, "available"),
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
         ],
         // The key's holder is first.
         &[
-            ("scheduled", WITHOUT_RETRYABLE, "available"),
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
         ],
         // The key's holder is last.
         &[
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
-            ("scheduled", WITHOUT_RETRYABLE, "available"),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 1),
         ],
         // The key's holder is running.
         &[
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
-            ("running", WITHOUT_RETRYABLE, "running"),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("running", WITHOUT_RETRYABLE, "running", 1),
         ],
         // Nothing holds the key.
         &[
-            ("retryable", WITHOUT_RETRYABLE, "available"),
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
-            ("retryable", WITHOUT_RETRYABLE, "discarded"),
+            ("retryable", WITHOUT_RETRYABLE, "available", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+        ],
+        // Two keys have duplicates.
+        &[
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 2),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 2),
         ],
     ]
+}
+
+/// Each job's expected state and `unique_key_conflict` metadata after scheduling.
+#[cfg(all(
+    test,
+    any(feature = "sqlite", all(feature = "postgres", river_postgres_tests))
+))]
+pub(super) fn expected_shared_key_jobs(jobs: SharedKeyJobs) -> Vec<(String, Option<String>)> {
+    jobs.iter()
+        .map(|(_, _, expected, _)| {
+            let conflict = (*expected == "discarded").then(|| "scheduler_discarded".to_owned());
+            ((*expected).to_owned(), conflict)
+        })
+        .collect()
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -407,16 +428,19 @@ mod sqlite_tests {
                 cancel: CancellationToken::new(),
                 inner: Arc::clone(&client.inner),
             };
-            for (minutes_ago, (state, unique_states, _)) in (1..=jobs.len()).rev().zip(jobs) {
+            for (minutes_ago, (state, unique_states, _, unique_key)) in
+                (1..=jobs.len()).rev().zip(jobs)
+            {
                 sqlx::query(
                     "INSERT INTO river_job (args, kind, max_attempts, metadata, scheduled_at, state, unique_key, unique_states) \
-                     VALUES (jsonb('{}'), 'scheduler_unique', 25, jsonb('{}'), ?, ?, x'01', ?)",
+                     VALUES (jsonb('{}'), 'scheduler_unique', 25, jsonb('{}'), ?, ?, ?, ?)",
                 )
                 .bind(sqlite_time(
                     Timestamp::now()
                         - jiff::SignedDuration::from_mins(i64::try_from(minutes_ago).unwrap()),
                 ))
                 .bind(state)
+                .bind(vec![*unique_key; 32])
                 .bind(unique_states)
                 .execute(&pool)
                 .await
@@ -425,12 +449,13 @@ mod sqlite_tests {
 
             super::run_once(&context).await.unwrap();
 
-            let states: Vec<String> = sqlx::query_scalar("SELECT state FROM river_job ORDER BY id")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-            let expected: Vec<_> = jobs.iter().map(|(_, _, expected)| *expected).collect();
-            assert_eq!(states, expected, "{jobs:?}");
+            let scheduled: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT state, metadata ->> 'unique_key_conflict' FROM river_job ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(scheduled, super::expected_shared_key_jobs(jobs), "{jobs:?}");
         }
     }
 

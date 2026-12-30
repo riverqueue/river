@@ -24,8 +24,12 @@ class SchedulerTest {
   @RegisterExtension final TestDatabase databases = new TestDatabase();
   @TempDir Path directory;
 
-  /** A job sharing the test's unique key, and its expected state after scheduling. */
-  private record SharedKeyJob(String state, int uniqueStates, String expected) {}
+  /** A job with a unique key that others share, and its expected state after scheduling. */
+  private record SharedKeyJob(String state, int uniqueStates, String expected, int uniqueKey) {
+    SharedKeyJob(String state, int uniqueStates, String expected) {
+      this(state, uniqueStates, expected, 1);
+    }
+  }
 
   // When several due jobs share a unique key, exactly one is made available unless a job outside
   // the batch holds the key's unique slot. If one of the due jobs holds it, that's the one that's
@@ -70,7 +74,7 @@ class SchedulerTest {
                         + (postgres ? "?::bit(8)" : "?")
                         + " WHERE id = ?",
                     jobs.get(i).state(),
-                    new byte[] {1},
+                    new byte[] {(byte) jobs.get(i).uniqueKey()},
                     postgres ? Integer.toBinaryString(mask) : mask,
                     ids.get(i))) {
               assertEquals(1, statement.executeUpdate());
@@ -98,7 +102,9 @@ class SchedulerTest {
     for (long id : ids) {
       var job = client.jobs().get(id);
       states.add(job.state().value());
-      assertEquals(job.state() == Job.State.DISCARDED, job.metadata().has("unique_key_conflict"));
+      assertEquals(
+          job.state() == Job.State.DISCARDED ? "scheduler_discarded" : null,
+          job.metadata().path("unique_key_conflict").asString(null));
     }
     assertEquals(jobs.stream().map(SharedKeyJob::expected).toList(), states);
   }
@@ -137,6 +143,13 @@ class SchedulerTest {
             List.of(
                 new SharedKeyJob("retryable", WITHOUT_RETRYABLE, "available"),
                 new SharedKeyJob("retryable", WITHOUT_RETRYABLE, "discarded"),
-                new SharedKeyJob("retryable", WITHOUT_RETRYABLE, "discarded"))));
+                new SharedKeyJob("retryable", WITHOUT_RETRYABLE, "discarded"))),
+        Arguments.of(
+            "twoKeys",
+            List.of(
+                new SharedKeyJob("retryable", WITHOUT_RETRYABLE, "discarded"),
+                new SharedKeyJob("scheduled", WITHOUT_RETRYABLE, "available", 2),
+                new SharedKeyJob("scheduled", WITHOUT_RETRYABLE, "available"),
+                new SharedKeyJob("retryable", WITHOUT_RETRYABLE, "discarded", 2))));
   }
 }

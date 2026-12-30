@@ -2712,11 +2712,17 @@ describe("PgDriver integration", () => {
   // When several due jobs share a unique key, exactly one is made available
   // unless a job outside the batch holds the key's unique slot. If one of the due
   // jobs holds it, that's the one that's kept. Each job is its state, the unique
-  // states it was inserted with, and its expected state after scheduling.
+  // states it was inserted with, its expected state after scheduling, and its
+  // unique key if it isn't the default.
   const withoutRetryable = "11010001";
   const withRetryable = "11110001";
   it.each<{
-    jobs: [state: string, uniqueStates: string, expected: string][];
+    jobs: [
+      state: string,
+      uniqueStates: string,
+      expected: string,
+      uniqueKey?: number,
+    ][];
     max?: number;
     name: string;
   }>([
@@ -2774,18 +2780,28 @@ describe("PgDriver integration", () => {
       ],
       name: "nothing holds the key",
     },
+    {
+      jobs: [
+        ["retryable", withoutRetryable, "discarded"],
+        ["scheduled", withoutRetryable, "available", 2],
+        ["scheduled", withoutRetryable, "available"],
+        ["retryable", withoutRetryable, "discarded", 2],
+      ],
+      name: "two keys have duplicates",
+    },
   ])("schedules one job per unique key when $name", async ({ jobs, max }) => {
     const now = Temporal.Instant.from("2026-08-30T12:00:00Z");
     const ids: bigint[] = [];
-    for (const [index, [state, uniqueStates]] of jobs.entries()) {
+    for (const [index, [state, uniqueStates, , uniqueKey]] of jobs.entries()) {
       const { rows } = await pool.query<{ id: string }>(
         `INSERT INTO river_job (args, kind, max_attempts, scheduled_at, state, unique_key, unique_states)
-         VALUES ('{}', $1, 25, $2, $3, '\\x01', $4::text::bit(8))
+         VALUES ('{}', $1, 25, $2, $3, $4, $5::text::bit(8))
          RETURNING id`,
         [
           `${filePrefix}_schedule_one`,
           now.subtract({ minutes: jobs.length - index }).toString(),
           state,
+          Buffer.from([uniqueKey ?? 1]),
           uniqueStates,
         ]
       );

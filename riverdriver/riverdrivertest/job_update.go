@@ -996,6 +996,7 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 
 			type testJob struct {
 				state        rivertype.JobState
+				uniqueKey    string               // defaults to "unique-key"
 				uniqueStates []rivertype.JobState // defaults to withoutRetryable
 				want         rivertype.JobState
 			}
@@ -1037,6 +1038,12 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 					{state: retryable, want: discarded},
 					{state: retryable, want: discarded},
 				}},
+				{name: "TwoKeys", jobs: []testJob{
+					{state: retryable, want: discarded},
+					{state: scheduled, uniqueKey: "other-key", want: available},
+					{state: scheduled, want: available},
+					{state: retryable, uniqueKey: "other-key", want: discarded},
+				}},
 			} {
 				t.Run(testCase.name, func(t *testing.T) {
 					t.Parallel()
@@ -1056,7 +1063,7 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 						jobIDs[i] = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
 							ScheduledAt:  new(now.Add(time.Duration(i-len(testCase.jobs)) * time.Minute)),
 							State:        &job.state,
-							UniqueKey:    []byte("unique-key"),
+							UniqueKey:    []byte(cmp.Or(job.uniqueKey, "unique-key")),
 							UniqueStates: uniquestates.UniqueStatesToBitmask(uniqueStates),
 						}).ID
 						want[i] = job.want
@@ -1073,7 +1080,12 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 						job, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: jobID})
 						require.NoError(t, err)
 						got[i] = job.State
-						require.Equal(t, job.State == discarded, gjson.GetBytes(job.Metadata, "unique_key_conflict").Exists())
+
+						var wantConflict any
+						if job.State == discarded {
+							wantConflict = "scheduler_discarded"
+						}
+						require.Equal(t, wantConflict, gjson.GetBytes(job.Metadata, "unique_key_conflict").Value())
 					}
 					require.Equal(t, want, got)
 				})
