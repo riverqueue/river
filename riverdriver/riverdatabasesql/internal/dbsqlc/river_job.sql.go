@@ -1355,6 +1355,7 @@ const jobSchedule = `-- name: JobSchedule :many
 WITH jobs_to_schedule AS (
     SELECT
         id,
+        state,
         unique_key,
         unique_states,
         priority,
@@ -1374,16 +1375,19 @@ WITH jobs_to_schedule AS (
 ),
 jobs_with_rownum AS (
     SELECT
-        id, unique_key, unique_states, priority, scheduled_at,
+        id, state, unique_key, unique_states, priority, scheduled_at,
         CASE
             WHEN unique_key IS NOT NULL AND unique_states IS NOT NULL THEN
                 ROW_NUMBER() OVER (
                     PARTITION BY unique_key
-                    ORDER BY priority, scheduled_at, id
+                    ORDER BY
+                        coalesce(/* TEMPLATE: schema */river_job_state_in_bitmask(unique_states, state), false) DESC,
+                        priority,
+                        scheduled_at,
+                        id
                 )
             ELSE NULL
-        END AS row_num,
-        count(*) OVER (PARTITION BY unique_key) AS unique_key_count
+        END AS row_num
     FROM jobs_to_schedule
 ),
 job_updates AS MATERIALIZED (
@@ -1396,7 +1400,7 @@ job_updates AS MATERIALIZED (
                 SELECT 1
                 FROM /* TEMPLATE: schema */river_job
                 WHERE river_job.unique_key = job.unique_key
-                    AND (river_job.id != job.id OR job.unique_key_count > 1)
+                    AND river_job.id != job.id
                     AND river_job.unique_key IS NOT NULL
                     AND river_job.unique_states IS NOT NULL
                     AND /* TEMPLATE: schema */river_job_state_in_bitmask(river_job.unique_states, river_job.state)

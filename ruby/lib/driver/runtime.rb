@@ -822,14 +822,14 @@ module River::Driver
     # job_updates is MATERIALIZED because Postgres would otherwise repeat the
     # EXISTS lookup for each use of discard.
     #
-    # A job holding its key's unique slot conflicts with every other job in the
-    # batch that has the same key. unique_key_count makes those count as
-    # conflicts for the job itself too.
+    # Only the first job for each key can be made available. If one of them
+    # already holds the key's unique slot, jobs_with_rownum puts it first, since
+    # the slot isn't free for any other.
     private def runtime_schedule_postgres(now, max)
       now = runtime_time(now)
       runtime_query_rows(<<~SQL).map { |row| runtime_value(row, :queue) }
         WITH jobs_to_schedule AS (
-            SELECT id, unique_key, unique_states, priority, scheduled_at
+            SELECT id, state, unique_key, unique_states, priority, scheduled_at
             FROM river_job
             WHERE state IN ('retryable', 'scheduled')
                 AND priority >= 0
@@ -844,9 +844,11 @@ module River::Driver
                 *,
                 CASE
                     WHEN unique_key IS NOT NULL AND unique_states IS NOT NULL THEN
-                        ROW_NUMBER() OVER (PARTITION BY unique_key ORDER BY priority, scheduled_at, id)
-                END AS row_num,
-                count(*) OVER (PARTITION BY unique_key) AS unique_key_count
+                        ROW_NUMBER() OVER (
+                            PARTITION BY unique_key
+                            ORDER BY coalesce(river_job_state_in_bitmask(unique_states, state), false) DESC, priority, scheduled_at, id
+                        )
+                END AS row_num
             FROM jobs_to_schedule
         ),
         job_updates AS MATERIALIZED (
@@ -859,7 +861,7 @@ module River::Driver
                         SELECT 1
                         FROM river_job
                         WHERE river_job.unique_key = job.unique_key
-                            AND (river_job.id != job.id OR job.unique_key_count > 1)
+                            AND river_job.id != job.id
                             AND river_job.unique_key IS NOT NULL
                             AND river_job.unique_states IS NOT NULL
                             AND river_job_state_in_bitmask(river_job.unique_states, river_job.state)

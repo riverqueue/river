@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed the job scheduler on Postgres discarding every copy of a unique job, so that its work never ran. [PR #1649](https://github.com/riverqueue/river/pull/1649).
+
+  This affected unique jobs whose `by_state` excludes `retryable`, which allows a retryable job to share a unique key with a newer scheduled job. When both were due in the same scheduler batch, both were discarded with `unique_key_conflict` set to `scheduler_discarded` in their metadata. The scheduler now keeps the job that already holds the unique key and discards the others. Jobs weren't affected if every job sharing the key used the default unique states.
 - Fixed the job scheduler reading all of `river_job` on some runs, which got slower as the table grew. [PR #1646](https://github.com/riverqueue/river/pull/1646).
 
   To find unique conflicts, the scheduler joined each batch of due jobs back to `river_job`. Postgres could overestimate how many rows that would return and scan the whole table instead of looking up each job. Large batches are more exposed on Postgres 17 and later, where the planner [uses column statistics from materialized CTEs](https://www.postgresql.org/docs/17/release-17.html#RELEASE-17-OPTIMIZER) ([postgres/postgres@f7816ae](https://postgr.es/c/f7816aec2)), especially when unique jobs' `by_state` states exclude `completed` so that many completed jobs share a key. The scheduler now looks for at most one conflict per job. No migration or configuration change is needed.

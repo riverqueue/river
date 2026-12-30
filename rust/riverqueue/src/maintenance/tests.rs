@@ -475,6 +475,43 @@ async fn scheduler_does_not_read_whole_table_with_repeated_unique_keys() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn scheduler_keeps_one_job_per_unique_key() {
+    for jobs in scheduler::shared_key_cases() {
+        let database = TestDatabase::new("rmt_scheduler_unique").await;
+        let client = database.client().build().unwrap();
+        let mut ids = Vec::new();
+        for (minutes_ago, (state, unique_states, _)) in (1..=jobs.len()).rev().zip(jobs) {
+            ids.push(
+                database
+                    .insert_job(RawJob {
+                        scheduled_at: Some(
+                            Timestamp::now()
+                                - jiff::SignedDuration::from_mins(
+                                    i64::try_from(minutes_ago).unwrap(),
+                                ),
+                        ),
+                        state,
+                        unique_key: Some(vec![1; 32]),
+                        unique_states: *unique_states,
+                        ..RawJob::default()
+                    })
+                    .await,
+            );
+        }
+
+        scheduler::run_once(&context(&client, 100)).await.unwrap();
+
+        let mut states = Vec::new();
+        for id in ids {
+            states.push(database.state(id).await.unwrap());
+        }
+        database.cleanup().await;
+        let expected: Vec<_> = jobs.iter().map(|(_, _, expected)| *expected).collect();
+        assert_eq!(states, expected, "{jobs:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scheduler_look_ahead_and_unique_conflicts() {
     let database = TestDatabase::new("rmt_scheduler").await;
     let client = database

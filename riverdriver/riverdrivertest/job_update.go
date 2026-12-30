@@ -1,6 +1,7 @@
 package riverdrivertest
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -968,6 +969,115 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 			}
 			require.Equal(t, sqliteMalformedValue, sqliteJobColumnText(ctx, t, exec, conflictingJob.ID, "metadata"))
 			require.Equal(t, sqliteMalformedValue, sqliteJobColumnText(ctx, t, exec, blockingJob.ID, "metadata"))
+		})
+
+		// When several due jobs share a unique key, exactly one is made available
+		// unless a job outside the batch holds the key's unique slot. If one of
+		// the due jobs holds it, that's the one that's kept.
+		t.Run("KeepsOneJobPerUniqueKey", func(t *testing.T) {
+			t.Parallel()
+
+			const (
+				available = rivertype.JobStateAvailable
+				discarded = rivertype.JobStateDiscarded
+				retryable = rivertype.JobStateRetryable
+				running   = rivertype.JobStateRunning
+				scheduled = rivertype.JobStateScheduled
+			)
+
+			// Excludes retryable, so retryable jobs can share a key with a job
+			// that holds its unique slot.
+			withoutRetryable := []rivertype.JobState{
+				rivertype.JobStateAvailable,
+				rivertype.JobStatePending,
+				rivertype.JobStateRunning,
+				rivertype.JobStateScheduled,
+			}
+
+			type testJob struct {
+				state        rivertype.JobState
+				uniqueStates []rivertype.JobState // defaults to withoutRetryable
+				want         rivertype.JobState
+			}
+
+			for _, testCase := range []struct {
+				name string
+				jobs []testJob // in the order they're scheduled
+				max  int
+			}{
+				{name: "DifferentUniqueStates", jobs: []testJob{
+					{state: retryable, want: discarded},
+					{state: retryable, uniqueStates: rivertype.UniqueOptsByStateDefault(), want: available},
+				}},
+				{name: "HolderBetweenOthers", jobs: []testJob{
+					{state: retryable, want: discarded},
+					{state: scheduled, want: available},
+					{state: retryable, want: discarded},
+				}},
+				{name: "HolderFirst", jobs: []testJob{
+					{state: scheduled, want: available},
+					{state: retryable, want: discarded},
+				}},
+				{name: "HolderLast", jobs: []testJob{
+					{state: retryable, want: discarded},
+					{state: scheduled, want: available},
+				}},
+				{name: "HolderPastLimit", max: 2, jobs: []testJob{
+					{state: retryable, want: discarded},
+					{state: retryable, want: discarded},
+					{state: scheduled, want: scheduled},
+				}},
+				{name: "HolderRunning", jobs: []testJob{
+					{state: retryable, want: discarded},
+					{state: retryable, want: discarded},
+					{state: running, want: running},
+				}},
+				{name: "NoHolder", jobs: []testJob{
+					{state: retryable, want: available},
+					{state: retryable, want: discarded},
+					{state: retryable, want: discarded},
+				}},
+			} {
+				t.Run(testCase.name, func(t *testing.T) {
+					t.Parallel()
+
+					exec, _ := setup(ctx, t)
+
+					var (
+						now    = time.Now()
+						jobIDs = make([]int64, len(testCase.jobs))
+						want   = make([]rivertype.JobState, len(testCase.jobs))
+					)
+					for i, job := range testCase.jobs {
+						uniqueStates := job.uniqueStates
+						if uniqueStates == nil {
+							uniqueStates = withoutRetryable
+						}
+						jobIDs[i] = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+							ScheduledAt:  new(now.Add(time.Duration(i-len(testCase.jobs)) * time.Minute)),
+							State:        &job.state,
+							UniqueKey:    []byte("unique-key"),
+							UniqueStates: uniquestates.UniqueStatesToBitmask(uniqueStates),
+						}).ID
+						want[i] = job.want
+					}
+
+					_, err := exec.JobSchedule(ctx, &riverdriver.JobScheduleParams{
+						Max: cmp.Or(testCase.max, 100),
+						Now: &now,
+					})
+					require.NoError(t, err)
+
+					got := make([]rivertype.JobState, len(jobIDs))
+					for i, jobID := range jobIDs {
+						job, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: jobID})
+						require.NoError(t, err)
+						got[i] = job.State
+						require.Equal(t, job.State == discarded, gjson.GetBytes(job.Metadata, "unique_key_conflict").Exists())
+					}
+					require.Equal(t, want, got)
+				})
+			}
 		})
 
 		// SQLite only: jobs whose rows can't be decoded are scheduled (or

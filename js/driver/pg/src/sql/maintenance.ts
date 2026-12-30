@@ -227,15 +227,15 @@ export async function jobSchedule(
   // job_updates is MATERIALIZED because Postgres would otherwise repeat the
   // EXISTS lookup for each use of conflict_discarded.
   //
-  // A job holding its key's unique slot conflicts with every other job in the
-  // batch that has the same key. unique_key_count makes those count as conflicts
-  // for the job itself too.
+  // Only the first job for each key can be made available. If one of them
+  // already holds the key's unique slot, jobs_with_rownum puts it first, since
+  // the slot isn't free for any other.
   const result = await db.query<PgScheduleRow>(
     "jobSchedule",
     {
       with: `
       WITH jobs_to_schedule AS (
-        SELECT id, unique_key, unique_states, priority, scheduled_at
+        SELECT id, state, unique_key, unique_states, priority, scheduled_at
         FROM ${jobTable}
         WHERE state IN ('retryable', 'scheduled')
           AND scheduled_at <= coalesce($1::timestamptz, now())
@@ -247,11 +247,12 @@ export async function jobSchedule(
         SELECT *, CASE
           WHEN unique_key IS NOT NULL AND unique_states IS NOT NULL
           THEN row_number() OVER (
-            PARTITION BY unique_key ORDER BY priority, scheduled_at, id
+            PARTITION BY unique_key
+            ORDER BY coalesce(${inBitmask}(unique_states, state), false) DESC,
+              priority, scheduled_at, id
           )
           ELSE NULL
-        END AS row_num,
-        count(*) OVER (PARTITION BY unique_key) AS unique_key_count
+        END AS row_num
         FROM jobs_to_schedule
       ),
       job_updates AS MATERIALIZED (
@@ -264,7 +265,7 @@ export async function jobSchedule(
               SELECT 1
               FROM ${jobTable} AS river_job
               WHERE river_job.unique_key = job.unique_key
-                AND (river_job.id != job.id OR job.unique_key_count > 1)
+                AND river_job.id != job.id
                 AND river_job.unique_key IS NOT NULL
                 AND river_job.unique_states IS NOT NULL
                 AND ${inBitmask}(river_job.unique_states, river_job.state)

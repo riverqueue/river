@@ -2709,6 +2709,102 @@ describe("PgDriver integration", () => {
     });
   });
 
+  // When several due jobs share a unique key, exactly one is made available
+  // unless a job outside the batch holds the key's unique slot. If one of the due
+  // jobs holds it, that's the one that's kept. Each job is its state, the unique
+  // states it was inserted with, and its expected state after scheduling.
+  const withoutRetryable = "11010001";
+  const withRetryable = "11110001";
+  it.each<{
+    jobs: [state: string, uniqueStates: string, expected: string][];
+    max?: number;
+    name: string;
+  }>([
+    {
+      jobs: [
+        ["retryable", withoutRetryable, "discarded"],
+        ["retryable", withRetryable, "available"],
+      ],
+      name: "unique states differ",
+    },
+    {
+      jobs: [
+        ["retryable", withoutRetryable, "discarded"],
+        ["scheduled", withoutRetryable, "available"],
+        ["retryable", withoutRetryable, "discarded"],
+      ],
+      name: "the key's holder is between others",
+    },
+    {
+      jobs: [
+        ["scheduled", withoutRetryable, "available"],
+        ["retryable", withoutRetryable, "discarded"],
+      ],
+      name: "the key's holder is first",
+    },
+    {
+      jobs: [
+        ["retryable", withoutRetryable, "discarded"],
+        ["scheduled", withoutRetryable, "available"],
+      ],
+      name: "the key's holder is last",
+    },
+    {
+      jobs: [
+        ["retryable", withoutRetryable, "discarded"],
+        ["retryable", withoutRetryable, "discarded"],
+        ["scheduled", withoutRetryable, "scheduled"],
+      ],
+      max: 2,
+      name: "the key's holder is past the limit",
+    },
+    {
+      jobs: [
+        ["retryable", withoutRetryable, "discarded"],
+        ["retryable", withoutRetryable, "discarded"],
+        ["running", withoutRetryable, "running"],
+      ],
+      name: "the key's holder is running",
+    },
+    {
+      jobs: [
+        ["retryable", withoutRetryable, "available"],
+        ["retryable", withoutRetryable, "discarded"],
+        ["retryable", withoutRetryable, "discarded"],
+      ],
+      name: "nothing holds the key",
+    },
+  ])("schedules one job per unique key when $name", async ({ jobs, max }) => {
+    const now = Temporal.Instant.from("2026-08-30T12:00:00Z");
+    const ids: bigint[] = [];
+    for (const [index, [state, uniqueStates]] of jobs.entries()) {
+      const { rows } = await pool.query<{ id: string }>(
+        `INSERT INTO river_job (args, kind, max_attempts, scheduled_at, state, unique_key, unique_states)
+         VALUES ('{}', $1, 25, $2, $3, '\\x01', $4::text::bit(8))
+         RETURNING id`,
+        [
+          `${filePrefix}_schedule_one`,
+          now.subtract({ minutes: jobs.length - index }).toString(),
+          state,
+          uniqueStates,
+        ]
+      );
+      ids.push(BigInt(rows[0]!.id));
+    }
+
+    await driver.jobSchedule({ max: max ?? 100, now });
+
+    const scheduled = await Promise.all(ids.map((id) => driver.jobGet(id)));
+    expect(scheduled.map((job) => job!.state)).toEqual(
+      jobs.map(([, , expected]) => expected)
+    );
+    for (const job of scheduled) {
+      expect(job!.metadata["unique_key_conflict"]).toBe(
+        job!.state === "discarded" ? "scheduler_discarded" : undefined
+      );
+    }
+  });
+
   it("schedules, rescues, cleans, and introspects maintenance artifacts", async () => {
     const now = Temporal.Instant.from("2026-08-30T12:00:00Z");
     const uniqueKey = Uint8Array.from([9, 8, 7, 6, 5, 4]);
