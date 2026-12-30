@@ -164,6 +164,31 @@ class ProtocolTest {
     assertTrue(leadership.isEmpty());
   }
 
+  @Test
+  void aCancellationFromBeforeAnAttemptsClaimIsNotAppliedToIt() {
+    var context = context(42);
+    var claiming = new java.util.concurrent.atomic.AtomicBoolean(true);
+    // The first cancellation arrives before the job is claimed and the attempt is registered.
+    var active =
+        new HashMap<Long, WorkContext<?>>() {
+          @Override
+          public WorkContext<?> get(Object id) {
+            if (claiming.getAndSet(false)) context.claimed(System.nanoTime() + 1);
+            return context;
+          }
+        };
+    var pending = new HashMap<Long, Long>();
+    var dispatcher =
+        new Protocol.Dispatcher("observer", active, pending, ignored -> {}, ignored -> {});
+    String payload = Protocol.cancel(42, "default").payload();
+    dispatcher.dispatch(Protocol.TOPIC_CONTROL, payload);
+    assertNull(context.cancellation());
+    long claimed = System.nanoTime();
+    while (System.nanoTime() - claimed < 1_000) Thread.onSpinWait();
+    dispatcher.dispatch(Protocol.TOPIC_CONTROL, payload);
+    assertEquals(WorkContext.Cancellation.REMOTE, context.cancellation());
+  }
+
   private static WorkContext<String> context(long id) {
     return context(id, Json.object());
   }

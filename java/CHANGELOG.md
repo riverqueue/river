@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Workers no longer read every running job in the database twenty times a second to look for cancellation requests. Like River for Go, they check only the jobs they're working, every two seconds without notifications and once a minute as a fallback with them. Jobs can now also be cancelled while a graceful stop waits for them. [PR #1653](https://github.com/riverqueue/river/pull/1653).
+- Cancelling a waiting job and retrying it later no longer cancels the new attempt. Previously, workers kept the cancellation's notification indefinitely. On SQLite, this can still happen if the job is retried within milliseconds of its cancellation. [PR #1653](https://github.com/riverqueue/river/pull/1653).
+- Workers now notice within seconds when the connection that receives notifications was lost silently, and reconnect. [PR #1653](https://github.com/riverqueue/river/pull/1653).
+- Workers now receive notifications when the application's data source disables auto-commit by default. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 - Fixed a duplicate event when a job's earlier attempt finished after a later attempt had already finished. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The earlier attempt's result wasn't stored, but subscribers received the later attempt's event a second time.

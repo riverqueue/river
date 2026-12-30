@@ -4,7 +4,6 @@ import com.riverqueue.Client.Event;
 import com.riverqueue.Client.EventKind;
 import com.riverqueue.Workers.Handler;
 import com.riverqueue.Workers.Registration;
-import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -12,9 +11,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -29,6 +30,16 @@ import tools.jackson.databind.JsonNode;
  * jobs. Stopping this handle never stops a later run of the same client.
  */
 public final class RunHandle implements AutoCloseable {
+  private static final int CANCEL_POLL_BATCH_SIZE = 1000;
+  private static final Duration PENDING_CANCELLATION_RETENTION = Duration.ofMinutes(1);
+  // Like Go's queue and notification poll intervals.
+  private static final Duration CANCEL_POLL_INTERVAL = Duration.ofSeconds(2);
+  private static final Duration CANCEL_POLL_INTERVAL_LISTENING = Duration.ofMinutes(1);
+  private static final Duration LISTENER_STALLED_AFTER = Duration.ofSeconds(1);
+  private static final int QUEUE_EVENT_LIMIT = 1000;
+  private static final Protocol.QueueNotice NO_QUEUE_EVENT = new Protocol.QueueNotice("", "");
+  private static final Duration LISTENER_CHECK_INTERVAL = Duration.ofSeconds(5);
+  private static final Duration LISTENER_CHECK_TIMEOUT = Duration.ofSeconds(10);
   static final Duration QUEUE_RETENTION = Duration.ofDays(1);
 
   private final Map<Long, WorkContext<?>> active = new ConcurrentHashMap<>();
@@ -43,6 +54,7 @@ public final class RunHandle implements AutoCloseable {
           .atStartOfDay()
           .toInstant(java.time.ZoneOffset.UTC);
   private final Client.Builder config;
+  private final AtomicBoolean cancelPollDue = new AtomicBoolean();
   private final AtomicBoolean pendingCompletionWake = new AtomicBoolean();
   private final RetryPolicy defaultRetryPolicy = RetryPolicy.defaults();
   private final java.util.concurrent.BlockingQueue<Completion> completions =
@@ -63,8 +75,16 @@ public final class RunHandle implements AutoCloseable {
   private volatile LeadershipTerm leaderTerm;
   private Instant initializedTerm;
   private Instant resigningTerm;
+  private final AtomicBoolean resignRequested = new AtomicBoolean();
+  // Reading a queue and running subscribers can take long, which must not hold up the listener.
+  private final BlockingQueue<Protocol.QueueNotice> queueEvents =
+      new LinkedBlockingQueue<>(QUEUE_EVENT_LIMIT);
+  private volatile boolean listenerEnded;
   private long leaderEligibleAt = System.nanoTime();
-  private volatile Connection listener;
+  // When the listener last read notifications. It can stop for a while without failing, such as
+  // when an application's error handler or observer is slow.
+  private volatile long listenedAt = System.nanoTime() - LISTENER_STALLED_AFTER.toNanos();
+  private volatile long listeningSince = System.nanoTime();
   private final Map<String, QueueProducer> producers = new ConcurrentHashMap<>();
   private final PeriodicJobBundle periodic;
   private final AtomicBoolean periodicChanged = new AtomicBoolean();
@@ -160,7 +180,18 @@ public final class RunHandle implements AutoCloseable {
           producers.put(name, producer);
         });
     unsubscribeInsert = river.onInsertCommit(this::wakeQueue);
-    if (!config.pollOnly) executor.submit(this::listen);
+    if (!config.pollOnly) {
+      executor.submit(
+          () -> {
+            try {
+              listen();
+            } finally {
+              listenerEnded = true;
+              queueEvents.offer(NO_QUEUE_EVENT); // Wakes the publisher. If it's full, it's awake.
+            }
+          });
+      executor.submit(this::publishQueueEvents);
+    }
     executor.submit(this::completeBatches);
     executor.submit(this::supervise);
     executor.submit(this::pollCancellations);
@@ -417,33 +448,71 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
+  // Without notifications, polling is the only way to learn about cancellations. With them, it's a
+  // slower fallback for notifications lost while not listening. Like Go, keep polling while a
+  // graceful stop waits for active jobs.
   private void pollCancellations() {
-    while (running.get()) {
-      try {
-        river.transaction(
-            c -> {
-              try (var statement = Sql.prepare(c, Sql.query(river.database(), "cancel_requested"));
-                  var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                  var context = active.get(rows.getLong(1));
-                  if (context != null) context.requestCancellation(WorkContext.Cancellation.REMOTE);
-                }
-              }
-              return null;
-            });
-        long now = System.nanoTime();
-        pendingCancellation
-            .entrySet()
-            .removeIf(entry -> now - entry.getValue() > Duration.ofMinutes(1).toNanos());
-      } catch (Throwable error) {
-        report(error);
-      }
+    long lastPoll = System.nanoTime();
+    long lastFallback = lastPoll;
+    boolean failed = false;
+    while (running.get() || !producerExecutor.isTerminated() || !active.isEmpty()) {
       try {
         Thread.sleep(50);
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
         return;
       }
+      long now = System.nanoTime();
+      pendingCancellation
+          .entrySet()
+          .removeIf(entry -> now - entry.getValue() > PENDING_CANCELLATION_RETENTION.toNanos());
+      // The fallback keeps its own time, so that other polls that fail can't postpone it.
+      boolean fallback = now - lastFallback >= CANCEL_POLL_INTERVAL_LISTENING.toNanos();
+      // Listening stops as soon as the runtime does. A failed poll may have been the one that
+      // catches up after listening began, so it's repeated.
+      boolean frequent =
+          (failed || !(running.get() && now - listenedAt < LISTENER_STALLED_AFTER.toNanos()))
+              && now - lastPoll >= CANCEL_POLL_INTERVAL.toNanos();
+      if (!cancelPollDue.getAndSet(false) && !fallback && !frequent) continue;
+      if (fallback) lastFallback = now;
+      if (frequent) lastPoll = now;
+      try {
+        pollCancellationsOnce();
+        failed = false;
+      } catch (Throwable error) {
+        failed = true;
+        lastPoll = now;
+        report(new IllegalStateException("Polling for job cancellations failed", error));
+      }
+    }
+  }
+
+  private void pollCancellationsOnce() {
+    // Snapshot attempts rather than IDs. By the time the query returns, a job may have finished and
+    // been retried, with a new attempt running under the same ID that must not be cancelled.
+    var attempts = Map.copyOf(active);
+    var ids = List.copyOf(attempts.keySet());
+    for (int start = 0; start < ids.size(); start += CANCEL_POLL_BATCH_SIZE) {
+      var batch = ids.subList(start, Math.min(ids.size(), start + CANCEL_POLL_BATCH_SIZE));
+      var cancelled =
+          river.transaction(
+              c -> {
+                var result = new ArrayList<Long>();
+                try (var statement =
+                    Sql.prepareNamed(
+                        c,
+                        Sql.query(river.database(), "JobGetCancelRequested"),
+                        Sql.param("id", river.database().array("bigint", batch)))) {
+                  if (river.database().dialect() == Database.Dialect.POSTGRES)
+                    statement.setQueryTimeout(10);
+                  try (var rows = statement.executeQuery()) {
+                    while (rows.next()) result.add(rows.getLong(1));
+                  }
+                }
+                return result;
+              });
+      for (long id : cancelled)
+        attempts.get(id).requestCancellation(WorkContext.Cancellation.REMOTE);
     }
   }
 
@@ -523,54 +592,67 @@ public final class RunHandle implements AutoCloseable {
   }
 
   private void claim(String queue, int count) {
+    long started = System.nanoTime();
+    var finished = new java.util.concurrent.atomic.AtomicLong();
     List<Client.Decoded> jobs =
         workerTransaction(
-            c ->
-                river
-                    .pilot()
-                    .claim(
-                        c,
-                        river.driver(),
-                        new Pilot.Claim(
-                            id,
-                            queue,
-                            count,
-                            Instant.now(),
-                            java.util.Set.copyOf(config.handlers.keySet()),
-                            config.fetchOnlyKnownKinds),
-                        ignored -> {
-                          var result = new ArrayList<Client.Decoded>();
-                          try (var statement =
-                                  Sql.prepare(
-                                      c,
-                                      Sql.query(
-                                          river.database(),
-                                          config.fetchOnlyKnownKinds ? "claim_known" : "claim"),
-                                      config.fetchOnlyKnownKinds
-                                          ? new Object[] {
-                                            river.database().timestamp(Instant.now()),
-                                            id,
-                                            queue,
-                                            river.database().timestamp(Instant.now()),
-                                            Json.encode(config.handlers.keySet()),
-                                            count
-                                          }
-                                          : new Object[] {
-                                            river.database().timestamp(Instant.now()),
-                                            id,
-                                            queue,
-                                            river.database().timestamp(Instant.now()),
-                                            count
-                                          });
-                              var rows = statement.executeQuery()) {
-                            while (rows.next()) result.add(river.readPartial(rows));
-                          }
-                          return result;
-                        }));
-    for (var decoded : jobs) launch(decoded, config.handlers.get(decoded.job().kind()));
+            c -> {
+              var claimed =
+                  river
+                      .pilot()
+                      .claim(
+                          c,
+                          river.driver(),
+                          new Pilot.Claim(
+                              id,
+                              queue,
+                              count,
+                              Instant.now(),
+                              java.util.Set.copyOf(config.handlers.keySet()),
+                              config.fetchOnlyKnownKinds),
+                          ignored -> {
+                            var result = new ArrayList<Client.Decoded>();
+                            try (var statement =
+                                    Sql.prepare(
+                                        c,
+                                        Sql.query(
+                                            river.database(),
+                                            config.fetchOnlyKnownKinds ? "claim_known" : "claim"),
+                                        config.fetchOnlyKnownKinds
+                                            ? new Object[] {
+                                              river.database().timestamp(Instant.now()),
+                                              id,
+                                              queue,
+                                              river.database().timestamp(Instant.now()),
+                                              Json.encode(config.handlers.keySet()),
+                                              count
+                                            }
+                                            : new Object[] {
+                                              river.database().timestamp(Instant.now()),
+                                              id,
+                                              queue,
+                                              river.database().timestamp(Instant.now()),
+                                              count
+                                            });
+                                var rows = statement.executeQuery()) {
+                              while (rows.next()) result.add(river.readPartial(rows));
+                            }
+                            return result;
+                          });
+              finished.set(System.nanoTime());
+              return claimed;
+            });
+    var claim = new ClaimTimes(started, finished.get());
+    for (var decoded : jobs) launch(decoded, config.handlers.get(decoded.job().kind()), claim);
   }
 
-  private <A> void launch(Client.Decoded decoded, Registration<A> registration) {
+  /**
+   * When a claim began, and when it had selected its jobs but not committed. A cancellation of one
+   * of those jobs that isn't part of its row can only have been sent after that.
+   */
+  private record ClaimTimes(long started, long finished) {}
+
+  private <A> void launch(Client.Decoded decoded, Registration<A> registration, ClaimTimes claim) {
     var row = decoded.job();
     WorkContext<A> context;
     try {
@@ -584,6 +666,7 @@ public final class RunHandle implements AutoCloseable {
       launch(
           row,
           new WorkContext<>(river, row, false),
+          claim,
           () -> {
             throw e;
           });
@@ -592,6 +675,7 @@ public final class RunHandle implements AutoCloseable {
     launch(
         row,
         context,
+        claim,
         () -> {
           context.timeout = timeout(registration.handler(), context.job());
           workMiddleware(
@@ -616,13 +700,25 @@ public final class RunHandle implements AutoCloseable {
         });
   }
 
-  private void launch(Job<JsonNode> row, WorkContext<?> context, WorkContext.Step work) {
-    context.attach(this, null);
-    active.put(row.id(), context);
+  /** Applies a cancellation requested before a claimed job was registered. */
+  private void cancelIfRequested(Job<JsonNode> row, WorkContext<?> context, ClaimTimes claim) {
     if (row.metadata().has("cancel_attempted_at"))
       context.requestCancellation(WorkContext.Cancellation.REMOTE);
-    if (pendingCancellation.remove(row.id()) != null)
-      context.requestCancellation(WorkContext.Cancellation.REMOTE);
+    Long received = pendingCancellation.remove(row.id());
+    if (received != null) context.requestRemoteCancellation(received);
+    // The poll that follows a new connection may have run before this job was registered. If
+    // decoding took very long, a notification received since may have expired.
+    if (claim.started() - listeningSince < 0
+        || System.nanoTime() - claim.finished() > PENDING_CANCELLATION_RETENTION.toNanos())
+      cancelPollDue.set(true);
+  }
+
+  private void launch(
+      Job<JsonNode> row, WorkContext<?> context, ClaimTimes claim, WorkContext.Step work) {
+    context.attach(this, null);
+    context.claimed(claim.finished());
+    active.put(row.id(), context);
+    cancelIfRequested(row, context, claim);
     if (cancelOnStop) context.requestCancellation(WorkContext.Cancellation.SHUTDOWN);
     executor.submit(
         () -> {
@@ -684,22 +780,28 @@ public final class RunHandle implements AutoCloseable {
   <A> WorkContext.PeerClaims<A> claimPeers(
       WorkContext<?> parent, JobType<A> type, Client.Transaction<List<Client.Decoded>> operation) {
     parent.checkRuntimeCancellation();
+    long started = System.nanoTime();
+    var finished = new java.util.concurrent.atomic.AtomicLong();
     var rows =
         river.transaction(
             connection -> {
               var claimed = operation.run(connection);
+              finished.set(System.nanoTime());
               river.pilot().afterPeerClaim(connection, river.driver(), claimed);
               return claimed;
             });
+    var claim = new ClaimTimes(started, finished.get());
     // Register every committed claim before decoding so failures cannot orphan running peers.
     for (var decoded : rows) {
       var context = new WorkContext<>(river, decoded.job(), false);
       context.timeout = config.jobTimeout;
+      context.claimed(claim.finished());
       parent.peers.put(decoded.job().id(), new WorkContext.Peer(decoded.job(), context, null));
       activeThreads.put(decoded.job().id(), Thread.currentThread());
       active.put(decoded.job().id(), context);
       // Publish before checking the parent so a concurrent cancellation cannot miss both.
       context.attach(this, parent);
+      cancelIfRequested(decoded.job(), context, claim);
     }
     var contexts = new ArrayList<WorkContext<A>>();
     for (var decoded : rows) {
@@ -716,9 +818,11 @@ public final class RunHandle implements AutoCloseable {
         active.put(decoded.job().id(), context);
         contexts.add(context);
       } catch (Exception failure) {
-        // Cancellation still interrupts the shared batch thread rather than becoming a decode
-        // error.
-        if (provisional.isCancelled() || Thread.currentThread().isInterrupted()) throw failure;
+        // Interrupting the shared thread, for any of its peers, affects the whole batch rather than
+        // becoming a decode error. A cancellation of this peer alone doesn't.
+        if (parent.isCancelled()
+            || parent.peers.values().stream().anyMatch(peer -> peer.context().isForced())
+            || Thread.currentThread().isInterrupted()) throw failure;
         parent.peers.put(
             decoded.job().id(),
             new WorkContext.Peer(decoded.job(), provisional, provisional.finish(failure)));
@@ -943,7 +1047,8 @@ public final class RunHandle implements AutoCloseable {
     while (running.get()) {
       try (var connection = river.database().connection()) {
         if (!river.database().supportsNotifications(connection)) return;
-        listener = connection;
+        // LISTEN takes effect on commit, and an application's data source can disable auto-commit.
+        connection.setAutoCommit(true);
         String schema = river.database().schema();
         if (schema.isEmpty())
           try (var statement = connection.createStatement();
@@ -951,17 +1056,26 @@ public final class RunHandle implements AutoCloseable {
             rows.next();
             schema = rows.getString(1);
           }
-        for (String topic :
-            List.of(Protocol.TOPIC_INSERT, Protocol.TOPIC_CONTROL, Protocol.TOPIC_LEADERSHIP))
-          try (var statement = connection.createStatement()) {
-            statement.execute("LISTEN \"" + schema.replace("\"", "\"\"") + "." + topic + "\"");
-          }
-        wakeAll();
-        observe("listen_ready");
         var postgres = connection.unwrap(PGConnection.class);
         try {
+          for (String topic :
+              List.of(Protocol.TOPIC_INSERT, Protocol.TOPIC_CONTROL, Protocol.TOPIC_LEADERSHIP))
+            try (var statement = connection.createStatement()) {
+              statement.execute("LISTEN \"" + schema.replace("\"", "\"\"") + "." + topic + "\"");
+            }
+          listeningStarted();
+          long lastHeard = System.nanoTime();
           while (running.get()) {
             var notifications = postgres.getNotifications(25);
+            long now = System.nanoTime();
+            listenedAt = now;
+            if (notifications != null && notifications.length > 0) lastHeard = now;
+            else if (now - lastHeard >= LISTENER_CHECK_INTERVAL.toNanos()) {
+              // Waiting for notifications doesn't reveal a connection that was lost silently.
+              if (!connection.isValid((int) LISTENER_CHECK_TIMEOUT.toSeconds()))
+                throw new SQLException("The notification listener lost its connection", "08006");
+              lastHeard = now;
+            }
             if (notifications != null)
               for (var notification : notifications)
                 if (notification.getName().startsWith(schema + "."))
@@ -984,10 +1098,17 @@ public final class RunHandle implements AutoCloseable {
             return;
           }
         }
-      } finally {
-        listener = null;
       }
     }
+  }
+
+  private void listeningStarted() {
+    listeningSince = System.nanoTime();
+    listenedAt = listeningSince;
+    // Notifications sent before listening started, or while reconnecting, are lost.
+    cancelPollDue.set(true);
+    wakeAll();
+    observe("listen_ready");
   }
 
   private void deliver(String topic, String payload) {
@@ -1002,6 +1123,7 @@ public final class RunHandle implements AutoCloseable {
   private void listenSqlite() {
     long after = 0;
     boolean initialized = false;
+    boolean failed = false;
     while (running.get()) {
       try {
         if (!initialized) {
@@ -1018,8 +1140,7 @@ public final class RunHandle implements AutoCloseable {
           initialized = true;
           // The initial cursor skips earlier notifications, including inserts since the first
           // fetch. Poll again once listening starts, as the Postgres listener does.
-          wakeAll();
-          observe("listen_ready");
+          listeningStarted();
         }
         final long cursor = after;
         var messages =
@@ -1038,12 +1159,17 @@ public final class RunHandle implements AutoCloseable {
                   }
                   return result;
                 });
+        listenedAt = System.nanoTime();
+        // Notifications may have expired while they couldn't be read.
+        if (failed) cancelPollDue.set(true);
+        failed = false;
         // Release the read snapshot before a control message starts a write transaction.
         for (var message : messages) {
           after = message.id();
           deliver(message.topic(), message.payload());
         }
       } catch (Exception e) {
+        failed = true;
         report(e);
       }
       try {
@@ -1059,12 +1185,10 @@ public final class RunHandle implements AutoCloseable {
 
   private void leadershipNotification(Protocol.LeadershipNotice notice) {
     if (notice == Protocol.LeadershipNotice.REQUEST_RESIGN) {
-      try {
-        if (isLeader()) resign();
-      } finally {
-        leadershipWake.release();
-      }
-    } else leadershipWake.release();
+      // Resigning can wait for a lock, which must not hold up other notifications.
+      if (isLeader()) resignRequested.set(true);
+    }
+    leadershipWake.release();
   }
 
   private void queueNotification(Protocol.QueueNotice notice) {
@@ -1076,17 +1200,40 @@ public final class RunHandle implements AutoCloseable {
         if (queue.equals("*") || queue.equals(name)) {
           boolean changed =
               action.equals("pause") ? pausedQueues.add(name) : pausedQueues.remove(name);
-          if (!changed) continue;
-          try {
-            publish(
-                new Event(
-                    action.equals("pause") ? EventKind.QUEUE_PAUSED : EventKind.QUEUE_RESUMED,
-                    null,
-                    river.queues().get(name)));
-          } catch (RuntimeException error) {
-            report(error);
-          }
+          // The queue is paused or resumed in any case. Like Go, don't wait if too much is left.
+          if (changed && !queueEvents.offer(new Protocol.QueueNotice(name, action)))
+            report(
+                new RiverException(
+                    RiverException.Code.REJECTED,
+                    "Dropped the "
+                        + action
+                        + " event of queue "
+                        + name
+                        + ": too many are waiting"));
         }
+    }
+  }
+
+  /** Publishes the listener's queue events in order, and the remaining ones once it has ended. */
+  private void publishQueueEvents() {
+    while (true) {
+      try {
+        // A subscriber may leave its interruption behind. The listener's end wakes this task.
+        Thread.interrupted();
+        var notice = listenerEnded ? queueEvents.poll() : queueEvents.take();
+        if (notice == null) return;
+        if (notice == NO_QUEUE_EVENT) continue;
+        publish(
+            new Event(
+                notice.action().equals("pause") ? EventKind.QUEUE_PAUSED : EventKind.QUEUE_RESUMED,
+                null,
+                river.queues().get(notice.queue())));
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      } catch (RuntimeException error) {
+        report(error);
+      }
     }
   }
 
@@ -1114,7 +1261,7 @@ public final class RunHandle implements AutoCloseable {
   private void maintain() throws Exception {
     leadershipLock.lock();
     try {
-      if (resigningTerm != null) resign();
+      if (resigningTerm != null || resignRequested.getAndSet(false) && isLeader()) resign();
       if (System.nanoTime() - leaderEligibleAt < 0) return;
       long attemptStarted = System.nanoTime();
       Instant now = Instant.now();
