@@ -43,7 +43,10 @@ This repo holds the Go reference implementation and its ports (`java/`, `js/`, `
 - **One PR for all languages**: when adding a feature or fixing a bug in shared behavior, change Go and every affected port in the same PR. Splitting the work by language makes it hard to verify that the implementations still agree.
 - **Check every port, even when the report names one**: a bug found in one port often exists in the others, and in the Go reference. Confirm which implementations are affected before scoping the fix.
 - **Same tests everywhere**: give each affected implementation an equivalent test for the behavior, on every database it supports.
-- **Document intended differences**: an API should be idiomatic for its language, but observable behavior should match Go. Record any difference that remains in the port's differences doc (for example `java/DIFFERENCES.md`).
+- **Same queries everywhere**: a given operation should run essentially the same SQL in every port. Go's `riverdriver/*/internal/dbsqlc/*.sql` files are the reference for each database: the Postgres drivers in Java, JavaScript, Ruby, and Rust should run the same statements as Go's `riverpgxv5`, and the SQLite drivers the same as `riversqlite`. Differ only where it's essential: to work with a language's driver (such as placeholders or how arrays are passed), or because a database engine has different types, features, or ways to make a query fast. Personal style and convenience aren't reasons.
+- **Change queries together**: when you add or change a query, or how it's called (batch size, looping, transactions, or whose clock it uses), make the same change in every affected port in the same PR, for each database it applies to.
+- **Fix query differences instead of documenting them**: if a port's query differs from Go's, align it. Valid reasons to keep a difference are rare. When there is one, explain it in a code comment right where the query lives, not in a differences doc. Matching results aren't enough, because different queries can have different plans, locks, and failure modes.
+- **Document intended differences**: an API should be idiomatic for its language, but observable behavior should match Go. Fix other differences too. Only the few that have to stay belong in the port's differences doc (for example `java/DIFFERENCES.md`).
 
 ## Commit and PR Titles
 
