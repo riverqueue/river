@@ -5,11 +5,18 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Internal query catalog; runtime SQL lives beside the migration resources. */
 final class Sql {
+  // Comments and string literals are matched first so that parameter names inside them are ignored.
+  private static final Pattern PARAMETER =
+      Pattern.compile("--[^\\n]*|/\\*(?s:.*?)\\*/|'(?:[^']|'')*'|@([a-z_]+)");
+
   private static final Map<Database.Dialect, Map<String, String>> QUERIES =
       Map.of(
           Database.Dialect.POSTGRES,
@@ -30,6 +37,38 @@ final class Sql {
       throw e;
     }
   }
+
+  /**
+   * Prepares a query whose parameters are named {@code @like_this}, as in Go's queries. JDBC only
+   * has positional parameters, so a name used more than once is bound at each of its positions.
+   * Parameters the query doesn't use are ignored, because the dialects' versions of a query can
+   * need different ones.
+   */
+  static PreparedStatement prepareNamed(Connection connection, String sql, Param... params)
+      throws SQLException {
+    var values = new HashMap<String, Object>();
+    for (var param : params) values.put(param.name(), param.value());
+    var positional = new ArrayList<Object>();
+    String text =
+        PARAMETER
+            .matcher(sql)
+            .replaceAll(
+                match -> {
+                  String name = match.group(1);
+                  if (name == null) return Matcher.quoteReplacement(match.group());
+                  if (!values.containsKey(name))
+                    throw new IllegalArgumentException("Missing query parameter: " + name);
+                  positional.add(values.get(name));
+                  return "?";
+                });
+    return prepare(connection, text, positional.toArray());
+  }
+
+  static Param param(String name, Object value) {
+    return new Param(name, value);
+  }
+
+  record Param(String name, Object value) {}
 
   static String query(Database database, String name) {
     String query = QUERIES.get(database.dialect()).get(name);

@@ -51,8 +51,9 @@
   time-zone database, which must agree with Go's for identical results. When a
   zone skips an entire calendar date, Java advances past it instead of
   reproducing Go's nonterminating date loop.
-- SQL is kept in dialect-specific resource catalogs. The Go sqlc driver seam is
-  not part of the Java API.
+- SQL is kept in dialect-specific resource catalogs. Queries with CamelCase names
+  copy the Go sqlc query of the same name, apart from the parameter syntax and
+  the returned columns. The Go sqlc driver seam is not part of the Java API.
 - Transactional checkpoints require the job to still be running with the same
   `attempt` and `attempted_at`. Go updates by job ID alone. Java rejects a stale
   attempt's checkpoint to prevent it from changing a replacement attempt.

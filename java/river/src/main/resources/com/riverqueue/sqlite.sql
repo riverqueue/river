@@ -1,3 +1,9 @@
+-- Queries with CamelCase names are copies of Go's queries in
+-- riverdriver/riversqlite/internal/dbsqlc. Change them together: only the
+-- `{schema}` and `@parameter` markers and the returned columns may differ.
+-- Queries with snake_case names have no equivalent in Go, or haven't been
+-- aligned with it yet.
+
 -- name: columns
 id, CASE WHEN typeof(args)='text' AND NOT json_valid(args) THEN args ELSE json(args) END AS args, attempt, attempted_at, CASE WHEN typeof(attempted_by)='text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE json(attempted_by) END AS attempted_by,
 created_at, CASE WHEN typeof(errors)='text' AND NOT json_valid(errors) THEN errors ELSE json(errors) END AS errors, finalized_at, kind, max_attempts,
@@ -127,24 +133,72 @@ queue IN (SELECT value FROM json_each(?))
 -- name: filter_states
 state IN (SELECT value FROM json_each(?))
 
--- name: queue_pause
-UPDATE {schema}river_queue SET updated_at=CASE WHEN paused_at IS NULL THEN ? ELSE updated_at END,
-paused_at=coalesce(paused_at, CURRENT_TIMESTAMP) WHERE (?='*' OR name=?)
--- name: queue_resume
-UPDATE {schema}river_queue SET updated_at=CASE WHEN paused_at IS NOT NULL THEN ? ELSE updated_at END,
-paused_at=NULL WHERE (?='*' OR name=?)
--- name: queue_heartbeat
-INSERT INTO {schema}river_queue (name,created_at,updated_at) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET updated_at=excluded.updated_at
--- name: leader_get
-SELECT leader_id,elected_at FROM {schema}river_leader WHERE name='default'
--- name: leader_elect
-INSERT INTO {schema}river_leader (leader_id,elected_at,expires_at) VALUES (?,?,?) ON CONFLICT(name) DO NOTHING RETURNING elected_at
--- name: leader_expire
-DELETE FROM {schema}river_leader WHERE expires_at < ?
--- name: leader_renew
-UPDATE {schema}river_leader SET expires_at=? WHERE leader_id=? AND elected_at=? AND expires_at >= ?
--- name: leader_resign
-DELETE FROM {schema}river_leader WHERE leader_id=? AND elected_at=?
+-- name: QueuePause
+UPDATE {schema}river_queue
+SET
+    paused_at = CASE WHEN paused_at IS NULL THEN coalesce(cast(@now AS text), datetime('now', 'subsec')) ELSE paused_at END,
+    updated_at = CASE WHEN paused_at IS NULL THEN coalesce(cast(@now AS text), datetime('now', 'subsec')) ELSE updated_at END
+WHERE CASE WHEN cast(@name AS text) = '*' THEN true ELSE name = @name END
+
+-- name: QueueResume
+UPDATE {schema}river_queue
+SET
+    paused_at = NULL,
+    updated_at = CASE WHEN paused_at IS NOT NULL THEN coalesce(cast(@now AS text), datetime('now', 'subsec')) ELSE updated_at END
+WHERE CASE WHEN cast(@name AS text) = '*' THEN true ELSE name = @name END
+
+-- name: QueueCreateOrSetUpdatedAt
+INSERT INTO {schema}river_queue (
+    created_at,
+    metadata,
+    name,
+    paused_at,
+    updated_at
+) VALUES (
+    coalesce(cast(@now AS text), datetime('now', 'subsec')),
+    jsonb(@metadata),
+    @name,
+    cast(@paused_at AS text),
+    coalesce(cast(@updated_at AS text), cast(@now AS text), datetime('now', 'subsec'))
+) ON CONFLICT (name) DO UPDATE
+SET
+    updated_at = EXCLUDED.updated_at
+RETURNING *
+
+-- name: LeaderAttemptElect
+INSERT INTO {schema}river_leader (
+    leader_id,
+    elected_at,
+    expires_at
+) VALUES (
+    @leader_id,
+    coalesce(cast(@now AS text), datetime('now', 'subsec')),
+    datetime(coalesce(cast(@now AS text), datetime('now', 'subsec')), 'subsec', cast(@ttl as text))
+)
+ON CONFLICT (name)
+    DO NOTHING
+RETURNING *
+
+-- name: LeaderAttemptReelect
+UPDATE {schema}river_leader
+SET expires_at = datetime(coalesce(cast(@now AS text), datetime('now', 'subsec')), 'subsec', cast(@ttl as text))
+WHERE
+    unixepoch(elected_at, 'subsec') = unixepoch(cast(@elected_at AS text), 'subsec')
+    AND expires_at >= coalesce(cast(@now AS text), datetime('now', 'subsec'))
+    AND leader_id = @leader_id
+RETURNING *
+
+-- name: LeaderDeleteExpired
+DELETE FROM {schema}river_leader
+WHERE expires_at < coalesce(cast(@now AS text), datetime('now', 'subsec'))
+
+-- name: LeaderResign
+DELETE
+FROM {schema}river_leader
+WHERE
+    unixepoch(elected_at, 'subsec') = unixepoch(cast(@elected_at AS text), 'subsec')
+    AND leader_id = @leader_id
+
 -- name: schedule
 UPDATE {schema}river_job SET state='available' WHERE state IN ('scheduled','retryable') AND scheduled_at<=? RETURNING queue
 -- name: notifications
@@ -154,8 +208,12 @@ SELECT id,topic,payload FROM {schema}river_notification WHERE id>? ORDER BY id
 SELECT name,created_at,CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata,paused_at,updated_at FROM {schema}river_queue WHERE name=?
 -- name: queue_list
 SELECT name,created_at,CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata,paused_at,updated_at FROM {schema}river_queue ORDER BY name LIMIT ?
--- name: queue_update
-UPDATE {schema}river_queue SET metadata=jsonb(?),updated_at=? WHERE name=?
+-- name: QueueUpdate
+UPDATE {schema}river_queue
+SET
+    metadata = CASE WHEN cast(@metadata_do_update AS boolean) THEN jsonb(@metadata) ELSE metadata END,
+    updated_at = datetime('now', 'subsec')
+WHERE name = @name
 RETURNING name,created_at,CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata,paused_at,updated_at
 
 -- name: claim
