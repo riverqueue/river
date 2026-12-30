@@ -114,19 +114,20 @@ async fn schedule_batch_postgres(
     // `job_updates` is `MATERIALIZED` because Postgres would otherwise repeat the
     // `EXISTS` lookup for each use of `conflict_discarded`.
     //
-    // A job holding its key's unique slot conflicts with every other job in the
-    // batch that has the same key. `unique_key_count` makes those count as
-    // conflicts for the job itself too.
+    // Only the first job for each key can be made available. If one of them
+    // already holds the key's unique slot, `jobs_with_rownum` puts it first,
+    // since the slot isn't free for any other.
     let sql = format!(
         "WITH jobs_to_schedule AS (\
-            SELECT id, unique_key, unique_states, priority, scheduled_at FROM {table} \
+            SELECT id, state, unique_key, unique_states, priority, scheduled_at FROM {table} \
             WHERE state IN ('retryable', 'scheduled') AND priority >= 0 AND queue IS NOT NULL \
               AND scheduled_at <= $2 \
             ORDER BY priority, scheduled_at, id LIMIT $1 FOR UPDATE\
          ), jobs_with_rownum AS (\
             SELECT *, CASE WHEN unique_key IS NOT NULL AND unique_states IS NOT NULL THEN \
-                row_number() OVER (PARTITION BY unique_key ORDER BY priority, scheduled_at, id) END AS row_num, \
-                count(*) OVER (PARTITION BY unique_key) AS unique_key_count \
+                row_number() OVER (PARTITION BY unique_key \
+                  ORDER BY coalesce({state_function}(unique_states, state), false) DESC, \
+                    priority, scheduled_at, id) END AS row_num \
             FROM jobs_to_schedule\
          ), job_updates AS MATERIALIZED (\
             SELECT candidate.id + 0 AS id, \
@@ -136,7 +137,7 @@ async fn schedule_batch_postgres(
                 ELSE EXISTS (\
                     SELECT 1 FROM {table} AS job \
                     WHERE job.unique_key = candidate.unique_key \
-                      AND (job.id != candidate.id OR candidate.unique_key_count > 1) \
+                      AND job.id != candidate.id \
                       AND job.unique_key IS NOT NULL AND job.unique_states IS NOT NULL \
                       AND {state_function}(job.unique_states, job.state)\
                 ) \
@@ -293,6 +294,82 @@ async fn schedule_batch_sqlite(
     Ok(count)
 }
 
+/// Jobs sharing unique keys, in the order they're scheduled. Each is its state,
+/// its unique states, its expected state after scheduling, and its unique key.
+#[cfg(all(
+    test,
+    any(feature = "sqlite", all(feature = "postgres", river_postgres_tests))
+))]
+pub(super) type SharedKeyJobs = &'static [(&'static str, i32, &'static str, u8)];
+
+/// When several due jobs share a unique key, exactly one is made available unless
+/// a job outside the batch holds the key's unique slot. If one of the due jobs
+/// holds it, that's the one that's kept.
+#[cfg(all(
+    test,
+    any(feature = "sqlite", all(feature = "postgres", river_postgres_tests))
+))]
+pub(super) fn shared_key_cases() -> Vec<SharedKeyJobs> {
+    const WITH_RETRYABLE: i32 = 0b1111_0001;
+    const WITHOUT_RETRYABLE: i32 = 0b1101_0001;
+    vec![
+        // Unique states differ.
+        &[
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("retryable", WITH_RETRYABLE, "available", 1),
+        ],
+        // The key's holder is between others.
+        &[
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+        ],
+        // The key's holder is first.
+        &[
+            ("scheduled", WITHOUT_RETRYABLE, "available", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+        ],
+        // The key's holder is last.
+        &[
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 1),
+        ],
+        // The key's holder is running.
+        &[
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("running", WITHOUT_RETRYABLE, "running", 1),
+        ],
+        // Nothing holds the key.
+        &[
+            ("retryable", WITHOUT_RETRYABLE, "available", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+        ],
+        // Two keys have duplicates.
+        &[
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 1),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 2),
+            ("scheduled", WITHOUT_RETRYABLE, "available", 1),
+            ("retryable", WITHOUT_RETRYABLE, "discarded", 2),
+        ],
+    ]
+}
+
+/// Each job's expected state and `unique_key_conflict` metadata after scheduling.
+#[cfg(all(
+    test,
+    any(feature = "sqlite", all(feature = "postgres", river_postgres_tests))
+))]
+pub(super) fn expected_shared_key_jobs(jobs: SharedKeyJobs) -> Vec<(String, Option<String>)> {
+    jobs.iter()
+        .map(|(_, _, expected, _)| {
+            let conflict = (*expected == "discarded").then(|| "scheduler_discarded".to_owned());
+            ((*expected).to_owned(), conflict)
+        })
+        .collect()
+}
+
 #[cfg(all(test, feature = "sqlite"))]
 mod sqlite_tests {
     use std::{sync::Arc, time::Duration};
@@ -331,6 +408,55 @@ mod sqlite_tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scheduler_keeps_one_job_per_unique_key() {
+        for jobs in super::shared_key_cases() {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            SqliteMigrator::new(pool.clone())
+                .migrate_up()
+                .await
+                .unwrap();
+            let client = Client::builder(pool.clone()).build().unwrap();
+            let context = ServiceContext {
+                breakers: Arc::new(Breakers::new(BatchSizes::default())),
+                cancel: CancellationToken::new(),
+                inner: Arc::clone(&client.inner),
+            };
+            for (minutes_ago, (state, unique_states, _, unique_key)) in
+                (1..=jobs.len()).rev().zip(jobs)
+            {
+                sqlx::query(
+                    "INSERT INTO river_job (args, kind, max_attempts, metadata, scheduled_at, state, unique_key, unique_states) \
+                     VALUES (jsonb('{}'), 'scheduler_unique', 25, jsonb('{}'), ?, ?, ?, ?)",
+                )
+                .bind(sqlite_time(
+                    Timestamp::now()
+                        - jiff::SignedDuration::from_mins(i64::try_from(minutes_ago).unwrap()),
+                ))
+                .bind(state)
+                .bind(vec![*unique_key; 32])
+                .bind(unique_states)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            super::run_once(&context).await.unwrap();
+
+            let scheduled: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT state, metadata ->> 'unique_key_conflict' FROM river_job ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(scheduled, super::expected_shared_key_jobs(jobs), "{jobs:?}");
+        }
     }
 
     /// Like Go, the scheduler notifies through the client's insert

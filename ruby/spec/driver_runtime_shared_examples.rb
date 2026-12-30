@@ -102,6 +102,91 @@ RSpec.shared_examples "scheduler unique conflicts" do
     client.insert(DriverRuntimeArgs.new(value), insert_opts: River::InsertOpts.new(state: River::JOB_STATE_AVAILABLE, **options)).job
   end
 
+  # When several due jobs share a unique key, exactly one is made available
+  # unless a job outside the batch holds the key's unique slot. If one of the due
+  # jobs holds it, that's the one that's kept. Each job is its state, the unique
+  # states it was inserted with, its expected state after scheduling, and the
+  # argument its unique key comes from if it isn't the default.
+  without_retryable = %w[available pending running scheduled]
+  with_retryable = %w[available pending retryable running scheduled]
+  {
+    "nothing holds the key" => {
+      jobs: [
+        ["retryable", without_retryable, "available"],
+        ["retryable", without_retryable, "discarded"],
+        ["retryable", without_retryable, "discarded"]
+      ]
+    },
+    "the key's holder is between others" => {
+      jobs: [
+        ["retryable", without_retryable, "discarded"],
+        ["scheduled", without_retryable, "available"],
+        ["retryable", without_retryable, "discarded"]
+      ]
+    },
+    "the key's holder is first" => {
+      jobs: [
+        ["scheduled", without_retryable, "available"],
+        ["retryable", without_retryable, "discarded"]
+      ]
+    },
+    "the key's holder is last" => {
+      jobs: [
+        ["retryable", without_retryable, "discarded"],
+        ["scheduled", without_retryable, "available"]
+      ]
+    },
+    "the key's holder is past the limit" => {
+      jobs: [
+        ["retryable", without_retryable, "discarded"],
+        ["retryable", without_retryable, "discarded"],
+        ["scheduled", without_retryable, "scheduled"]
+      ],
+      max: 2
+    },
+    "the key's holder is running" => {
+      jobs: [
+        ["retryable", without_retryable, "discarded"],
+        ["retryable", without_retryable, "discarded"],
+        ["running", without_retryable, "running"]
+      ]
+    },
+    "two keys have duplicates" => {
+      jobs: [
+        ["retryable", without_retryable, "discarded"],
+        ["scheduled", without_retryable, "available", 2],
+        ["scheduled", without_retryable, "available"],
+        ["retryable", without_retryable, "discarded", 2]
+      ]
+    },
+    "unique states differ" => {
+      jobs: [
+        ["retryable", without_retryable, "discarded"],
+        ["retryable", with_retryable, "available"]
+      ]
+    }
+  }.each do |name, test_case|
+    it "schedules one job per unique key when #{name}" do
+      jobs = test_case.fetch(:jobs)
+      # Insert jobs that don't hold the key first, since inserting one after its
+      # holder would be skipped as a duplicate.
+      ids = jobs.each_with_index.sort_by { |(state, unique_states, _), _| unique_states.include?(state) ? 1 : 0 }.to_h do |(state, unique_states, _, key), index|
+        job = insert_scheduler_job(key || 1, scheduled_at: now - 60 * (jobs.length - index),
+          unique_opts: River::UniqueOpts.new(by_args: true, by_state: unique_states))
+        client.job_update(job.id, state: state)
+        [index, job.id]
+      end
+
+      driver.job_schedule(max: test_case.fetch(:max, 100), now: now)
+
+      scheduled = jobs.each_index.map { |index| driver.job_get_by_id(ids.fetch(index)) }
+      expect(scheduled.map(&:state)).to eq(jobs.map { |job| job.fetch(2) })
+      expect(scheduled.map { |job| job.metadata["unique_key_conflict"] }).to eq(
+        scheduled.map { |job| "scheduler_discarded" if job.state == "discarded" }
+      )
+    end
+  end
+
   # Covers both kinds of scheduler conflict in one pass: a job that conflicts
   # with an existing row, and two due jobs that share a unique key. Each
   # example already runs in a caller's transaction, so the pass must reuse it.
