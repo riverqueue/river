@@ -66,17 +66,7 @@ class ProtocolStorageTest {
     var keys = fixture.required("metadata_keys");
     String rescueKey = keys.required("rescue_count").asString();
     var maintained = new CompletableFuture<Void>();
-    var client =
-        client()
-            .withPilot(
-                new Pilot() {
-                  @Override
-                  public boolean clean(Client client, Instant now) {
-                    // Maintenance calls clean only after rescue has committed.
-                    maintained.complete(null);
-                    return true;
-                  }
-                });
+    var client = client();
     var inserted =
         client
             .insert(TYPE, "rescue", InsertOptions.builder().metadata(Map.of(rescueKey, 2)).build())
@@ -117,6 +107,10 @@ class ProtocolStorageTest {
             client.toBuilder()
                 .queue("default", 1)
                 .pollOnly(true)
+                .observe(
+                    event -> {
+                      if (event.equals("rescue_check")) maintained.complete(null);
+                    })
                 .errorHandler(errors::add)
                 .retryPolicy(
                     job -> {

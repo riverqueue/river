@@ -77,7 +77,6 @@ class RescueTest {
       var expected =
           switch (mode) {
             case "disabled" -> Duration.ofNanos(-1);
-            case "error", "throw" -> Duration.ZERO;
             case "override" -> Duration.ofMinutes(2);
             default -> Duration.ofMinutes(5);
           };
@@ -108,12 +107,6 @@ class RescueTest {
                     }
                     return job.args();
                   }
-
-                  @Override
-                  public boolean clean(Client client, Instant now) {
-                    maintained.complete(null);
-                    return true;
-                  }
                 });
     var job = client.insert(TYPE, "stuck").job();
     client.transaction(
@@ -136,6 +129,10 @@ class RescueTest {
             .pollOnly(true)
             .serviceInterval(Duration.ofHours(1))
             .stopTimeout(Duration.ofSeconds(5))
+            .observe(
+                event -> {
+                  if (event.equals("rescue_check")) maintained.complete(null);
+                })
             .errorHandler(errors::add)
             .retryPolicy(
                 ignored -> {
@@ -203,16 +200,7 @@ class RescueTest {
   void rescueHonorsWorkerTimeouts(boolean defaultDisabled) throws Exception {
     var maintained = new CompletableFuture<Void>();
     var errors = new LinkedBlockingQueue<Throwable>();
-    var client =
-        new Client(databases.open(directory.resolve("river.db")))
-            .withPilot(
-                new Pilot() {
-                  @Override
-                  public boolean clean(Client client, Instant now) {
-                    maintained.complete(null);
-                    return true;
-                  }
-                });
+    var client = new Client(databases.open(directory.resolve("river.db")));
     var jobs = new java.util.LinkedHashMap<String, Long>();
     for (var args :
         List.of("cancelled", "default", "disabled", "error", "invalid", "long", "short", "zero")) {
@@ -252,6 +240,10 @@ class RescueTest {
             .jobTimeout(Duration.ofNanos(defaultDisabled ? -1 : 1))
             .rescueAfter(Duration.ofHours(1))
             .stopTimeout(Duration.ofSeconds(5))
+            .observe(
+                event -> {
+                  if (event.equals("rescue_check")) maintained.complete(null);
+                })
             .errorHandler(errors::add)
             .worker(
                 TYPE,
@@ -281,7 +273,8 @@ class RescueTest {
         var expected =
             switch (entry.getKey()) {
               case "cancelled" -> Job.State.CANCELLED;
-              case "default", "zero" -> defaultDisabled ? Job.State.RUNNING : Job.State.DISCARDED;
+              case "default", "error", "invalid", "zero" ->
+                  defaultDisabled ? Job.State.RUNNING : Job.State.DISCARDED;
               case "disabled", "long" -> Job.State.RUNNING;
               default -> Job.State.DISCARDED;
             };
@@ -302,16 +295,7 @@ class RescueTest {
     var maintained = new CompletableFuture<Void>();
     var failNotification = new AtomicBoolean(mode.equals("peer_notification_retry"));
     var failClaim = new AtomicBoolean(mode.equals("peer_claim_retry"));
-    var client =
-        new Client(failingNotifications(database, maintained, failNotification))
-            .withPilot(
-                new Pilot() {
-                  @Override
-                  public boolean clean(Client client, Instant now) {
-                    maintained.complete(null);
-                    return true;
-                  }
-                });
+    var client = new Client(failingNotifications(database, maintained, failNotification));
     var inserted = client.insert(TYPE, "abandoned").job();
     client.transaction(
         connection -> {
@@ -376,6 +360,10 @@ class RescueTest {
               .serviceInterval(Duration.ofHours(1))
               .stopTimeout(Duration.ofSeconds(5))
               .retryPolicy(job -> Duration.ofSeconds(1))
+              .observe(
+                  event -> {
+                    if (event.equals("rescue_check")) maintained.complete(null);
+                  })
               .errorHandler(errors::add)
               .worker(TYPE, context -> worked.complete(context.job()))
               .build()

@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -160,16 +161,29 @@ public final class Database {
 
   /**
    * Formats a list parameter the way each dialect's queries expect it: a native array of the given
-   * element type on Postgres, or a JSON array on SQLite.
+   * element type on Postgres, or a JSON array on SQLite. Values may include nulls and instants.
    */
   Object array(String type, Collection<?> values) {
+    var elements =
+        values.stream()
+            .map(value -> value instanceof Instant instant ? timestamp(instant) : value)
+            .toArray();
     return dialect == Dialect.POSTGRES
-        ? new Sql.PostgresArray(type, values.toArray())
-        : Json.encode(values);
+        ? new Sql.PostgresArray(type, elements)
+        : Json.encode(elements);
   }
 
-  /** Formats a leadership TTL the way each dialect's election queries expect it. */
-  Object ttl(Duration value) {
+  /**
+   * Cancels a statement that runs longer than the timeout, or never if it's null. SQLite has no
+   * equivalent: its driver would change how long the connection waits for locks instead.
+   */
+  void limit(Statement statement, Duration timeout) throws SQLException {
+    if (timeout != null && dialect == Dialect.POSTGRES)
+      statement.setQueryTimeout((int) timeout.toSeconds());
+  }
+
+  /** Formats a duration the way each dialect's queries expect it. */
+  Object interval(Duration value) {
     double seconds = value.toNanos() / 1e9;
     return dialect == Dialect.POSTGRES
         ? seconds

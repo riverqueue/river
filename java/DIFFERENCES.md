@@ -47,9 +47,17 @@
 - Short rescued retries become `available` with their retry timestamp and notify
   the queue once due. This avoids waiting for Java's combined maintenance cadence
   when `serviceInterval` is long; Go rescues into `retryable` for its scheduler.
+- A client never rescues a job that it is still working itself, even when the job
+  has been running for longer than `rescueAfter`. Go leaves this to its timeouts.
 - Java's `serviceInterval` controls elections, maintenance, and queue heartbeats.
   It must be shorter than the one-day queue retention period; Go reports queue
   heartbeats separately, every ten minutes by default.
+- On SQLite, maintenance queries other than reindexing have no time limit because its
+  JDBC driver would change lock waits instead.
+- A cleanup run only deletes jobs and SQLite notifications that had expired when it
+  started. Go moves that time forward with each batch.
+- Repeated timeouts of either rescue query make rescue batches smaller. In Go, only
+  those of the query that finds stuck jobs do.
 - Cron schedules follow Go's DST gap/overlap choices. Java uses the JVM's
   time-zone database, which must agree with Go's for identical results. When a
   zone skips an entire calendar date, Java advances past it instead of

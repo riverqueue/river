@@ -121,7 +121,14 @@ class SchedulingTest {
             .stopTimeout(Duration.ofSeconds(5))
             .errorHandler(errors::add)
             .worker(TYPE, context -> worked.add(context.args()));
-    var first = builder.observe(checks::add).build().start();
+    var first =
+        builder
+            .observe(
+                event -> {
+                  if (event.equals("leadership_check")) checks.add(event);
+                })
+            .build()
+            .start();
     try {
       assertEquals("leadership_check", checks.poll(5, TimeUnit.SECONDS));
       assertTrue(first.isLeader());

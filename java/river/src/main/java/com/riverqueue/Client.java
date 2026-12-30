@@ -266,6 +266,7 @@ public final class Client {
     boolean pollOnly;
     final Map<String, Integer> queues = new java.util.LinkedHashMap<>();
     Duration reindexInterval;
+    Duration reindexTimeout = Duration.ofMinutes(1);
     List<String> reindexNames =
         List.of(
             "river_job_args_index",
@@ -297,6 +298,7 @@ public final class Client {
       completedRetention = source.completedRetention;
       discardedRetention = source.discardedRetention;
       reindexInterval = source.reindexInterval;
+      reindexTimeout = source.reindexTimeout;
       reindexNames = source.reindexNames;
       cancelOnError = source.cancelOnError;
       fetchOnlyKnownKinds = source.fetchOnlyKnownKinds;
@@ -468,6 +470,17 @@ public final class Client {
     public Builder reindex(List<String> names, Duration interval) {
       reindexNames = List.copyOf(names);
       reindexInterval = interval == null ? null : positive(interval, "reindex interval");
+      return this;
+    }
+
+    /**
+     * Sets how long rebuilding one index may take, or null for no limit. Postgres rounds it up to
+     * whole seconds. Defaults to one minute. If a rebuild that timed out left an unfinished index
+     * behind, later runs skip that index with a warning until the unfinished one is dropped. Raise
+     * this if a large index can't be rebuilt in time.
+     */
+    public Builder reindexTimeout(Duration value) {
+      reindexTimeout = value == null ? null : positive(value, "reindexTimeout");
       return this;
     }
 
@@ -660,15 +673,36 @@ public final class Client {
       List<String> excluded,
       List<String> included) {
     if (limit < 1) throw new IllegalArgumentException("Cleaner limit must be positive");
+    return deleteBefore(connection, before, before, before, limit, excluded, included, null);
+  }
+
+  /** Deletes a batch of finalized jobs. A null horizon keeps that state's jobs. */
+  int deleteBefore(
+      Connection connection,
+      Instant cancelled,
+      Instant completed,
+      Instant discarded,
+      int limit,
+      List<String> excluded,
+      List<String> included,
+      Duration timeout) {
     try (var statement =
-        Sql.prepare(
+        Sql.prepareNamed(
             connection,
-            Sql.query(database, "delete_finalized"),
-            database.timestamp(before),
-            Json.encode(excluded),
-            included == null,
-            Json.encode(included == null ? List.of() : included),
-            limit)) {
+            Sql.query(database, "JobDeleteBefore"),
+            Sql.param("cancelled_do_delete", cancelled != null),
+            Sql.param("cancelled_finalized_at_horizon", database.timestamp(cancelled)),
+            Sql.param("completed_do_delete", completed != null),
+            Sql.param("completed_finalized_at_horizon", database.timestamp(completed)),
+            Sql.param("discarded_do_delete", discarded != null),
+            Sql.param("discarded_finalized_at_horizon", database.timestamp(discarded)),
+            Sql.param("max", limit),
+            Sql.param("queues_excluded", database.array("text", excluded)),
+            Sql.param("queues_excluded_empty", excluded.isEmpty()),
+            Sql.param(
+                "queues_included", included == null ? null : database.array("text", included)),
+            Sql.param("queues_included_filter", included != null))) {
+      database.limit(statement, timeout);
       return statement.executeUpdate();
     } catch (SQLException e) {
       throw databaseError("Delete finalized jobs", e);
@@ -1080,10 +1114,16 @@ public final class Client {
     return decoded.job();
   }
 
-  public record Decoded(Job<JsonNode> job, RuntimeException failure) {}
+  /** A job, and why some of its columns couldn't be decoded, if any. */
+  public record Decoded(Job<JsonNode> job, RuntimeException failure, boolean argsDecoded) {
+    public Decoded(Job<JsonNode> job, RuntimeException failure) {
+      this(job, failure, failure == null);
+    }
+  }
 
   Decoded readPartial(ResultSet rows) throws SQLException {
     var failures = new ArrayList<String>();
+    boolean argsDecoded = true;
     var columns = new java.util.HashMap<String, JsonNode>();
     for (String column : List.of("args", "attempted_by", "errors", "metadata", "tags")) {
       String raw;
@@ -1099,15 +1139,18 @@ public final class Client {
         }
       } else raw = rows.getString(column);
       try {
-        columns.put(
-            column,
+        var value =
             Json.parse(
                 raw == null
                     ? (column.equals("metadata") || column.equals("args") ? "{}" : "[]")
-                    : raw));
+                    : raw);
+        // The parser accepts empty text, which isn't JSON.
+        if (value.isMissingNode()) throw new IllegalArgumentException("empty JSON text");
+        columns.put(column, value);
       } catch (RuntimeException error) {
         failures.add(column + ": " + error.getMessage());
         columns.put(column, Json.object());
+        if (column.equals("args")) argsDecoded = false;
       }
     }
     var errors = new ArrayList<Job.AttemptError>();
@@ -1124,41 +1167,65 @@ public final class Client {
               at, error.path("attempt").asInt(0), message, errorText(error.path("trace"))));
     }
     String bits = rows.getString("unique_states");
-    int mask =
-        bits == null
-            ? 0
-            : Integer.parseInt(bits, database.dialect() == Database.Dialect.POSTGRES ? 2 : 10);
+    int mask = 0;
+    if (bits != null)
+      try {
+        // SQLite can store any value here.
+        int value =
+            Integer.parseInt(bits, database.dialect() == Database.Dialect.POSTGRES ? 2 : 10);
+        if (value < 0 || value > 255) throw new NumberFormatException("Out of range: " + bits);
+        mask = value;
+      } catch (NumberFormatException error) {
+        failures.add("unique_states: " + error.getMessage());
+      }
+    int uniqueStates = mask;
     byte[] key = rows.getBytes("unique_key");
     var job =
         new Job<>(
             rows.getLong("id"),
             columns.get("args"),
             rows.getInt("attempt"),
-            Database.instant(rows.getString("attempted_at")),
+            instant(rows, "attempted_at", failures),
             strings(columns.get("attempted_by")),
-            Database.instant(rows.getString("created_at")),
+            instant(rows, "created_at", failures),
             errors,
-            Database.instant(rows.getString("finalized_at")),
+            instant(rows, "finalized_at", failures),
             rows.getString("kind"),
             rows.getInt("max_attempts"),
             columns.get("metadata"),
             rows.getInt("priority"),
             rows.getString("queue"),
-            Database.instant(rows.getString("scheduled_at")),
+            instant(rows, "scheduled_at", failures),
             Job.State.of(rows.getString("state")),
             strings(columns.get("tags")),
             key == null ? null : HexFormat.of().formatHex(key),
             bits == null
                 ? null
                 : Arrays.stream(Job.State.values())
-                    .filter(state -> (mask & state.bit()) != 0)
+                    .filter(state -> (uniqueStates & state.bit()) != 0)
                     .toList());
     return new Decoded(
         job,
         failures.isEmpty()
             ? null
             : new IllegalArgumentException(
-                "job row couldn't be decoded: " + String.join("; ", failures)));
+                "job row couldn't be decoded: " + String.join("; ", failures)),
+        argsDecoded);
+  }
+
+  private static Instant instant(ResultSet rows, String column, List<String> failures)
+      throws SQLException {
+    String value = rows.getString(column);
+    try {
+      return Database.instant(value);
+    } catch (RuntimeException error) {
+      // SQLite can store any value here.
+      failures.add(column + ": " + error.getMessage());
+      // Like a missing time in Go. A null would fail when the job's outcome is stored.
+      return column.equals("created_at") || column.equals("scheduled_at")
+          ? Instant.parse("0001-01-01T00:00:00Z")
+          : null;
+    }
   }
 
   private static String errorText(JsonNode value) {
