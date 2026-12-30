@@ -9,6 +9,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -20,6 +21,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.util.RawValue;
 
 /**
  * Transactional job storage. Connection overloads use the caller's transaction and never commit or
@@ -562,9 +564,13 @@ public final class Client {
    * be compared with each other.
    */
   Object queryTime() {
+    return queryTime(clock.instant());
+  }
+
+  private Object queryTime(Instant now) {
     return clock.withZone(java.time.ZoneOffset.UTC).equals(Clock.systemUTC())
         ? null
-        : database.timestamp(clock.instant());
+        : database.timestamp(now);
   }
 
   Pilot pilot() {
@@ -642,19 +648,22 @@ public final class Client {
               original.scheduledAt(),
               original.tags(),
               Unique.none());
+      var submission = type.submission(original.args(), options);
       return atomic(
           connection,
-          c ->
-              insertMiddleware(
-                      c,
-                      List.of(type.submission(original.args(), options)),
-                      0,
-                      () -> {
-                        insertBegin(c, type, original.args(), options);
-                        return List.of(
-                            insertOne(c, type, original.args(), options, original, null));
-                      })
-                  .getFirst());
+          c -> {
+            String args = encode(submission).args();
+            return insertMiddleware(
+                    c,
+                    List.of(submission),
+                    0,
+                    () -> {
+                      insertBegin(c, type, original.args(), options);
+                      return insertRows(
+                          c, List.of(prepareInsert(c, type, args, options, original, null, null)));
+                    })
+                .getFirst();
+          });
     }
   }
 
@@ -732,19 +741,55 @@ public final class Client {
       A args,
       InsertOptions options,
       Instant scheduledDefault) {
+    var submission = type.submission(args, options);
     return atomic(
         connection,
         c -> {
+          var encoded = encode(submission);
           return insertMiddleware(
                   c,
-                  List.of(type.submission(args, options)),
+                  List.of(submission),
                   0,
                   () -> {
                     insertBegin(c, type, args, options);
-                    return List.of(insertOne(c, type, args, options, null, scheduledDefault));
+                    return insertRows(
+                        c,
+                        List.of(
+                            prepareInsert(
+                                c,
+                                type,
+                                encoded.args(),
+                                options,
+                                null,
+                                scheduledDefault,
+                                encoded.time())));
                   })
               .getFirst();
         });
+  }
+
+  /**
+   * @param args the job's arguments, encoded as JSON
+   * @param time when they were encoded, which selects the period of a unique job
+   */
+  private record EncodedJob(String args, Instant time) {}
+
+  /**
+   * Encodes a job's arguments and rejects an invalid job, before middleware and hooks can have an
+   * effect. Encoding arguments again could give another result, so callers have to keep this one.
+   */
+  private <A> EncodedJob encode(Submission<A> submission) {
+    var type = submission.type();
+    var options = submission.options().resolve(type.defaults());
+    validate(options);
+    String args = Json.encodeArgs(submission.args());
+    // Encoding can take a while, so read the clock afterwards, as Go does.
+    Instant now = clock.instant();
+    if (options.unique().enabled())
+      options
+          .unique()
+          .key(type.kind(), args, type.uniqueFields(), now, options.queue(), options.scheduledAt());
+    return new EncodedJob(args, now);
   }
 
   private void insertBegin(
@@ -760,14 +805,19 @@ public final class Client {
       int index,
       java.util.concurrent.Callable<List<Job.InsertResult>> next)
       throws Exception {
-    return index == insertMiddleware.size()
-        ? next.call()
-        : insertMiddleware
-            .get(index)
-            .insertMany(
-                connection,
-                submissions,
-                () -> insertMiddleware(connection, submissions, index + 1, next));
+    if (index < insertMiddleware.size())
+      return insertMiddleware
+          .get(index)
+          .insertMany(
+              connection,
+              submissions,
+              () -> insertMiddleware(connection, submissions, index + 1, next));
+    try {
+      return next.call();
+    } catch (Exception error) {
+      // Middleware sees the same exceptions as callers.
+      throw propagate(error);
+    }
   }
 
   /** Inserts jobs of one kind atomically, inheriting the job type's defaults. */
@@ -804,165 +854,231 @@ public final class Client {
     return insertBatch(connection, List.copyOf(submissions));
   }
 
-  private <A> Job.InsertResult insertWithHooks(
-      Connection connection, JobType<A> type, A args, InsertOptions options) {
-    try {
-      insertBegin(connection, type, args, options);
-    } catch (Exception error) {
-      throw propagate(error);
-    }
-    return insertOne(connection, type, args, options);
-  }
-
-  private <A> Job.InsertResult insertSubmission(Connection connection, Submission<A> value) {
-    return insertWithHooks(connection, value.type(), value.args(), value.options());
-  }
-
   private List<Job.InsertResult> insertBatch(
       Connection connection, List<Submission<?>> submissions) {
     if (submissions.isEmpty()) throw new IllegalArgumentException("Cannot insert an empty batch");
     return atomic(
         connection,
-        c ->
-            insertMiddleware(
-                c,
-                submissions,
-                0,
-                () -> {
-                  var results = new ArrayList<Job.InsertResult>();
-                  var keys = new java.util.HashSet<String>();
-                  for (var submission : submissions) {
-                    var result = insertSubmission(c, submission);
-                    if (result.job().uniqueKey() != null && !keys.add(result.job().uniqueKey()))
-                      throw new RiverException(
-                          RiverException.Code.REJECTED, "Batch repeats a unique key");
-                    results.add(result);
-                  }
-                  return List.copyOf(results);
-                }));
+        c -> {
+          var encoded = new ArrayList<EncodedJob>(submissions.size());
+          for (var submission : submissions) encoded.add(encode(submission));
+          return insertMiddleware(
+              c,
+              submissions,
+              0,
+              () -> {
+                for (var submission : submissions)
+                  insertBegin(c, submission.type(), submission.args(), submission.options());
+                var rows = new ArrayList<InsertRow>();
+                for (int i = 0; i < encoded.size(); i++) {
+                  var submission = submissions.get(i);
+                  rows.add(
+                      prepareInsert(
+                          c,
+                          submission.type(),
+                          encoded.get(i).args(),
+                          submission.options(),
+                          null,
+                          null,
+                          encoded.get(i).time()));
+                }
+                return insertRows(c, rows);
+              });
+        });
   }
 
-  private <A> Job.InsertResult insertOne(
-      Connection connection, JobType<A> type, A args, InsertOptions options) {
-    return insertOne(connection, type, args, options, null, null);
-  }
+  /** A validated job ready to insert. Null times select the database's current time. */
+  private record InsertRow(
+      String args,
+      Object createdAt,
+      String kind,
+      InsertOptions options,
+      Object scheduledAt,
+      Job.State state,
+      String uniqueKey,
+      int uniqueStates) {}
 
-  private <A> Job.InsertResult insertOne(
+  /**
+   * Prepares a job for insertion.
+   *
+   * @param args the job's arguments, encoded as JSON
+   * @param original the job to insert again with its dates and unique key, or null for a new job
+   * @param now when insertion began; hooks that ran since must not move a new job to a later period
+   */
+  private InsertRow prepareInsert(
       Connection connection,
-      JobType<A> type,
-      A args,
+      JobType<?> type,
+      String args,
       InsertOptions options,
       Job<JsonNode> original,
-      Instant scheduledDefault) {
+      Instant scheduledDefault,
+      Instant now)
+      throws Exception {
     var resolved = options.resolve(type.defaults());
     validate(resolved);
-    String encodedArgs = Json.encodeArgs(args);
-    try {
-      var prepared =
-          pilot.prepare(connection, driver(), new Pilot.Insert(type, encodedArgs, resolved));
-      encodedArgs = prepared.args();
-      resolved = prepared.options();
-      validate(resolved);
-    } catch (Exception error) {
-      throw propagate(error);
-    }
-    Instant now = clock.instant();
-    Instant scheduled =
-        resolved.scheduledAt() != null
-            ? resolved.scheduledAt()
-            : scheduledDefault != null ? scheduledDefault : now;
-    String state =
-        original != null
-            ? "available"
-            : resolved.pending()
-                ? "pending"
-                : resolved.scheduledAt() != null ? "scheduled" : "available";
-    String key =
-        original != null
-            ? original.uniqueKey()
-            : resolved
-                .unique()
-                .key(
-                    type.kind(),
-                    encodedArgs,
-                    type.uniqueFields(),
-                    now,
-                    resolved.queue(),
-                    resolved.scheduledAt());
-    int stateMask =
-        original == null || original.uniqueStates() == null
-            ? resolved.unique().stateMask()
-            : original.uniqueStates().stream().mapToInt(Job.State::bit).reduce(0, (a, b) -> a | b);
-    boolean postgres = database.dialect() == Database.Dialect.POSTGRES;
-    try {
-      if (!postgres && key != null && (stateMask & Job.State.of(state).bit()) != 0) {
-        try (var statement = Sql.prepare(connection, Sql.query(database, "writer_lock"))) {
-          statement.executeUpdate();
-        }
-        try (var statement =
-                Sql.prepare(
-                    connection, Sql.query(database, "unique_get"), HexFormat.of().parseHex(key));
-            var rows = statement.executeQuery()) {
-          if (rows.next()) return new Job.InsertResult(read(rows), true);
-        }
-      }
-      Object tags =
-          postgres
-              ? connection.createArrayOf("text", resolved.tags().toArray())
-              : Json.encode(resolved.tags());
-      Object mask =
-          key == null
-              ? null
-              : postgres
-                  ? String.format("%8s", Integer.toBinaryString(stateMask)).replace(' ', '0')
-                  : stateMask;
-      var metadata = resolved.metadata().deepCopy();
-      boolean nonce = database.usesUniqueNonce(connection);
-      if (nonce)
-        ((tools.jackson.databind.node.ObjectNode) metadata)
-            .put(
-                Protocol.METADATA_UNIQUE_NONCE,
-                java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16));
-      Object[] params = {
-        encodedArgs,
-        database.timestamp(original == null ? now : original.createdAt()),
+    var prepared = pilot.prepare(connection, driver(), new Pilot.Insert(type, args, resolved));
+    resolved = prepared.options();
+    validate(resolved);
+    Instant scheduled = resolved.scheduledAt() != null ? resolved.scheduledAt() : scheduledDefault;
+    if (original != null)
+      return new InsertRow(
+          prepared.args(),
+          database.timestamp(original.createdAt()),
+          type.kind(),
+          resolved,
+          database.timestamp(scheduled),
+          Job.State.AVAILABLE,
+          original.uniqueKey(),
+          original.uniqueStates() == null
+              ? resolved.unique().stateMask()
+              : original.uniqueStates().stream()
+                  .mapToInt(Job.State::bit)
+                  .reduce(0, (a, b) -> a | b));
+    return new InsertRow(
+        prepared.args(),
+        queryTime(now),
         type.kind(),
-        resolved.maxAttempts(),
-        Json.encode(metadata),
-        resolved.priority(),
-        resolved.queue(),
-        database.timestamp(scheduled),
-        state,
-        tags,
-        key == null ? null : HexFormat.of().parseHex(key),
-        mask
-      };
-      String insertSql = Sql.query(database, "insert");
-      if (postgres)
-        insertSql =
-            insertSql.replace(
-                "{duplicate}",
-                Sql.query(database, nonce ? "insert_duplicate_nonce" : "insert_duplicate_xmax"));
-      try (var statement = Sql.prepare(connection, insertSql, params);
-          var rows = statement.executeQuery()) {
-        if (!rows.next())
-          throw new RiverException(RiverException.Code.REJECTED, "Insertion returned no row");
-        var job = read(rows);
-        boolean duplicate =
-            nonce
-                ? !job.metadata()
-                    .path(Protocol.METADATA_UNIQUE_NONCE)
-                    .equals(metadata.path(Protocol.METADATA_UNIQUE_NONCE))
-                : rows.getBoolean("duplicate");
-        if (!duplicate) pilot.afterInsert(connection, driver(), job);
-        if (!duplicate && job.state() == Job.State.AVAILABLE) notifyInsert(connection, job.queue());
-        return new Job.InsertResult(job, duplicate);
-      } finally {
-        if (tags instanceof java.sql.Array array) array.free();
+        resolved,
+        scheduled == null ? queryTime(now) : database.timestamp(scheduled),
+        resolved.pending()
+            ? Job.State.PENDING
+            : resolved.scheduledAt() != null ? Job.State.SCHEDULED : Job.State.AVAILABLE,
+        resolved
+            .unique()
+            .key(
+                type.kind(),
+                prepared.args(),
+                type.uniqueFields(),
+                now,
+                resolved.queue(),
+                resolved.scheduledAt()),
+        resolved.unique().stateMask());
+  }
+
+  /** Inserts jobs with one statement and returns their results in the same order. */
+  private List<Job.InsertResult> insertRows(Connection connection, List<InsertRow> rows)
+      throws Exception {
+    var keys = new java.util.HashSet<String>();
+    for (var row : rows)
+      // Postgres rejects a statement that affects a unique row twice. SQLite would return the first
+      // job again, as if both had been inserted.
+      if (row.uniqueKey() != null && !keys.add(row.uniqueKey()))
+        throw new RiverException(RiverException.Code.REJECTED, "Batch repeats a unique key");
+    boolean postgres = database.dialect() == Database.Dialect.POSTGRES;
+    // Where Postgres' xmax can't tell inserted rows from existing ones, a random value in the
+    // metadata does. Each row has its own, like in Go's SQLite driver.
+    boolean usesNonce = database.usesUniqueNonce(connection);
+    var nonces = new java.util.HashSet<String>();
+    var metadata = new ArrayList<String>(rows.size());
+    for (var row : rows) {
+      var value = row.options().metadata();
+      if (usesNonce) {
+        String nonce = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        nonces.add(nonce);
+        value =
+            ((tools.jackson.databind.node.ObjectNode) value.deepCopy())
+                .put(Protocol.METADATA_UNIQUE_NONCE, nonce);
       }
-    } catch (Exception e) {
-      throw propagate(e);
+      metadata.add(Json.encode(value));
     }
+    var results = new ArrayList<Job.InsertResult>(rows.size());
+    try (var statement =
+            postgres
+                ? prepareInsertPostgres(connection, rows, metadata, usesNonce)
+                : prepareInsertSqlite(connection, rows, metadata);
+        var returned = statement.executeQuery()) {
+      while (returned.next()) {
+        var job = read(returned);
+        boolean duplicate =
+            usesNonce
+                ? !nonces.contains(job.metadata().path(Protocol.METADATA_UNIQUE_NONCE).asString(""))
+                : returned.getBoolean("duplicate");
+        results.add(new Job.InsertResult(job, duplicate));
+      }
+    }
+    if (results.size() != rows.size())
+      throw new RiverException(
+          RiverException.Code.REJECTED,
+          "Insertion returned " + results.size() + " rows for " + rows.size() + " jobs");
+    var queues = new java.util.LinkedHashSet<String>();
+    for (var result : results) {
+      if (result.uniqueSkippedAsDuplicate()) continue;
+      pilot.afterInsert(connection, driver(), result.job());
+      if (result.job().state() == Job.State.AVAILABLE) queues.add(result.job().queue());
+    }
+    notifyInsert(connection, queues);
+    return List.copyOf(results);
+  }
+
+  private java.sql.PreparedStatement prepareInsertPostgres(
+      Connection connection, List<InsertRow> rows, List<String> metadata, boolean usesNonce)
+      throws SQLException {
+    return Sql.prepareNamed(
+        connection,
+        // Go also detects duplicates with xmax, except on Postgres 18, where it uses the equivalent
+        // RETURNING OLD.
+        Sql.query(database, "JobInsertFastMany")
+            .replace(
+                "{duplicate}",
+                Sql.query(
+                    database, usesNonce ? "insert_duplicate_nonce" : "insert_duplicate_xmax")),
+        insertArray("args", "text", rows, InsertRow::args),
+        insertArray("created_at", "timestamptz", rows, InsertRow::createdAt),
+        insertArray("id", "bigint", rows, row -> null),
+        insertArray("kind", "text", rows, InsertRow::kind),
+        insertArray("max_attempts", "smallint", rows, row -> row.options().maxAttempts()),
+        Sql.param("metadata", database.array("text", metadata)),
+        insertArray("priority", "smallint", rows, row -> row.options().priority()),
+        insertArray("queue", "text", rows, row -> row.options().queue()),
+        insertArray("scheduled_at", "timestamptz", rows, InsertRow::scheduledAt),
+        insertArray("state", "text", rows, row -> row.state().value()),
+        insertArray("tags", "text", rows, row -> String.join(",", row.options().tags())),
+        insertArray(
+            "unique_key",
+            "bytea",
+            rows,
+            row -> row.uniqueKey() == null ? null : "\\x" + row.uniqueKey()),
+        insertArray(
+            "unique_states",
+            "integer",
+            rows,
+            row -> row.uniqueKey() == null ? null : row.uniqueStates()));
+  }
+
+  private Sql.Param insertArray(
+      String name,
+      String type,
+      List<InsertRow> rows,
+      java.util.function.Function<InsertRow, Object> value) {
+    var values = new ArrayList<Object>(rows.size());
+    for (var row : rows) values.add(value.apply(row));
+    return Sql.param(name, database.array(type, values));
+  }
+
+  private java.sql.PreparedStatement prepareInsertSqlite(
+      Connection connection, List<InsertRow> rows, List<String> metadata) throws SQLException {
+    var jobs = new ArrayList<Map<String, Object>>(rows.size());
+    for (int i = 0; i < rows.size(); i++) {
+      var row = rows.get(i);
+      var job = new java.util.HashMap<String, Object>();
+      // JSON columns are already encoded. Pass them as they are, like Go, so that arguments of any
+      // type and the exact digits of numbers are kept.
+      job.put("args", new RawValue(row.args()));
+      job.put("created_at", row.createdAt());
+      job.put("kind", row.kind());
+      job.put("max_attempts", row.options().maxAttempts());
+      job.put("metadata", new RawValue(metadata.get(i)));
+      job.put("priority", row.options().priority());
+      job.put("queue", row.options().queue());
+      job.put("scheduled_at", row.scheduledAt());
+      job.put("state", row.state().value());
+      job.put("tags", row.options().tags());
+      job.put("unique_key", row.uniqueKey() == null ? "" : row.uniqueKey());
+      job.put("unique_states", row.uniqueKey() == null ? 0 : row.uniqueStates());
+      jobs.add(job);
+    }
+    return Sql.prepareNamed(
+        connection, Sql.query(database, "JobInsertFastMany"), Sql.param("jobs", Json.encode(jobs)));
   }
 
   /** Requests that the current leader resign after this transaction commits. */
@@ -985,18 +1101,39 @@ public final class Client {
   }
 
   void notify(Connection connection, String topic, String payload) throws SQLException {
-    notify(connection, topic, payload, "*");
+    notify(connection, topic, List.of(payload), Set.of("*"));
   }
 
-  private void notify(Connection connection, String topic, String payload, String queue)
+  private void notify(
+      Connection connection, String topic, List<String> payloads, Collection<String> queues)
       throws SQLException {
     var commit = ownedCommit.get();
     if (commit != null
         && commit.connection == connection
         && topic.equals(Protocol.TOPIC_INSERT)
-        && !insertListeners.isEmpty()) commit.inserted.add(queue);
+        && !insertListeners.isEmpty()) commit.inserted.addAll(queues);
     if (!database.supportsNotifications(connection)) return;
-    try (var statement = Sql.prepare(connection, Sql.query(database, "notify"), topic, payload)) {
+    boolean postgres = database.dialect() == Database.Dialect.POSTGRES;
+    try (var statement =
+        postgres
+            ? Sql.prepareNamed(
+                connection,
+                Sql.query(database, "PGNotifyMany"),
+                Sql.param("payload", database.array("text", payloads)),
+                Sql.param("schema", database.schemaParam()),
+                Sql.param("topic", topic))
+            : Sql.prepareNamed(
+                connection,
+                Sql.query(database, "NotificationInsertMany"),
+                Sql.param(
+                    "notifications",
+                    Json.encode(
+                        payloads.stream()
+                            .map(payload -> Map.of("payload", payload, "topic", topic))
+                            .toList())))) {
+      // Postgres sends each notification as its row is fetched. Fetch them all, even if the
+      // application's connections fetch rows in smaller batches by default.
+      statement.setFetchSize(0);
       statement.execute();
     }
   }
@@ -1006,8 +1143,14 @@ public final class Client {
   }
 
   void notifyInsert(Connection connection, String queue) throws SQLException {
-    var notice = Protocol.insert(queue);
-    notify(connection, notice.topic(), notice.payload(), queue);
+    notifyInsert(connection, Set.of(queue));
+  }
+
+  /** Wakes the workers of each queue with one statement. */
+  void notifyInsert(Connection connection, Collection<String> queues) throws SQLException {
+    if (queues.isEmpty()) return;
+    var payloads = queues.stream().map(queue -> Protocol.insert(queue).payload()).toList();
+    notify(connection, Protocol.TOPIC_INSERT, payloads, queues);
   }
 
   private void reset() {
