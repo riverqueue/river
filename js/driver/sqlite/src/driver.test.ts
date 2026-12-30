@@ -1539,6 +1539,27 @@ describe("SqliteDriver", () => {
     );
   });
 
+  test("cleans expired queues whose metadata can't be decoded alongside others", async () => {
+    const { database, driver } = await setup();
+    const horizon = Temporal.Instant.from("2026-08-30T12:00:00Z");
+    const insert = database.prepare(
+      `INSERT INTO river_queue (name, metadata, updated_at)
+       VALUES (?, jsonb(?), '2026-08-30 11:00:00.000')`
+    );
+    insert.run("a", "{}");
+    insert.run("b", "[1,2]");
+    insert.run("c", "{}");
+    const leader = (await driver.maintenanceLeaderAcquire(
+      "leader",
+      Temporal.Now.instant(),
+      60_000,
+      null
+    ))!;
+
+    expect(await driver.maintenanceCleanQueues(leader, horizon, 100)).toBe(3);
+    expect(database.prepare("SELECT name FROM river_queue").all()).toEqual([]);
+  });
+
   test("cleans finalized jobs except in excluded queues", async () => {
     const { database, driver } = await setup();
     const now = Temporal.Now.instant();
@@ -1878,6 +1899,110 @@ describe("SqliteDriver", () => {
       );
     }
   });
+
+  test.each([
+    { column: "args", decoded: {}, value: "[1,2]" },
+    { column: "errors", decoded: [], value: '{"not":"an array"}' },
+    { column: "metadata", decoded: {}, value: "[1,2]" },
+  ] as const)(
+    "schedules jobs whose $column can't be decoded alongside others",
+    async ({ column, decoded, value }) => {
+      const { database, driver } = await setup();
+      const now = Temporal.Now.instant();
+      const uniqueKey = new Uint8Array(32).fill(7);
+      const insertDue = async (
+        secondsAgo: number,
+        unique: Pick<
+          Parameters<typeof driver.jobInsert>[0],
+          "uniqueKey" | "uniqueStates"
+        > = {}
+      ): Promise<bigint> => {
+        const { job } = await driver.jobInsert({
+          args: { value: 1 },
+          kind: "schedule_undecodable",
+          scheduledAt: now.subtract({ seconds: secondsAgo }),
+          state: "scheduled",
+          ...unique,
+        });
+        return job.id;
+      };
+      const setUndecodable = database.prepare(
+        `UPDATE river_job SET ${column} = jsonb(?) WHERE id = ?`
+      );
+      const selectRow = database.prepare(
+        `SELECT state, json(${column}) AS value FROM river_job WHERE id = ?`
+      );
+      const readRow = (id: bigint) => ({ ...selectRow.get(id) });
+
+      const firstID = await insertDue(4);
+      const undecodableID = await insertDue(3);
+      // Conflicts with a job that holds its key, so it's discarded instead.
+      const conflictingID = await insertDue(2, {
+        uniqueKey,
+        uniqueStates: ["available"],
+      });
+      const lastID = await insertDue(1);
+      await driver.jobInsert({
+        args: {},
+        kind: "schedule_undecodable",
+        uniqueKey,
+        uniqueStates: ["available"],
+      });
+      setUndecodable.run(value, undecodableID);
+      setUndecodable.run(value, conflictingID);
+
+      const scheduled = await driver.jobSchedule({ now });
+
+      expect(
+        scheduled.map(({ conflictDiscarded, job }) => [
+          job.id,
+          job.state,
+          conflictDiscarded,
+        ])
+      ).toEqual([
+        [firstID, "available", false],
+        [undecodableID, "available", false],
+        [conflictingID, "discarded", true],
+        [lastID, "available", false],
+      ]);
+      // The field that can't be decoded is empty, while the others are set.
+      expect(scheduled[1]!.job).toEqual({
+        ...scheduled[0]!.job,
+        createdAt: scheduled[1]!.job.createdAt,
+        id: undecodableID,
+        // Has a nonce that's unique to each insert.
+        metadata: scheduled[1]!.job.metadata,
+        scheduledAt: scheduled[0]!.job.scheduledAt.add({ seconds: 1 }),
+        [column]: decoded,
+      });
+      // The stored value is left as it was.
+      expect(readRow(undecodableID)).toEqual({ state: "available", value });
+
+      // The leader's scheduler commits its passes too, including later ones.
+      const leader = (await driver.maintenanceLeaderAcquire(
+        "leader",
+        now,
+        60_000,
+        null
+      ))!;
+      for (let pass = 0; pass < 2; pass++) {
+        const laterIDs = [await insertDue(2), await insertDue(1)];
+        setUndecodable.run(value, laterIDs[0]!);
+        expect(
+          await driver.maintenanceSchedule(leader, {
+            allowInsertNotifications: allowEveryQueue,
+            limit: 100,
+            notificationHorizon: now,
+            now,
+            scheduledAtHorizon: now,
+          })
+        ).toBe(2);
+        for (const id of laterIDs) {
+          expect(readRow(id)).toMatchObject({ state: "available" });
+        }
+      }
+    }
+  );
 
   test("schedules unique jobs and runs bounded rescue and cleaners", async () => {
     const { database, driver } = await setup();

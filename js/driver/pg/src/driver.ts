@@ -445,14 +445,14 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
   }
 
   /**
-   * Delete stale queue rows in stable name order.
+   * Delete stale queue rows, returning the deleted names in order.
    *
    * @internal
    */
   queueDeleteExpired(
     params: { max: number; updatedAtHorizon: Temporal.Instant },
     options?: PgOperationOptions
-  ): Promise<readonly PgQueueRow[]> {
+  ): Promise<readonly string[]> {
     return queueSql.queueDeleteExpired(this.#db, params, options);
   }
 
