@@ -602,7 +602,7 @@ public final class RunHandle implements AutoCloseable {
         // doesn't fetch too early and then wait for its next periodic poll.
         river.transaction(
             connection -> {
-              for (String queue : notifyQueues) river.notifyInsert(connection, queue);
+              river.notifyInsert(connection, notifyQueues);
               return null;
             });
       } catch (RuntimeException error) {

@@ -69,6 +69,14 @@
   being on the same `attempt` and `attempted_at`. Go compares only the attempt,
   so a rescued attempt can still save its progress until the job is claimed
   again.
+- Inserted jobs get their creation time, and their default scheduled time, from
+  the database's clock, unless the application configures its own. As in Go, a job
+  that's unique by period still belongs to the period given by the client's clock,
+  unless its options set a scheduled time.
+- Inserting jobs only notifies the queues of jobs that were inserted. Go also
+  notifies the queues of jobs that were skipped as duplicates. Java notifies each
+  queue once per insert call, and doesn't limit how often consecutive calls do. Go
+  skips a notification soon after its client sent another one for the same queue.
 - Java checks that a queue isn't paused in the same statement that claims its
   jobs. Go relies on its producers learning about the pause.
 - SQLite follows Go's JSONB storage and millisecond timestamp representation;
