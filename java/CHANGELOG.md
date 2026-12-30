@@ -12,9 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Rebuilding an index now times out after a minute by default, like River for Go. Previously, it timed out after five minutes. Use the new `Client.Builder.reindexTimeout` to raise or remove the limit if you have indexes that take longer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- If a transaction that calls `WorkContext.checkpoint` rolls back, a retry may now repeat steps that finished since the last stored checkpoint, like River for Go. Previously, their progress was restored. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 
 ### Fixed
 
+- Workers now claim jobs and measure job timeouts independently of the client's clock, like River for Go. Previously, a client whose clock was ahead started scheduled jobs early, and one whose clock was behind started them late. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- One job whose result the database rejects, such as for a null character in its output on Postgres, no longer prevents other jobs that finish at the same time from completing. After three tries, the result is dropped and reported to the error handler, and the job is left to be rescued. Previously, its worker tried again forever. A client that's stopping also gives up on a result that keeps timing out, such as because another transaction has locked the job's row. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- `client.jobs().complete` now fails if another attempt of the job has started, like River for Go. Previously, it returned the job without completing it, so the caller could commit its other writes anyway. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- Changing the cursor passed to a resumable step in place no longer stores it when the step fails. Use `cursor` or `checkpoint` to store progress. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- On Postgres, finished jobs are now completed with one statement per batch instead of one per job, like River for Go. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - The leader now deletes expired jobs, queues, and SQLite notifications in batches until none are left, like River for Go. Previously, it deleted at most 1,000 jobs per `serviceInterval`, so busy installations could fall behind and keep expired jobs indefinitely. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Workers on SQLite now rebuild the indexes configured with `Client.Builder.reindex`, like River for Go. Previously, the setting had no effect there. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Cleaning, rescuing, and reindexing no longer delay scheduled and periodic jobs while they run. [PR #1655](https://github.com/riverqueue/river/pull/1655).

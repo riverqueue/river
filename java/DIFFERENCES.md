@@ -69,6 +69,8 @@
   being on the same `attempt` and `attempted_at`. Go compares only the attempt,
   so a rescued attempt can still save its progress until the job is claimed
   again.
+- Java checks that a queue isn't paused in the same statement that claims its
+  jobs. Go relies on its producers learning about the pause.
 - SQLite follows Go's JSONB storage and millisecond timestamp representation;
   Postgres uses microsecond timestamps. These are shared storage contracts,
   not configurable Java serialization choices.

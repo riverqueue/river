@@ -1,6 +1,7 @@
 -- Queries with CamelCase names are copies of Go's queries in
 -- riverdriver/riversqlite/internal/dbsqlc. Change them together: only the
 -- `{schema}` and `@parameter` markers and the returned columns may differ.
+-- Additions that only Java needs are marked and explained in DIFFERENCES.md.
 -- Queries with snake_case names have no equivalent in Go, or haven't been
 -- aligned with it yet.
 --
@@ -13,8 +14,40 @@ created_at, CASE WHEN typeof(errors)='text' AND NOT json_valid(errors) THEN erro
 CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata, priority, queue, scheduled_at, state, CASE WHEN typeof(tags)='text' AND NOT json_valid(tags) THEN tags ELSE json(tags) END AS tags,
 unique_key, unique_states
 
--- name: get
-SELECT {columns} FROM {schema}river_job WHERE id = ?
+-- Notes on metadata_merge:
+--
+-- Each supplied top-level value is applied with `jsonb_set`, preserving JSON nulls.
+-- The update list is materialized once because reevaluating it per step is costly
+-- on Turso.
+-- name: metadata_merge
+(WITH RECURSIVE
+    original(doc) AS (
+        SELECT CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata)
+                    THEN '{}' ELSE metadata END
+    ),
+    updates AS MATERIALIZED (
+        SELECT row_number() OVER () AS num, fullkey AS path,
+               @metadata_updates -> fullkey AS value
+        FROM json_each(@metadata_updates)
+    ),
+    merged(num, doc) AS (
+        SELECT 0, doc FROM original
+        UNION ALL
+        SELECT updates.num, jsonb_set(merged.doc, updates.path, jsonb(updates.value))
+        FROM merged JOIN updates ON updates.num = merged.num + 1
+    )
+    SELECT CASE json_type(original.doc)
+        WHEN 'object' THEN merged.doc
+        WHEN 'array' THEN jsonb(json_insert(json(original.doc), '$[#]', json(@metadata_updates)))
+        ELSE jsonb_array(json(original.doc), jsonb(@metadata_updates))
+    END
+    FROM original, merged WHERE num = (SELECT count(*) FROM updates))
+
+-- name: JobGetByID
+SELECT {columns}
+FROM {schema}river_job
+WHERE id = @id
+LIMIT 1
 
 -- Notes on insert:
 --
@@ -225,47 +258,127 @@ SET
 WHERE name = @name
 RETURNING name,created_at,CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata,paused_at,updated_at
 
--- name: claim
-UPDATE river_job SET state='running',attempt=attempt+1,attempted_at=?,
-attempted_by=CASE WHEN typeof(attempted_by)='text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE jsonb_insert(CASE WHEN json_array_length(attempted_by)>=100 THEN jsonb_remove(attempted_by,'$[0]') ELSE coalesce(attempted_by,jsonb('[]')) END,'$[#]',?) END
-WHERE id IN (SELECT id FROM river_job WHERE queue=? AND state='available' AND scheduled_at<=?
-AND NOT EXISTS(SELECT 1 FROM river_queue q WHERE q.name=river_job.queue AND paused_at IS NOT NULL)
-ORDER BY priority,scheduled_at,id LIMIT ?) RETURNING {columns}
--- name: claim_known
-UPDATE river_job SET state='running',attempt=attempt+1,attempted_at=?,
-attempted_by=CASE WHEN typeof(attempted_by)='text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE jsonb_insert(CASE WHEN json_array_length(attempted_by)>=100 THEN jsonb_remove(attempted_by,'$[0]') ELSE coalesce(attempted_by,jsonb('[]')) END,'$[#]',?) END
-WHERE id IN (SELECT id FROM river_job WHERE queue=? AND state='available' AND scheduled_at<=?
-AND NOT EXISTS(SELECT 1 FROM river_queue q WHERE q.name=river_job.queue AND paused_at IS NOT NULL)
-AND kind IN (SELECT value FROM json_each(?))
-ORDER BY priority,scheduled_at,id LIMIT ?) RETURNING {columns}
+-- Notes on JobGetAvailable:
+--
+-- Java also checks that the job's queue isn't paused, so that it doesn't start jobs
+-- of a paused queue.
+-- name: JobGetAvailable
+UPDATE {schema}river_job
+SET
+    attempt = river_job.attempt + 1,
+    attempted_at = coalesce(cast(@now AS text), datetime('now', 'subsec')),
+    attempted_by = CASE WHEN typeof(attempted_by) = 'text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE
+    jsonb(json_insert(
+        (
+            SELECT jsonb_group_array(value)
+            FROM (
+                SELECT *
+                FROM (
+                    SELECT *
+                    FROM json_each(CASE WHEN typeof(attempted_by) = 'text' AND NOT json_valid(attempted_by) THEN jsonb('[]') ELSE coalesce(attempted_by, jsonb('[]')) END)
+                    ORDER BY key DESC
+                    LIMIT @max_attempted_by - 1
+                )
+                ORDER BY key
+            )
+        ),
+        '$[#]',
+        @attempted_by
+    ))
+    END,
+
+    state = 'running'
+WHERE id IN (
+    SELECT id
+    FROM {schema}river_job
+    WHERE
+        priority >= 0
+        AND river_job.queue = @queue
+        AND (NOT cast(@kind_filter AS boolean) OR kind IN (SELECT value FROM json_each(cast(@kind AS blob))))
+        AND scheduled_at <= coalesce(cast(@now AS text), datetime('now', 'subsec'))
+        AND state = 'available'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM {schema}river_queue
+            WHERE name = @queue AND paused_at IS NOT NULL
+        )
+    ORDER BY
+        priority ASC,
+        scheduled_at ASC,
+        id ASC
+    LIMIT @max_to_lock
+)
+RETURNING {columns}
+
 -- name: checkpoint
 UPDATE river_job SET metadata=jsonb_set(metadata,'$."river:resumable_step"',?,'$."river:resumable_cursor"',jsonb(?))
 WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING {columns}
--- Notes on complete:
+-- Notes on JobSetStateIfRunning:
 --
--- Later sources replace whole top-level values, including null, like `||` in
--- Postgres.
--- name: complete
-WITH choice AS (SELECT ? AS target_state, ? AS now, ? AS checkpoint_step, jsonb(?) AS checkpoint_fallback, jsonb(?) AS metadata_updates, ? AS error)
-UPDATE river_job SET
-state=CASE WHEN state != 'running' THEN state WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL THEN 'cancelled' ELSE ? END,
-finalized_at=CASE WHEN state != 'running' THEN finalized_at WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL THEN (SELECT now FROM choice) ELSE ? END,
-scheduled_at=CASE WHEN state != 'running' THEN scheduled_at WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL THEN scheduled_at ELSE ? END,
-attempt=CASE WHEN state != 'running' THEN attempt WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL THEN attempt ELSE ? END,
-metadata=CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE (
-  WITH sources(priority,doc) AS (
-    SELECT 0,metadata
-    UNION ALL SELECT 1,checkpoint_fallback FROM choice
-      WHERE checkpoint_step IS NOT NULL AND json_extract(metadata,'$."river:resumable_step"') IS NOT json_extract(checkpoint_step,'$')
-    UNION ALL SELECT 2,metadata_updates FROM choice
-  ), entries AS (
-    SELECT priority,doc,key,fullkey FROM sources,json_each(doc)
-  )
-  SELECT jsonb_group_object(key,jsonb(doc->fullkey)) FROM entries AS entry
-  WHERE NOT EXISTS (SELECT 1 FROM entries AS later WHERE later.key=entry.key AND later.priority>entry.priority)
-) END,
-errors=CASE WHEN state != 'running' OR (SELECT error FROM choice) IS NULL THEN errors ELSE jsonb_insert(CASE WHEN typeof(errors)='text' AND NOT json_valid(errors) THEN jsonb_array(errors) WHEN coalesce(json_type(errors),'array') <> 'array' THEN jsonb_array(json(errors)) ELSE coalesce(errors,jsonb('[]')) END,'$[#]',jsonb((SELECT error FROM choice))) END
-WHERE id=? AND attempt=? AND attempted_at=? RETURNING {columns}
+-- Differs significantly from the Postgres version in that it can't do a bulk
+-- update, and since SQLite doesn't support `UPDATE` in CTEs, we need separate
+-- queries like JobSetMetadataIfNotRunning to do the fallback work.
+--
+-- A job that had its cancellation requested while running is cancelled instead of
+-- being made `available`, `retryable`, or `scheduled`. The conditions that check
+-- `cancel_attempted_at` detect this for `finalized_at` and `state`, and detect
+-- its inverse for `attempt` and `scheduled_at`, which are then left unchanged.
+--
+-- The errors column is always an array or null unless it's been changed out of
+-- band. If it has, its value is wrapped in an array (as a string if it's not
+-- valid JSON) so that the new error is still appended without losing it.
+--
+-- Metadata that isn't valid JSON is treated as not having
+-- `cancel_attempted_at`, and is left in place instead of being merged into.
+-- Columns are listed out to tolerate values that aren't valid JSON. See
+-- JobGetAvailable.
+--
+-- `expected_attempt` and `expected_attempted_at` skip a job that's since been
+-- claimed again by a later attempt. See notes on the Postgres version of
+-- JobSetStateIfRunningMany.
+-- name: JobSetStateIfRunning
+UPDATE {schema}river_job
+SET
+    attempt      = CASE WHEN (cast(@state AS text) <> 'available' AND @state <> 'retryable' AND @state <> 'scheduled' OR (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NULL) AND cast(@attempt_do_update AS boolean)
+                        THEN @attempt
+                        ELSE attempt END,
+    errors       = CASE WHEN cast(@errors_do_update AS boolean) AND typeof(errors) = 'text' AND NOT json_valid(errors)
+                        THEN jsonb(json_array(errors, json(@error)))
+                        WHEN cast(@errors_do_update AS boolean) AND coalesce(json_type(errors), 'array') <> 'array'
+                        THEN jsonb(json_array(json(errors), json(@error)))
+                        WHEN cast(@errors_do_update AS boolean)
+                        THEN jsonb(json_insert(json(coalesce(errors, jsonb('[]'))), '$[#]', json(@error)))
+                        ELSE errors END,
+    finalized_at = CASE WHEN ((@state = 'available' OR @state = 'retryable' OR @state = 'scheduled') AND (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NOT NULL)
+                        THEN coalesce(cast(@now AS text), datetime('now', 'subsec'))
+                        WHEN cast(@finalized_at_do_update AS boolean)
+                        THEN cast(@finalized_at AS text)
+                        ELSE finalized_at END,
+    metadata     = CASE WHEN cast(@metadata_do_merge AS boolean) AND (typeof(metadata) <> 'text' OR json_valid(metadata))
+                        THEN {metadata_merge}
+                        ELSE metadata END,
+    scheduled_at = CASE WHEN (cast(@state AS text) <> 'available' AND @state <> 'retryable' AND @state <> 'scheduled' OR (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NULL) AND cast(@scheduled_at_do_update AS boolean)
+                        THEN cast(@scheduled_at AS text)
+                        ELSE scheduled_at END,
+    state        = CASE WHEN ((@state = 'available' OR @state = 'retryable' OR @state = 'scheduled') AND (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NOT NULL)
+                        THEN 'cancelled'
+                        ELSE @state END
+WHERE id = @id
+    AND state = 'running'
+    AND (NOT cast(@expected_attempt_do_check AS boolean) OR attempt = @expected_attempt)
+    AND (NOT cast(@expected_attempted_at_do_check AS boolean) OR attempted_at = cast(@expected_attempted_at AS text))
+RETURNING {columns}
+
+-- name: JobSetMetadataIfNotRunning
+UPDATE {schema}river_job
+SET metadata = CASE WHEN state != 'running'
+                         AND (NOT cast(@expected_attempt_do_check AS boolean) OR attempt = @expected_attempt)
+                         AND (NOT cast(@expected_attempted_at_do_check AS boolean) OR attempted_at = cast(@expected_attempted_at AS text))
+                         AND (typeof(metadata) <> 'text' OR json_valid(metadata))
+                    THEN {metadata_merge}
+                    ELSE metadata END
+WHERE id = @id
+RETURNING {columns}
 
 -- name: JobDeleteBefore
 DELETE FROM {schema}river_job

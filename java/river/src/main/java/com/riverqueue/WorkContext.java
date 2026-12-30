@@ -2,6 +2,7 @@ package com.riverqueue;
 
 import java.sql.Connection;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.SortedSet;
@@ -14,8 +15,6 @@ import tools.jackson.databind.node.ObjectNode;
 /** Per-attempt arguments, cancellation, output, and resumable checkpoints. */
 public final class WorkContext<A> {
   private final CancellationState cancellation;
-  private ObjectNode checkpointFallback = Json.object();
-  private String checkpointStep;
   private boolean checkpointed;
   private String completedStep;
   private String currentStep;
@@ -28,8 +27,6 @@ public final class WorkContext<A> {
   private RunHandle runtime;
   final java.util.Map<Long, Peer> peers;
   private final SortedSet<String> pendingCursorSteps = new TreeSet<>();
-  private ObjectNode previousCursors;
-  private String previousStep;
   private final Set<String> steps = new HashSet<>();
   private boolean resumeMatched;
   volatile Duration timeout;
@@ -86,6 +83,10 @@ public final class WorkContext<A> {
     if (parent != null && parent.cancellation() != null) requestCancellation(parent.cancellation());
   }
 
+  Instant attemptStarted() {
+    return cancellation.attemptStarted;
+  }
+
   <T> WorkContext<T> withDecodedJob(Job<T> decoded) {
     // Notifications and supervision may still hold the provisional context during decoding.
     var context = new WorkContext<>(client, decoded, true, cancellation);
@@ -94,7 +95,14 @@ public final class WorkContext<A> {
     return context;
   }
 
-  record Peer(Job<JsonNode> row, WorkContext<?> context, Exception failure) {}
+  /**
+   * A claimed peer.
+   *
+   * @param failure why the job couldn't be decoded, or null
+   * @param outcome what to store for the attempt once it has finished, or null until then
+   */
+  record Peer(
+      Job<JsonNode> row, WorkContext<?> context, Exception failure, RunHandle.Outcome outcome) {}
 
   /** Internal claim result; count includes undecodable peers retained for completion. */
   public record PeerClaims<T>(int count, java.util.List<WorkContext<T>> peers) {
@@ -144,6 +152,9 @@ public final class WorkContext<A> {
    * application writes. Let transaction failures escape the step so retries use committed progress.
    * The connection must have auto-commit disabled.
    *
+   * <p>If the transaction rolls back, so does the checkpoint, and earlier progress that wasn't
+   * already persisted may be repeated.
+   *
    * <p>Commit the transaction before the step callback returns successfully, and propagate
    * transaction and commit errors from that callback. A successful callback marks the step complete
    * even if an enclosing transaction later rolls back.
@@ -155,6 +166,9 @@ public final class WorkContext<A> {
   /**
    * Persists the current resumable step and JSON cursor alongside application writes.
    *
+   * <p>If the transaction rolls back, so does the checkpoint, and earlier progress that wasn't
+   * already persisted may be repeated.
+   *
    * <p>Commit the transaction before the step callback returns successfully, and propagate
    * transaction and commit errors from that callback. A successful callback marks the step complete
    * even if an enclosing transaction later rolls back.
@@ -165,14 +179,6 @@ public final class WorkContext<A> {
       throw new IllegalStateException("Checkpoint requires an active resumable step");
     updates.set(currentStep, Json.tree(cursor));
     return persistCheckpoint(transaction, updates);
-  }
-
-  synchronized ObjectNode checkpointFallback() {
-    return checkpointFallback.deepCopy();
-  }
-
-  String checkpointStep() {
-    return checkpointStep;
   }
 
   /** Completes this attempt atomically with application writes in the supplied transaction. */
@@ -221,8 +227,6 @@ public final class WorkContext<A> {
     }
     if (failure != null && (completedStep != null || cursorsChanged))
       metadata.setAll(resumableMetadata(completedStep, cursors));
-    if (failure == null || completedStep != null || cursorsChanged)
-      checkpointFallback = Json.object();
     return failure;
   }
 
@@ -244,12 +248,6 @@ public final class WorkContext<A> {
       throw new IllegalStateException(
           "resumable checkpoint cannot precede saved cursor step "
               + Json.encode(pendingCursorSteps.first()));
-    // Only this step's progress belongs to the caller's transaction. Completion restores the
-    // prior buffered progress if the checkpoint rolled back, without replacing a committed one.
-    checkpointStep = currentStep;
-    checkpointFallback = resumableMetadata(previousStep, previousCursors);
-    completedStep = null;
-    cursorsChanged = false;
     var updated =
         client.transaction(
             transaction,
@@ -270,7 +268,11 @@ public final class WorkContext<A> {
                 return client.read(rows).mapArgs(ignored -> job.args());
               }
             });
+    // As in Go, the caller's transaction owns this progress, including its rollback. Only progress
+    // made after this is stored with the attempt's outcome.
     checkpointed = true;
+    completedStep = null;
+    cursorsChanged = false;
     cursors.removeAll();
     cursors.setAll(updates);
     return updated;
@@ -307,6 +309,11 @@ public final class WorkContext<A> {
     cancellation.claimed = nanoTime;
   }
 
+  /** When the job's claim had selected it, comparable among all claims of this process. */
+  long claimedAt() {
+    return cancellation.claimed;
+  }
+
   /** Applies a cancellation unless it came before the claim, for an attempt since retried. */
   void requestRemoteCancellation(long receivedNanoTime) {
     Long claimed = cancellation.claimed;
@@ -319,6 +326,13 @@ public final class WorkContext<A> {
     synchronized (cancellation) {
       return cancellation.forced;
     }
+  }
+
+  boolean timedOut() {
+    var limit = timeout;
+    return limit != null
+        && !limit.isNegative()
+        && System.nanoTime() - cancellation.startedAt >= limit.toNanos();
   }
 
   boolean forceIfStuck(Duration threshold) {
@@ -380,12 +394,11 @@ public final class WorkContext<A> {
       }
       if (!resumeMatched || !withCursor || !cursors.has(name)) return;
     }
-    previousStep = completedStep;
-    previousCursors = cursors.deepCopy();
     currentStep = name;
     try {
       if (withCursor) pendingCursorSteps.remove(name);
-      action.run(cursors.path(name));
+      // Only `cursor` and `checkpoint` change what's stored, not changes to this value.
+      action.run(cursors.path(name).deepCopy());
       completedStep = name;
       cursors.remove(name);
     } catch (Exception failure) {
@@ -407,6 +420,8 @@ public final class WorkContext<A> {
   }
 
   private static final class CancellationState {
+    // When the attempt started, by the same clock as its outcome.
+    final Instant attemptStarted = Instant.now();
     long cancelledAt;
     volatile Long claimed;
     final AtomicReference<Cancellation> cause = new AtomicReference<>();
@@ -414,6 +429,8 @@ public final class WorkContext<A> {
     boolean forced;
     final java.util.Map<Long, Peer> peers = new java.util.concurrent.ConcurrentHashMap<>();
     final CountDownLatch signal = new CountDownLatch(1);
+    // The database's clock sets attemptedAt, so elapsed time can't be measured from that.
+    final long startedAt = System.nanoTime();
   }
 
   static final class Control extends RuntimeException {
