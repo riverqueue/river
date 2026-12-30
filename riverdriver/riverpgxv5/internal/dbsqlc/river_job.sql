@@ -1,3 +1,9 @@
+-- Notes on how a query works go in a comment above its `-- name:` line that ends
+-- with a lone semicolon. The semicolon ends an empty statement, which keeps sqlc
+-- from copying the notes into the SQL that's sent to Postgres or the generated
+-- function's documentation. Comments that document the function itself go directly
+-- above `-- name:` without a semicolon.
+
 CREATE TYPE river_job_state AS ENUM(
     'available',
     'cancelled',
@@ -37,6 +43,15 @@ CREATE TABLE river_job (
     CONSTRAINT kind_length CHECK (char_length(kind) > 0 AND char_length(kind) < 128)
 );
 
+-- Notes on JobCancel:
+--
+-- If the job is actively running, we want to let its current client and producer
+-- handle the cancellation. Otherwise, immediately cancel it.
+--
+-- `cancel_attempted_at` marks the job as cancelled by query so that the rescuer
+-- knows not to rescue it, even if it gets stuck in the running state.
+;
+
 -- name: JobCancel :one
 WITH locked_job AS (
     SELECT
@@ -61,12 +76,8 @@ notification AS (
 updated_job AS (
     UPDATE /* TEMPLATE: schema */river_job
     SET
-        -- If the job is actively running, we want to let its current client and
-        -- producer handle the cancellation. Otherwise, immediately cancel it.
         state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
         finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE coalesce(sqlc.narg('now')::timestamptz, now()) END,
-        -- Mark the job as cancelled by query so that the rescuer knows not to
-        -- rescue it, even if it gets stuck in the running state:
         metadata = jsonb_set(metadata, '{cancel_attempted_at}'::text[], @cancel_attempted_at::jsonb, true)
     FROM notification
     WHERE river_job.id = notification.id
@@ -131,6 +142,11 @@ SELECT count(*)
 FROM /* TEMPLATE: schema */river_job
 WHERE state = @state;
 
+-- Notes on JobDelete:
+--
+-- Running jobs are left alone.
+;
+
 -- name: JobDelete :one
 WITH job_to_delete AS (
     SELECT id
@@ -143,7 +159,6 @@ deleted_job AS (
     FROM /* TEMPLATE: schema */river_job
     USING job_to_delete
     WHERE river_job.id = job_to_delete.id
-        -- Do not touch running jobs:
         AND river_job.state != 'running'
     RETURNING river_job.*
 )
@@ -177,6 +192,12 @@ WHERE id IN (
     LIMIT @max::bigint
 );
 
+-- Notes on JobDeleteMany:
+--
+-- The last `SELECT` is necessary because there's no other way to define the order
+-- records come back in from a `DELETE` statement.
+;
+
 -- name: JobDeleteMany :many
 WITH jobs_to_delete AS (
     SELECT *
@@ -193,12 +214,16 @@ deleted_jobs AS (
     WHERE id IN (SELECT id FROM jobs_to_delete)
     RETURNING *
 )
--- this last SELECT step is necessary because there's no other way to define
--- order records come back from a DELETE statement
 SELECT *
 FROM /* TEMPLATE: schema */river_job
 WHERE id IN (SELECT id FROM deleted_jobs)
 ORDER BY /* TEMPLATE_BEGIN: order_by_clause */ id /* TEMPLATE_END */;
+
+-- Notes on JobGetAvailable:
+--
+-- The slice of `attempted_by` uses +2 instead of +1 because Postgres array
+-- indexing starts at 1, not 0.
+;
 
 -- name: JobGetAvailable :many
 WITH locked_jobs AS (
@@ -227,7 +252,6 @@ SET
     attempted_at = coalesce(sqlc.narg('now')::timestamptz, now()),
     attempted_by = array_append(
         CASE WHEN array_length(river_job.attempted_by, 1) >= @max_attempted_by::int
-        -- +2 instead of +1 because Postgres array indexing starts at 1, not 0.
         THEN river_job.attempted_by[array_length(river_job.attempted_by, 1) + 2 - @max_attempted_by:]
         ELSE river_job.attempted_by
         END,
@@ -275,6 +299,16 @@ WHERE state = 'running'
 ORDER BY id
 LIMIT @max;
 
+-- Notes on JobInsertFastMany:
+--
+-- `nullif` on `unique_key` is required for `lib/pq`, which doesn't do a good job
+-- of reading `nil` into `bytea`. We use `text` because otherwise `lib/pq` will
+-- encode to Postgres binary like `\xAAAA`.
+--
+-- Something needs to be updated for a row to be returned on a conflict. Keep the
+-- existing kind, which may differ under `ExcludeKind`.
+;
+
 -- name: JobInsertFastMany :many
 WITH raw_job_data AS (
     SELECT
@@ -318,9 +352,6 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     coalesce(nullif(scheduled_at, '0001-01-01 00:00:00 +0000'), now()) AS scheduled_at,
     state::/* TEMPLATE: schema */river_job_state,
     string_to_array(tags, ',')::varchar(255)[],
-    -- `nullif` is required for `lib/pq`, which doesn't do a good job of reading
-    -- `nil` into `bytea`. We use `text` because otherwise `lib/pq` will encode
-    -- to Postgres binary like `\xAAAA`.
     nullif(unique_key, '')::bytea,
     nullif(unique_states::integer, 0)::bit(8)
 FROM raw_job_data
@@ -328,12 +359,18 @@ ON CONFLICT (unique_key)
     WHERE unique_key IS NOT NULL
         AND unique_states IS NOT NULL
         AND /* TEMPLATE: schema */river_job_state_in_bitmask(unique_states, state)
-    -- Something needs to be updated for a row to be returned on a conflict.
-    -- Keep the existing kind, which may differ under `ExcludeKind`.
     DO UPDATE SET kind = river_job.kind
 RETURNING
     sqlc.embed(river_job),
     /* TEMPLATE_BEGIN: unique_skipped_as_duplicate */ (xmax != 0) /* TEMPLATE_END */ AS unique_skipped_as_duplicate;
+
+-- Notes on JobInsertFastManyNoReturning:
+--
+-- lib/pq really, REALLY does not play nicely with multi-dimensional arrays, so
+-- instead we pack each set of tags into a string, send them through, then unpack
+-- them here into an array to put in each row. This isn't necessary in the Pgx
+-- driver where copyfrom is used instead.
+;
 
 -- name: JobInsertFastManyNoReturning :execrows
 INSERT INTO /* TEMPLATE: schema */river_job(
@@ -360,10 +397,6 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unnest(@scheduled_at::timestamptz[]),
     unnest(@state::/* TEMPLATE: schema */river_job_state[]),
 
-    -- lib/pq really, REALLY does not play nicely with multi-dimensional arrays,
-    -- so instead we pack each set of tags into a string, send them through,
-    -- then unpack them here into an array to put in each row. This isn't
-    -- necessary in the Pgx driver where copyfrom is used instead.
     string_to_array(unnest(@tags::text[]), ','),
 
     nullif(unnest(@unique_key::bytea[]), ''),
@@ -373,6 +406,13 @@ ON CONFLICT (unique_key)
         AND unique_states IS NOT NULL
         AND /* TEMPLATE: schema */river_job_state_in_bitmask(unique_states, state)
 DO NOTHING;
+
+-- Notes on JobInsertFull:
+--
+-- `nullif` on `unique_key` is required for `lib/pq`, which doesn't do a good job
+-- of reading `nil` into `bytea`. We use `text` because otherwise `lib/pq` will
+-- encode to Postgres binary like `\xAAAA`.
+;
 
 -- name: JobInsertFull :one
 INSERT INTO /* TEMPLATE: schema */river_job(
@@ -409,12 +449,16 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     coalesce(sqlc.narg('scheduled_at')::timestamptz, now()),
     @state::/* TEMPLATE: schema */river_job_state,
     coalesce(@tags::varchar(255)[], '{}'),
-    -- `nullif` is required for `lib/pq`, which doesn't do a good job of reading
-    -- `nil` into `bytea`. We use `text` because otherwise `lib/pq` will encode
-    -- to Postgres binary like `\xAAAA`.
     nullif(@unique_key::text, '')::bytea,
     nullif(@unique_states::integer, 0)::bit(8)
 ) RETURNING *;
+
+-- Notes on JobInsertFullMany:
+--
+-- `nullif` on `unique_key` is required for `lib/pq`, which doesn't do a good job
+-- of reading `nil` into `bytea`. We use `text` because otherwise `lib/pq` will
+-- encode to Postgres binary like `\xAAAA`.
+;
 
 -- name: JobInsertFullMany :many
 WITH raw_job_data AS (
@@ -466,9 +510,6 @@ SELECT
     coalesce(nullif(scheduled_at, '0001-01-01 00:00:00 +0000'), now()) AS scheduled_at,
     state::/* TEMPLATE: schema */river_job_state,
     string_to_array(tags, ',')::varchar(255)[],
-    -- `nullif` is required for `lib/pq`, which doesn't do a good job of reading
-    -- `nil` into `bytea`. We use `text` because otherwise `lib/pq` will encode
-    -- to Postgres binary like `\xAAAA`.
     nullif(unique_key, '')::bytea,
     nullif(unique_states::integer, 0)::bit(8)
 FROM raw_job_data
@@ -520,6 +561,15 @@ WHERE river_job.id = updated_job.id
     AND river_job.state = 'running'
     AND river_job.attempted_at < @stuck_horizon::timestamptz;
 
+-- Notes on JobRetry:
+--
+-- `cancel_attempted_at` is removed because a cancellation requested during an
+-- earlier attempt must not cancel the next one.
+--
+-- Running jobs are left alone, as are jobs that are already available with a prior
+-- `scheduled_at`.
+;
+
 -- name: JobRetry :one
 WITH job_to_update AS (
     SELECT id
@@ -533,15 +583,11 @@ updated_job AS (
         state = 'available',
         max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END,
         finalized_at = NULL,
-        -- A cancellation requested during an earlier attempt must not cancel
-        -- the next one.
         metadata = metadata - 'cancel_attempted_at',
         scheduled_at = coalesce(sqlc.narg('now')::timestamptz, now())
     FROM job_to_update
     WHERE river_job.id = job_to_update.id
-        -- Do not touch running jobs:
         AND river_job.state != 'running'
-        -- If the job is already available with a prior scheduled_at, leave it alone.
         AND NOT (
             river_job.state = 'available'
             AND river_job.scheduled_at < coalesce(sqlc.narg('now')::timestamptz, now())
@@ -559,8 +605,7 @@ UNION
 SELECT *
 FROM updated_job;
 
--- Notes on JobSchedule. The semicolon after them ends an empty statement, which
--- keeps sqlc from copying them into generated code:
+-- Notes on JobSchedule:
 --
 -- Starting in Postgres 17, column statistics are visible through materialized
 -- CTEs. That can lead to reading all of `river_job` to schedule a few jobs, so
@@ -649,6 +694,12 @@ RETURNING
     sqlc.embed(river_job),
     job_updates.conflict_discarded::boolean AS conflict_discarded;
 
+-- Notes on JobSetStateIfRunningMany:
+--
+-- To avoid requiring pgx users to register the OID of the `river_job_state[]`
+-- type, we cast the array to `text[]` and then to `river_job_state`.
+;
+
 -- name: JobSetStateIfRunningMany :many
 WITH job_input AS (
     SELECT
@@ -663,8 +714,6 @@ WITH job_input AS (
         unnest(@metadata_updates::jsonb[])         AS metadata_updates,
         unnest(@scheduled_at_do_update::boolean[]) AS scheduled_at_do_update,
         unnest(@scheduled_at::timestamptz[])       AS scheduled_at,
-        -- To avoid requiring pgx users to register the OID of the river_job_state[]
-        -- type, we cast the array to text[] and then to river_job_state.
         unnest(@state::text[])::/* TEMPLATE: schema */river_job_state AS state
 ),
 updated AS (

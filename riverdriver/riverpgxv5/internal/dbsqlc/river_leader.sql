@@ -7,6 +7,12 @@ CREATE UNLOGGED TABLE river_leader(
     CONSTRAINT leader_id_length CHECK (char_length(leader_id) > 0 AND char_length(leader_id) < 128)
 );
 
+-- Notes on LeaderAttemptElect:
+--
+-- `@ttl` is inserted as seconds rather than a duration because `lib/pq` doesn't
+-- support the latter.
+;
+
 -- name: LeaderAttemptElect :one
 INSERT INTO /* TEMPLATE: schema */river_leader (
     leader_id,
@@ -15,7 +21,6 @@ INSERT INTO /* TEMPLATE: schema */river_leader (
 ) VALUES (
     @leader_id,
     coalesce(sqlc.narg('now')::timestamptz, now()),
-    -- @ttl is inserted as as seconds rather than a duration because `lib/pq` doesn't support the latter
     coalesce(sqlc.narg('now')::timestamptz, now()) + make_interval(secs => @ttl)
 )
 ON CONFLICT (name)

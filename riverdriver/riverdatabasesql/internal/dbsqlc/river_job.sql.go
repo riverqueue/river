@@ -37,12 +37,8 @@ notification AS (
 updated_job AS (
     UPDATE /* TEMPLATE: schema */river_job
     SET
-        -- If the job is actively running, we want to let its current client and
-        -- producer handle the cancellation. Otherwise, immediately cancel it.
         state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
         finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE coalesce($5::timestamptz, now()) END,
-        -- Mark the job as cancelled by query so that the rescuer knows not to
-        -- rescue it, even if it gets stuck in the running state:
         metadata = jsonb_set(metadata, '{cancel_attempted_at}'::text[], $6::jsonb, true)
     FROM notification
     WHERE river_job.id = notification.id
@@ -229,7 +225,6 @@ deleted_job AS (
     FROM /* TEMPLATE: schema */river_job
     USING job_to_delete
     WHERE river_job.id = job_to_delete.id
-        -- Do not touch running jobs:
         AND river_job.state != 'running'
     RETURNING river_job.id, river_job.args, river_job.attempt, river_job.attempted_at, river_job.attempted_by, river_job.created_at, river_job.errors, river_job.finalized_at, river_job.kind, river_job.max_attempts, river_job.metadata, river_job.priority, river_job.queue, river_job.state, river_job.scheduled_at, river_job.tags, river_job.unique_key, river_job.unique_states
 )
@@ -339,8 +334,6 @@ WHERE id IN (SELECT id FROM deleted_jobs)
 ORDER BY /* TEMPLATE_BEGIN: order_by_clause */ id /* TEMPLATE_END */
 `
 
-// this last SELECT step is necessary because there's no other way to define
-// order records come back from a DELETE statement
 func (q *Queries) JobDeleteMany(ctx context.Context, db DBTX, max int32) ([]*RiverJob, error) {
 	rows, err := db.QueryContext(ctx, jobDeleteMany, max)
 	if err != nil {
@@ -410,7 +403,6 @@ SET
     attempted_at = coalesce($1::timestamptz, now()),
     attempted_by = array_append(
         CASE WHEN array_length(river_job.attempted_by, 1) >= $2::int
-        -- +2 instead of +1 because Postgres array indexing starts at 1, not 0.
         THEN river_job.attempted_by[array_length(river_job.attempted_by, 1) + 2 - $2:]
         ELSE river_job.attempted_by
         END,
@@ -746,9 +738,6 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     coalesce(nullif(scheduled_at, '0001-01-01 00:00:00 +0000'), now()) AS scheduled_at,
     state::/* TEMPLATE: schema */river_job_state,
     string_to_array(tags, ',')::varchar(255)[],
-    -- ` + "`" + `nullif` + "`" + ` is required for ` + "`" + `lib/pq` + "`" + `, which doesn't do a good job of reading
-    -- ` + "`" + `nil` + "`" + ` into ` + "`" + `bytea` + "`" + `. We use ` + "`" + `text` + "`" + ` because otherwise ` + "`" + `lib/pq` + "`" + ` will encode
-    -- to Postgres binary like ` + "`" + `\xAAAA` + "`" + `.
     nullif(unique_key, '')::bytea,
     nullif(unique_states::integer, 0)::bit(8)
 FROM raw_job_data
@@ -756,8 +745,6 @@ ON CONFLICT (unique_key)
     WHERE unique_key IS NOT NULL
         AND unique_states IS NOT NULL
         AND /* TEMPLATE: schema */river_job_state_in_bitmask(unique_states, state)
-    -- Something needs to be updated for a row to be returned on a conflict.
-    -- Keep the existing kind, which may differ under ` + "`" + `ExcludeKind` + "`" + `.
     DO UPDATE SET kind = river_job.kind
 RETURNING
     river_job.id, river_job.args, river_job.attempt, river_job.attempted_at, river_job.attempted_by, river_job.created_at, river_job.errors, river_job.finalized_at, river_job.kind, river_job.max_attempts, river_job.metadata, river_job.priority, river_job.queue, river_job.state, river_job.scheduled_at, river_job.tags, river_job.unique_key, river_job.unique_states,
@@ -867,10 +854,6 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unnest($8::timestamptz[]),
     unnest($9::/* TEMPLATE: schema */river_job_state[]),
 
-    -- lib/pq really, REALLY does not play nicely with multi-dimensional arrays,
-    -- so instead we pack each set of tags into a string, send them through,
-    -- then unpack them here into an array to put in each row. This isn't
-    -- necessary in the Pgx driver where copyfrom is used instead.
     string_to_array(unnest($10::text[]), ','),
 
     nullif(unnest($11::bytea[]), ''),
@@ -953,9 +936,6 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     coalesce($13::timestamptz, now()),
     $14::/* TEMPLATE: schema */river_job_state,
     coalesce($15::varchar(255)[], '{}'),
-    -- ` + "`" + `nullif` + "`" + ` is required for ` + "`" + `lib/pq` + "`" + `, which doesn't do a good job of reading
-    -- ` + "`" + `nil` + "`" + ` into ` + "`" + `bytea` + "`" + `. We use ` + "`" + `text` + "`" + ` because otherwise ` + "`" + `lib/pq` + "`" + ` will encode
-    -- to Postgres binary like ` + "`" + `\xAAAA` + "`" + `.
     nullif($16::text, '')::bytea,
     nullif($17::integer, 0)::bit(8)
 ) RETURNING id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
@@ -1075,9 +1055,6 @@ SELECT
     coalesce(nullif(scheduled_at, '0001-01-01 00:00:00 +0000'), now()) AS scheduled_at,
     state::/* TEMPLATE: schema */river_job_state,
     string_to_array(tags, ',')::varchar(255)[],
-    -- ` + "`" + `nullif` + "`" + ` is required for ` + "`" + `lib/pq` + "`" + `, which doesn't do a good job of reading
-    -- ` + "`" + `nil` + "`" + ` into ` + "`" + `bytea` + "`" + `. We use ` + "`" + `text` + "`" + ` because otherwise ` + "`" + `lib/pq` + "`" + ` will encode
-    -- to Postgres binary like ` + "`" + `\xAAAA` + "`" + `.
     nullif(unique_key, '')::bytea,
     nullif(unique_states::integer, 0)::bit(8)
 FROM raw_job_data
@@ -1320,15 +1297,11 @@ updated_job AS (
         state = 'available',
         max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END,
         finalized_at = NULL,
-        -- A cancellation requested during an earlier attempt must not cancel
-        -- the next one.
         metadata = metadata - 'cancel_attempted_at',
         scheduled_at = coalesce($2::timestamptz, now())
     FROM job_to_update
     WHERE river_job.id = job_to_update.id
-        -- Do not touch running jobs:
         AND river_job.state != 'running'
-        -- If the job is already available with a prior scheduled_at, leave it alone.
         AND NOT (
             river_job.state = 'available'
             AND river_job.scheduled_at < coalesce($2::timestamptz, now())
@@ -1513,8 +1486,6 @@ WITH job_input AS (
         unnest($9::jsonb[])         AS metadata_updates,
         unnest($10::boolean[]) AS scheduled_at_do_update,
         unnest($11::timestamptz[])       AS scheduled_at,
-        -- To avoid requiring pgx users to register the OID of the river_job_state[]
-        -- type, we cast the array to text[] and then to river_job_state.
         unnest($12::text[])::/* TEMPLATE: schema */river_job_state AS state
 ),
 updated AS (
