@@ -109,21 +109,5 @@ func TestThing(t *testing.T) {
 
 		// ... use `bundle` in assertions/actions ...
 	})
-
-	t.Run("CaseNameWithCtxRequiredBySetup", func(t *testing.T) {
-		t.Parallel()
-
-		setupWithCtx := func(ctx context.Context, t *testing.T) *testBundle {
-			t.Helper()
-
-			_ = ctx
-			return &testBundle{}
-		}
-
-		ctx := context.Background()
-		bundle := setupWithCtx(ctx, t)
-
-		// ... use `bundle` in assertions/actions ...
-	})
 }
 ```
