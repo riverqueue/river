@@ -7,8 +7,11 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -134,146 +137,84 @@ class BulkDeleteTest {
 
   @ParameterizedTest
   @Tag("postgres")
-  @ValueSource(strings = {"claim", "delete"})
-  void ignoresJobsChangedAfterListing(String change) {
-    var base = client();
-    assumeTrue(base.database().dialect() == Database.Dialect.POSTGRES);
-    var first = base.insert(TYPE, "first").job();
-    var raced = base.insert(TYPE, "raced").job();
-    var last = base.insert(TYPE, "last").job();
-    var deleted = new ArrayList<Long>();
-    var client =
-        base.withPilot(
-            new Pilot() {
-              @Override
-              public void afterDelete(
-                  Connection connection, Client.Driver driver, Job<JsonNode> job) {
-                deleted.add(job.id());
-                if (job.id() != first.id()) return;
-                // The batch has listed all three rows. Commit a peer's change before it reaches the
-                // second.
-                if (change.equals("delete")) base.jobs().delete(raced.id());
-                else
-                  base.transaction(
-                      peer -> {
-                        try (var statement =
-                            Sql.prepare(
-                                peer,
-                                "UPDATE "
-                                    + base.database().prefix()
-                                    + "river_job SET state='running', attempt=1, attempted_at=? WHERE id=?",
-                                base.database().timestamp(Instant.now()),
-                                raced.id())) {
-                          assertEquals(1, statement.executeUpdate());
-                        }
-                        return null;
-                      });
-              }
-            });
+  @ValueSource(
+      strings = {
+        "DELETE FROM {schema}river_job WHERE id=?",
+        "UPDATE {schema}river_job SET queue='other' WHERE id=?",
+        "UPDATE {schema}river_job SET state='running', attempt=1, attempted_at=now() WHERE id=?"
+      })
+  void skipsJobsThatAnotherTransactionIsChanging(String change) throws Exception {
+    var client = client();
+    assumeTrue(client.database().dialect() == Database.Dialect.POSTGRES);
+    var first = client.insert(TYPE, "first").job();
+    var locked = client.insert(TYPE, "locked").job();
+    var last = client.insert(TYPE, "last").job();
+    var extra = client.insert(TYPE, "extra").job();
+    try (var peer = client.database().connection()) {
+      peer.setAutoCommit(false);
+      try (var statement =
+          Sql.prepare(peer, change.replace("{schema}", client.database().prefix()), locked.id())) {
+        assertEquals(1, statement.executeUpdate());
+      }
+      // The locked job neither blocks the deletion nor counts toward its limit.
+      var deleted =
+          CompletableFuture.supplyAsync(
+                  () ->
+                      client
+                          .jobs()
+                          .deleteMany(JobQuery.builder().queues("default").limit(2).build(), false))
+              .get(5, TimeUnit.SECONDS);
+      assertEquals(List.of(first.id(), last.id()), deleted.stream().map(Job::id).toList());
+      peer.commit();
+    }
     assertEquals(
-        List.of(first.id(), last.id()),
-        client.jobs().deleteMany(JobQuery.builder().kinds(TYPE.kind()).build(), false).stream()
-            .map(Job::id)
-            .toList());
-    assertEquals(List.of(first.id(), last.id()), deleted);
-    if (change.equals("claim"))
-      assertEquals(Job.State.RUNNING, base.jobs().get(raced.id()).state());
-    else assertTrue(base.jobs().list(JobQuery.all()).jobs().isEmpty());
+        change.startsWith("DELETE") ? List.of(extra.id()) : List.of(locked.id(), extra.id()),
+        client.jobs().list(JobQuery.all()).jobs().stream().map(Job::id).toList());
   }
 
   @ParameterizedTest
-  @Tag("postgres")
-  @ValueSource(
-      strings = {
-        "cursor",
-        "kinds",
-        "metadata",
-        "priorities",
-        "queues",
-        "states",
-        "tagsAll",
-        "tagsAny"
-      })
-  void preservesJobsThatNoLongerMatchFilters(String change) {
-    var base = client();
-    assumeTrue(base.database().dialect() == Database.Dialect.POSTGRES);
-    var options =
-        InsertOptions.builder()
-            .metadata(Map.of("tenant", "chosen"))
-            .priority(1)
-            .queue("chosen")
-            .scheduledAt(Instant.parse("2026-01-02T00:00:00Z"))
-            .tags("all", "any")
-            .build();
-    var boundary =
-        base.insert(
-                TYPE,
-                "boundary",
-                InsertOptions.builder().scheduledAt(Instant.parse("2026-01-01T00:00:00Z")).build())
-            .job();
-    var first = base.jobs().cancel(base.insert(TYPE, "first", options).job().id());
-    var raced = base.jobs().cancel(base.insert(TYPE, "raced", options).job().id());
-    var last = base.jobs().cancel(base.insert(TYPE, "last", options).job().id());
-    var query =
-        JobQuery.builder()
-            .kinds(TYPE.kind())
-            .metadata(Map.of("tenant", "chosen"))
-            .order(JobQuery.Order.SCHEDULED_AT)
-            .priorities(1)
-            .queues("chosen")
-            .states(Job.State.CANCELLED)
-            .tagsAll("all")
-            .tagsAny("any")
-            .build();
-    var deleted = new ArrayList<Long>();
+  @ValueSource(booleans = {false, true})
+  void deletesOneStatementInQueryOrder(boolean descending) {
+    var statements = Collections.synchronizedList(new ArrayList<String>());
     var client =
-        base.withPilot(
-            new Pilot() {
-              @Override
-              public void afterDelete(
-                  Connection connection, Client.Driver driver, Job<JsonNode> job) {
-                deleted.add(job.id());
-                if (job.id() != first.id()) return;
-                // Commit a peer's update after listing, before deletion reaches the second row.
-                if (change.equals("states")) base.jobs().retry(raced.id());
-                else
-                  base.transaction(
-                      peer -> {
-                        String assignment =
-                            switch (change) {
-                              case "cursor" -> "scheduled_at='2025-12-31T00:00:00Z'";
-                              case "kinds" -> "kind='other'";
-                              case "metadata" -> "metadata='{\"tenant\":\"other\"}'::jsonb";
-                              case "priorities" -> "priority=4";
-                              case "queues" -> "queue='other'";
-                              case "tagsAll" -> "tags=ARRAY['any']";
-                              case "tagsAny" -> "tags=ARRAY['all']";
-                              default -> throw new AssertionError(change);
-                            };
-                        try (var statement =
-                            Sql.prepare(
-                                peer,
-                                "UPDATE "
-                                    + base.database().prefix()
-                                    + "river_job SET "
-                                    + assignment
-                                    + " WHERE id=?",
-                                raced.id())) {
-                          assertEquals(1, statement.executeUpdate());
-                        }
-                        return null;
-                      });
-              }
-            });
-    assertEquals(
-        List.of(first.id(), last.id()),
-        client.jobs().deleteMany(query.after(query.cursor(boundary)), false).stream()
-            .map(Job::id)
-            .toList());
-    assertEquals(List.of(first.id(), last.id()), deleted);
-    assertEquals(
-        change.equals("states") ? Job.State.AVAILABLE : Job.State.CANCELLED,
-        base.jobs().get(raced.id()).state());
+        new Client(
+            TestDatabase.observeQueries(
+                databases.open(directory.resolve("river.db")),
+                sql -> {
+                  if (sql.contains("river_job")) statements.add(sql);
+                }));
+    var ids = new ArrayList<Long>();
+    for (int day : List.of(3, 1, 2, 1))
+      ids.add(
+          client
+              .insert(
+                  TYPE,
+                  "day " + day,
+                  InsertOptions.builder()
+                      .scheduledAt(Instant.parse("2040-01-0" + day + "T00:00:00Z"))
+                      .build())
+              .job()
+              .id());
+    statements.clear();
+    var deleted =
+        client
+            .jobs()
+            .deleteMany(
+                JobQuery.builder()
+                    .descending(descending)
+                    .kinds(TYPE.kind())
+                    .limit(3)
+                    .order(JobQuery.Order.SCHEDULED_AT)
+                    .build(),
+                false);
+    assertEquals(1, statements.size(), () -> String.join("\n\n", statements));
+    var expected =
+        descending
+            ? List.of(ids.get(0), ids.get(2), ids.get(3))
+            : List.of(ids.get(1), ids.get(3), ids.get(2));
+    if (client.database().dialect() == Database.Dialect.SQLITE)
+      expected = expected.stream().sorted().toList();
+    assertEquals(expected, deleted.stream().map(Job::id).toList());
   }
 
   @Test
