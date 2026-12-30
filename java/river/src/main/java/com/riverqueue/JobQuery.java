@@ -30,6 +30,9 @@ public record JobQuery(
     tagsAll = List.copyOf(tagsAll);
     tagsAny = List.copyOf(tagsAny);
     metadata = metadata.deepCopy();
+    for (int priority : priorities)
+      if (priority < Short.MIN_VALUE || priority > Short.MAX_VALUE)
+        throw new IllegalArgumentException("Priority out of range: " + priority);
     if (limit < 1 || limit > 10000)
       throw new IllegalArgumentException("List limit must be between 1 and 10000");
   }
@@ -218,7 +221,7 @@ public record JobQuery(
 
   private static String sqliteMetadata(
       Database database,
-      List<Object> parameters,
+      List<Sql.Param> parameters,
       JsonNode wanted,
       String type,
       String value,
@@ -231,9 +234,9 @@ public record JobQuery(
       String alias = "metadata_" + depth;
       if (wanted.isObject()) {
         for (var entry : wanted.properties()) {
-          parameters.add(entry.getKey());
           children.add(
               Sql.query(database, "filter_metadata_member")
+                  .replace("{param}", metadataParam(parameters, entry.getKey()))
                   .replace(
                       "{predicate}",
                       sqliteMetadata(
@@ -265,10 +268,17 @@ public record JobQuery(
               .replace("{kind}", wanted.isObject() ? "object" : "array")
               .replace("{alias}", alias);
     } else {
-      parameters.add(Json.encode(wanted));
-      query = Sql.query(database, "filter_metadata_scalar");
+      query =
+          Sql.query(database, "filter_metadata_scalar")
+              .replace("{param}", metadataParam(parameters, Json.encode(wanted)));
     }
     return query.replace("{type}", type).replace("{value}", value);
+  }
+
+  private static String metadataParam(List<Sql.Param> parameters, String value) {
+    String name = "metadata_param_" + parameters.size();
+    parameters.add(Sql.param(name, value));
+    return name;
   }
 
   String timeField() {
@@ -288,14 +298,7 @@ public record JobQuery(
   }
 
   String cursor(Job<?> job) {
-    Instant time =
-        switch (timeField()) {
-          case "created_at" -> job.createdAt();
-          case "scheduled_at" -> job.scheduledAt();
-          case "attempted_at" -> job.attemptedAt();
-          case "finalized_at" -> job.finalizedAt();
-          default -> null;
-        };
+    Instant time = time(job);
     var cursor =
         Json.object()
             .put("id", job.id())
@@ -307,45 +310,77 @@ public record JobQuery(
         .encodeToString(Json.encode(cursor).getBytes(StandardCharsets.UTF_8));
   }
 
-  String deleteSql(Database database, List<Object> parameters) {
-    return Sql.query(database, "delete_filtered").replace("{where}", where(database, parameters));
-  }
-
-  String sql(Database database, List<Object> parameters, boolean forDelete) {
-    String where = where(database, parameters);
+  /** Fills in the filters and order of a list or deletion query, adding their parameters. */
+  String sql(Database database, String name, List<Sql.Param> parameters) {
     String field = timeField();
     String sort = descending ? "DESC" : "ASC";
-    String orderSQL =
+    String order =
         (field.isEmpty()
                 ? ""
                 : field + " " + sort + (descending ? " NULLS FIRST, " : " NULLS LAST, "))
             + "id "
             + sort;
-    parameters.add(limit);
-    return Sql.query(database, forDelete ? "list_deletable" : "list")
-        .replace("{where}", where)
-        .replace("{order}", orderSQL);
+    parameters.add(Sql.param("max", limit));
+    return Sql.query(database, name)
+        .replace("{where}", where(database, parameters))
+        .replace("{order}", order);
   }
 
-  private String where(Database database, List<Object> parameters) {
+  /** Orders jobs like the query itself, for databases that can't return deleted jobs in order. */
+  java.util.Comparator<Job<?>> comparator() {
+    java.util.Comparator<Job<?>> ascending = java.util.Comparator.comparingLong(Job::id);
+    if (!timeField().isEmpty())
+      ascending =
+          java.util.Comparator.<Job<?>, Instant>comparing(
+                  this::time, java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder()))
+              .thenComparing(ascending);
+    return descending ? ascending.reversed() : ascending;
+  }
+
+  private Instant time(Job<?> job) {
+    return switch (timeField()) {
+      case "scheduled_at" -> job.scheduledAt();
+      case "attempted_at" -> job.attemptedAt();
+      case "finalized_at" -> job.finalizedAt();
+      default -> null;
+    };
+  }
+
+  private String where(Database database, List<Sql.Param> parameters) {
     var filters = new ArrayList<String>();
-    filter(database, filters, parameters, "ids", ids);
-    filter(database, filters, parameters, "kinds", kinds);
-    filter(database, filters, parameters, "priorities", priorities);
-    filter(database, filters, parameters, "queues", queues);
-    filter(database, filters, parameters, "states", states.stream().map(Job.State::value).toList());
-    filter(database, filters, parameters, "tags_all", tagsAll);
-    filter(database, filters, parameters, "tags_any", tagsAny);
+    filter(database, filters, parameters, "ids", "id", "bigint", ids);
+    filter(database, filters, parameters, "kinds", "kind", "text", kinds);
+    filter(database, filters, parameters, "priorities", "priority", "smallint", priorities);
+    filter(database, filters, parameters, "queues", "queue", "text", queues);
+    String field = timeField();
+    if (states.size() == 1) {
+      // Equality lets the database use the time order of an index on state and time. An array
+      // doesn't establish that the state is fixed.
+      filters.add(Sql.query(database, "filter_state"));
+      parameters.add(Sql.param("state", states.getFirst().value()));
+      // This always holds, but Postgres needs it to use the partial index on finalized jobs.
+      if (field.equals("finalized_at") && states.getFirst().isFinalized())
+        filters.add("finalized_at IS NOT NULL");
+    } else
+      filter(
+          database,
+          filters,
+          parameters,
+          "states",
+          "state",
+          "text",
+          states.stream().map(Job.State::value).toList());
+    filter(database, filters, parameters, "tags_all", "tags_all", "varchar", tagsAll);
+    filter(database, filters, parameters, "tags_any", "tags_any", "varchar", tagsAny);
     if (hasMetadataFilter()) {
       if (database.dialect() == Database.Dialect.SQLITE)
         filters.add(
             sqliteMetadata(database, parameters, metadata, "json_type(metadata)", "metadata", 0));
       else {
         filters.add(Sql.query(database, "filter_metadata"));
-        parameters.add(Json.encode(metadata));
+        parameters.add(Sql.param("metadata_fragment", Json.encode(metadata)));
       }
     }
-    String field = timeField();
     if (after != null) {
       JsonNode cursor;
       try {
@@ -361,27 +396,30 @@ public record JobQuery(
       String query;
       if (field.isEmpty() || (zero && !nullable)) {
         query = Sql.query(database, "cursor_id");
-        parameters.add(id);
       } else if (zero) {
         query = Sql.query(database, descending ? "cursor_null_desc" : "cursor_null_asc");
-        parameters.add(id);
       } else {
         query =
             Sql.query(database, nullable && !descending ? "cursor_time_nullable" : "cursor_time");
-        parameters.add(database.timestamp(time));
-        parameters.add(database.timestamp(time));
-        parameters.add(id);
+        parameters.add(Sql.param("cursor_time", database.timestamp(time)));
       }
+      parameters.add(Sql.param("after_id", id));
       filters.add(query.replace("{field}", field).replace("{comparison}", descending ? "<" : ">"));
     }
     return filters.isEmpty() ? "true" : String.join(" AND ", filters);
   }
 
   private static void filter(
-      Database database, List<String> clauses, List<Object> params, String name, List<?> values) {
+      Database database,
+      List<String> clauses,
+      List<Sql.Param> params,
+      String name,
+      String param,
+      String type,
+      List<?> values) {
     if (values.isEmpty()) return;
     clauses.add(Sql.query(database, "filter_" + name));
-    params.add(Json.encode(values));
+    params.add(Sql.param(param, database.array(type, values)));
   }
 
   public enum Order {

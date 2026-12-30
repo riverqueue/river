@@ -33,22 +33,35 @@ public final class Jobs {
     return river.transaction(
         connection,
         c -> {
-          var before = locked(c, id);
-          if (before.state().isFinalized()) return before;
-          try (var statement =
-                  Sql.prepare(
-                      c,
-                      Sql.query(river.database(), "cancel"),
-                      river.database().timestamp(clock.instant()),
-                      Json.encode(clock.instant()),
-                      id);
-              var rows = statement.executeQuery()) {
-            if (!rows.next()) return get(c, id);
-            var job = river.read(rows);
-            river.pilot().afterStateChange(c, river.driver(), job);
-            river.notify(c, Protocol.cancel(id, job.queue()));
-            return job;
-          }
+          var now = clock.instant();
+          var database = river.database();
+          boolean postgres = database.dialect() == Database.Dialect.POSTGRES;
+          var updated =
+              change(
+                  c,
+                  "JobCancel",
+                  id,
+                  // Postgres stores JSON. SQLite stores the string itself.
+                  Sql.param(
+                      "cancel_attempted_at",
+                      postgres ? Json.encode(now) : Json.tree(now).asString()),
+                  Sql.param("control_topic", Protocol.TOPIC_CONTROL),
+                  Sql.param("notify", postgres && database.supportsNotifications(c)),
+                  Sql.param("now", river.queryTime()),
+                  Sql.param("schema", database.schemaParam()));
+          if (!updated.changed()) return updated.job();
+          river.pilot().afterStateChange(c, river.driver(), updated.job());
+          if (!postgres)
+            try (var statement =
+                Sql.prepareNamed(
+                    c,
+                    Sql.query(database, "NotificationInsertJobCancel"),
+                    Sql.param("job_id", id),
+                    Sql.param("queue", updated.job().queue()),
+                    Sql.param("topic", Protocol.TOPIC_CONTROL))) {
+              statement.executeUpdate();
+            }
+          return updated.job();
         });
   }
 
@@ -103,23 +116,18 @@ public final class Jobs {
     return river.transaction(
         connection,
         c -> {
-          var job = locked(c, id);
-          if (job.state() == Job.State.RUNNING)
+          var deleted = change(c, "JobDelete", id);
+          if (!deleted.changed())
             throw new RiverException(RiverException.Code.REJECTED, "Cannot delete a running job");
-          try (var statement = Sql.prepare(c, Sql.query(river.database(), "delete"), id);
-              var rows = statement.executeQuery()) {
-            rows.next();
-            var deleted = river.read(rows);
-            river.pilot().afterDelete(c, river.driver(), deleted);
-            return deleted;
-          }
+          river.pilot().afterDelete(c, river.driver(), deleted.job());
+          return deleted.job();
         });
   }
 
   /**
-   * Deletes a page of matching non-running jobs in query order. Running jobs do not count toward
-   * the limit. Concurrent changes that stop selected jobs matching the filters or cursor can reduce
-   * the returned batch size. Unfiltered deletion requires {@code all=true}.
+   * Deletes a page of matching jobs and returns them in query order. Running jobs, and on Postgres
+   * jobs that another transaction is changing, are skipped and don't count toward the limit.
+   * Unfiltered deletion requires {@code all=true}.
    */
   public List<Job<JsonNode>> deleteMany(JobQuery query, boolean all) {
     return river.transaction(connection -> deleteMany(connection, query, all));
@@ -132,29 +140,17 @@ public final class Jobs {
     return river.transaction(
         connection,
         c -> {
-          // Reserve SQLite's writer before listing so another commit cannot invalidate the
-          // snapshot.
-          if (river.database().dialect() == Database.Dialect.SQLITE)
-            try (var statement = Sql.prepare(c, Sql.query(river.database(), "writer_lock"))) {
-              statement.executeUpdate();
-            }
-          var result = new ArrayList<Job<JsonNode>>();
-          var jobs = list(c, query, true).jobs();
-          var params = new ArrayList<Object>();
-          String sql = query.deleteSql(river.database(), params);
-          try (var statement = Sql.prepare(c, sql, params.toArray())) {
-            for (var job : jobs) {
-              statement.setLong(params.size() + 1, job.id());
-              try (var rows = statement.executeQuery()) {
-                // Recheck every filter atomically: a peer may have updated this job since listing.
-                if (!rows.next()) continue;
-                var deleted = river.read(rows);
-                river.pilot().afterDelete(c, river.driver(), deleted);
-                result.add(deleted);
-              }
-            }
+          var params = new ArrayList<Sql.Param>();
+          String sql = query.sql(river.database(), "JobDeleteMany", params);
+          var deleted = new ArrayList<Job<JsonNode>>();
+          try (var statement = Sql.prepareNamed(c, sql, params.toArray(Sql.Param[]::new));
+              var rows = statement.executeQuery()) {
+            while (rows.next()) deleted.add(river.read(rows));
           }
-          return List.copyOf(result);
+          if (river.database().dialect() == Database.Dialect.SQLITE)
+            deleted.sort(query.comparator());
+          for (var job : deleted) river.pilot().afterDelete(c, river.driver(), job);
+          return List.copyOf(deleted);
         });
   }
 
@@ -202,16 +198,13 @@ public final class Jobs {
 
   /** Lists a page of jobs matching the query. Uses the caller's transaction. */
   public JobQuery.Page list(Connection connection, JobQuery query) {
-    return list(connection, query, false);
-  }
-
-  private JobQuery.Page list(Connection connection, JobQuery query, boolean forDelete) {
     return river.transaction(
         connection,
         transaction -> {
-          var params = new ArrayList<Object>();
-          String sql = query.sql(river.database(), params, forDelete);
-          try (var statement = Sql.prepare(transaction, sql, params.toArray());
+          var params = new ArrayList<Sql.Param>();
+          String sql = query.sql(river.database(), "JobList", params);
+          try (var statement =
+                  Sql.prepareNamed(transaction, sql, params.toArray(Sql.Param[]::new));
               var rows = statement.executeQuery()) {
             var jobs = new ArrayList<Job<JsonNode>>();
             while (rows.next()) jobs.add(river.read(rows));
@@ -223,17 +216,26 @@ public final class Jobs {
         });
   }
 
-  private Job<JsonNode> locked(Connection connection, long id) throws SQLException {
-    if (river.database().dialect() == Database.Dialect.SQLITE)
-      try (var statement = Sql.prepare(connection, Sql.query(river.database(), "writer_lock"))) {
-        statement.executeUpdate();
-      }
-    try (var statement = Sql.prepare(connection, Sql.query(river.database(), "lock_get"), id);
+  private record Change(Job<JsonNode> job, boolean changed) {}
+
+  /**
+   * Runs a query that changes one job, and returns the job whether or not it changed. Postgres does
+   * that in one statement. SQLite needs a second one because its CTEs can't change rows.
+   */
+  private Change change(Connection connection, String name, long id, Sql.Param... params)
+      throws SQLException {
+    var all = java.util.Arrays.copyOf(params, params.length + 1);
+    all[params.length] = Sql.param("id", id);
+    boolean postgres = river.database().dialect() == Database.Dialect.POSTGRES;
+    String sql = Sql.query(river.database(), name);
+    try (var statement = Sql.prepareNamed(connection, sql, all);
         var rows = statement.executeQuery()) {
-      if (!rows.next())
+      if (rows.next()) return new Change(river.read(rows), !postgres || rows.getBoolean("changed"));
+      // Looking again could find a job that a peer inserted since, which nothing was done to.
+      if (postgres)
         throw new RiverException(RiverException.Code.NOT_FOUND, "Job " + id + " not found");
-      return river.read(rows);
     }
+    return new Change(get(connection, id), false);
   }
 
   /** Makes a job available for another attempt. */
@@ -246,21 +248,10 @@ public final class Jobs {
     return river.transaction(
         connection,
         c -> {
-          var before = locked(c, id);
-          try (var statement =
-                  Sql.prepare(
-                      c,
-                      Sql.query(river.database(), "retry"),
-                      river.database().timestamp(clock.instant()),
-                      id,
-                      river.database().timestamp(clock.instant()));
-              var rows = statement.executeQuery()) {
-            boolean updated = rows.next();
-            var job = updated ? river.read(rows) : before;
-            river.pilot().afterStateChange(c, river.driver(), job);
-            if (updated) river.notifyInsert(c, job.queue());
-            return job;
-          }
+          var retried = change(c, "JobRetry", id, Sql.param("now", river.queryTime()));
+          river.pilot().afterStateChange(c, river.driver(), retried.job());
+          if (retried.changed()) river.notifyInsert(c, retried.job().queue());
+          return retried.job();
         });
   }
 
@@ -282,11 +273,22 @@ public final class Jobs {
   public Job<JsonNode> update(Connection connection, long id, JobUpdateOptions options) {
     var updates = Objects.requireNonNull(options, "options").metadataUpdates();
     if (updates.isEmpty()) return get(connection, id);
+    String encoded = Json.encode(updates);
     return river.transaction(
         connection,
         c -> {
           try (var statement =
-                  Sql.prepare(c, Sql.query(river.database(), "update"), Json.encode(updates), id);
+                  Sql.prepareNamed(
+                      c,
+                      Sql.query(river.database(), "JobUpdate"),
+                      Sql.param("expected_attempt", null),
+                      Sql.param("expected_attempt_do_check", false),
+                      Sql.param("expected_attempted_at", null),
+                      Sql.param("expected_attempted_at_do_check", false),
+                      Sql.param("id", id),
+                      Sql.param("metadata", encoded),
+                      Sql.param("metadata_do_merge", true),
+                      Sql.param("metadata_updates", encoded));
               var rows = statement.executeQuery()) {
             if (!rows.next())
               throw new RiverException(RiverException.Code.NOT_FOUND, "Job " + id + " not found");

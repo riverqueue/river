@@ -79,6 +79,8 @@
   skips a notification soon after its client sent another one for the same queue.
 - Java checks that a queue isn't paused in the same statement that claims its
   jobs. Go relies on its producers learning about the pause.
+- `client.jobs().deleteMany` returns jobs in query order on SQLite too, where Go
+  orders them by ID.
 - SQLite follows Go's JSONB storage and millisecond timestamp representation;
   Postgres uses microsecond timestamps. These are shared storage contracts,
   not configurable Java serialization choices.

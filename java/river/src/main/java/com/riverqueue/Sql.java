@@ -16,7 +16,7 @@ import java.util.regex.Pattern;
 final class Sql {
   // Comments and string literals are matched first so that parameter names inside them are ignored.
   private static final Pattern PARAMETER =
-      Pattern.compile("--[^\\n]*|/\\*(?s:.*?)\\*/|'(?:[^']|'')*'|@([a-z_]+)");
+      Pattern.compile("--[^\\n]*|/\\*(?s:.*?)\\*/|'(?:[^']|'')*'|@([a-z][a-z0-9_]*)");
 
   // String literals and quoted identifiers are matched first, which leaves comment markers inside
   // them alone.
