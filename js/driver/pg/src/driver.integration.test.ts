@@ -2283,6 +2283,70 @@ describe("PgDriver integration", () => {
     }
   });
 
+  it("keeps a job retried while it's being cleaned", async () => {
+    const queue = `${filePrefix}_clean_retried`;
+    const finalizedAt = Temporal.Instant.from("2026-08-30T11:00:00Z");
+    const [deleted, retried] = await driver.jobInsertMany([
+      insertParams(queue, { queue }),
+      insertParams(queue, { queue }),
+    ]);
+    await pool.query(
+      `UPDATE river_job
+       SET finalized_at = $2::timestamptz, state = 'completed'
+       WHERE queue = $1`,
+      [queue, finalizedAt.toString()]
+    );
+
+    await expect(
+      deleteDuringChange(
+        pool,
+        (tx) => driver.jobRetry(retried!.job.id, { tx }),
+        () =>
+          driver.jobDeleteBefore({
+            completedFinalizedAt: finalizedAt.add({ hours: 1 }),
+            max: 100,
+            queuesIncluded: [queue],
+          })
+      )
+    ).resolves.toBe(1);
+
+    expect(await driver.jobGet(deleted!.job.id)).toBeNull();
+    expect((await driver.jobGet(retried!.job.id))?.state).toBe("available");
+  });
+
+  it("keeps a queue updated while it's being cleaned", async () => {
+    // Old enough that other tests' queues aren't expired.
+    const updatedAt = Temporal.Instant.from("2001-01-01T00:00:00Z");
+    const deleted = `${filePrefix}_clean_expired`;
+    const updated = `${filePrefix}_clean_updated`;
+    for (const name of [deleted, updated]) {
+      await driver.queueUpsert({ name, now: updatedAt, updatedAt });
+    }
+
+    await expect(
+      deleteDuringChange(
+        pool,
+        (tx) =>
+          driver.queueUpsert(
+            { name: updated, now: Temporal.Now.instant() },
+            { tx }
+          ),
+        () =>
+          driver.queueDeleteExpired({
+            max: 100,
+            now: updatedAt.add({ hours: 2 }),
+            retentionSeconds: 3_600,
+          })
+      )
+    ).resolves.toEqual([deleted]);
+
+    const { rows } = await pool.query(
+      "SELECT name FROM river_queue WHERE name = ANY($1::text[])",
+      [[deleted, updated]]
+    );
+    expect(rows).toEqual([{ name: updated }]);
+  });
+
   it("cleans expired queues whose metadata can't be decoded alongside others", async () => {
     const now = Temporal.Instant.from("2026-08-30T12:00:00Z");
     const names = ["a", "b", "c"].map(
@@ -3333,24 +3397,28 @@ describe("PgDriver client stop", () => {
 
   it("waits for a maintenance transaction in flight and leaves none open", async () => {
     const definition = defineJob({ kind: `${filePrefix}_stop` });
-    const inserted = await pool.query<{ id: string }>(
+    await pool.query(
       `INSERT INTO "${schema}".river_job
          (args, finalized_at, kind, max_attempts, queue, state)
-       VALUES ('{}', now() - interval '1 hour', $1, 25, 'default', 'completed')
-       RETURNING id`,
+       VALUES ('{}', now() - interval '1 hour', $1, 25, 'default', 'completed')`,
       [definition.kind]
     );
-    // A lock on the completed job blocks the job cleaner's delete inside
-    // its leader-fenced transaction.
+    // Make the job cleaner's delete wait for a lock held here, inside its
+    // leader-fenced transaction. A lock on the completed job wouldn't work,
+    // because the cleaner skips locked rows.
+    await pool.query(
+      `CREATE FUNCTION "${schema}".block_delete() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(472018); RETURN NULL; END $$;
+       CREATE TRIGGER block_delete BEFORE DELETE ON "${schema}".river_job
+         FOR EACH STATEMENT EXECUTE FUNCTION "${schema}".block_delete()`
+    );
     const blocker = await pool.connect();
     const leaseClient = new pg.Client({ connectionString: TEST_DATABASE_URL });
     await leaseClient.connect();
     try {
       await blocker.query("BEGIN");
-      await blocker.query(
-        `SELECT id FROM "${schema}".river_job WHERE id = $1 FOR UPDATE`,
-        [inserted.rows[0]?.id]
-      );
+      await blocker.query("SELECT pg_advisory_xact_lock(472018)");
       const client = new Client(new PgDriver(pool, { schema }), {
         clientId: `${filePrefix}_stop`,
         maintenance: {
@@ -3403,8 +3471,8 @@ describe("PgDriver client stop", () => {
        RETURNING id`,
       [definition.kind]
     );
-    // A lock on the completed job blocks the job cleaner's delete inside
-    // its leader-fenced transaction.
+    // A lock on the leader row blocks a maintenance transaction at its leader
+    // fence.
     const blocker = await pool.connect();
     const leaseClient = new pg.Client({ connectionString: TEST_DATABASE_URL });
     await leaseClient.connect();
@@ -3583,6 +3651,40 @@ async function waitFor(
   while (!(await predicate())) {
     if (Date.now() > deadline) throw new Error("condition was not reached");
     await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/**
+ * Run `deleteRows` while an open transaction holds the locks taken by
+ * `change`, then commit the transaction. The delete has to finish while the
+ * transaction is open, so this fails if it waits for a changed row instead of
+ * skipping it.
+ */
+async function deleteDuringChange<T>(
+  pool: pg.Pool,
+  change: (tx: pg.PoolClient) => Promise<unknown>,
+  deleteRows: () => Promise<T>
+): Promise<T> {
+  const tx = await pool.connect();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await tx.query("BEGIN");
+    await change(tx);
+    const result = await Promise.race([
+      deleteRows(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("the delete waited for a locked row")),
+          4_000
+        );
+      }),
+    ]);
+    await tx.query("COMMIT");
+    return result;
+  } finally {
+    clearTimeout(timer);
+    await tx.query("ROLLBACK").catch(() => undefined);
+    tx.release();
   }
 }
 

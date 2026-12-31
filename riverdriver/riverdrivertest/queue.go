@@ -9,12 +9,16 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/riverqueue/river/internal/rivercommon"
+	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/testfactory"
 	"github.com/riverqueue/river/rivertype"
 )
 
-func exerciseQueue[TTx any](ctx context.Context, t *testing.T, executorWithTx func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[TTx])) {
+func exerciseQueue[TTx any](ctx context.Context, t *testing.T,
+	driverWithSchema func(ctx context.Context, t *testing.T, opts *riverdbtest.TestSchemaOpts) (riverdriver.Driver[TTx], string),
+	executorWithTx func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[TTx]),
+) {
 	t.Helper()
 
 	type testBundle struct {
@@ -149,6 +153,35 @@ func exerciseQueue[TTx any](ctx context.Context, t *testing.T, executorWithTx fu
 		deletedQueueNames, err := exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{Max: 10, RetentionPeriod: 24 * time.Hour})
 		require.NoError(t, err)
 		require.Equal(t, []string{expiredQueue.Name}, deletedQueueNames)
+	})
+
+	t.Run("QueueDeleteExpired_KeepsQueueUpdatedDuringDelete", func(t *testing.T) {
+		t.Parallel()
+
+		driver, schema := driverWithSchema(ctx, t, nil)
+		if driver.DatabaseName() != riverdriver.DatabaseNamePostgres {
+			t.Skip("SQLite allows only one writer at a time, so a queue can't change during a delete")
+		}
+		exec := driver.GetExecutor()
+
+		now := time.Now()
+		deletedQueue := testfactory.Queue(ctx, t, exec, &testfactory.QueueOpts{Schema: schema, UpdatedAt: new(now.Add(-25 * time.Hour))})
+		updatedQueue := testfactory.Queue(ctx, t, exec, &testfactory.QueueOpts{Schema: schema, UpdatedAt: new(now.Add(-25 * time.Hour))})
+
+		deletedQueueNames := deleteDuringChange(ctx, t, exec,
+			func(execTx riverdriver.ExecutorTx) error {
+				_, err := execTx.QueueCreateOrSetUpdatedAt(ctx, &riverdriver.QueueCreateOrSetUpdatedAtParams{Name: updatedQueue.Name, Schema: schema, UpdatedAt: &now})
+				return err
+			},
+			func(ctx context.Context) ([]string, error) {
+				return exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{Max: 100, RetentionPeriod: 24 * time.Hour, Schema: schema})
+			},
+		)
+		require.Equal(t, []string{deletedQueue.Name}, deletedQueueNames)
+
+		updatedQueue, err := exec.QueueGet(ctx, &riverdriver.QueueGetParams{Name: updatedQueue.Name, Schema: schema})
+		require.NoError(t, err)
+		require.WithinDuration(t, now, updatedQueue.UpdatedAt, time.Millisecond)
 	})
 
 	t.Run("QueueGet", func(t *testing.T) {

@@ -44,7 +44,13 @@ const REINDEX_CLEANUP_TIMEOUT_MS = 15_000;
  */
 const REINDEX_STATEMENT = "/* river:reindex */";
 
-/** Delete terminal jobs below configured retention horizons. */
+/**
+ * Delete terminal jobs below configured retention horizons.
+ *
+ * Rows are locked as they're selected so that a job retried meanwhile isn't
+ * deleted: a `DELETE` that waits for the retry would only recheck the ID. Jobs
+ * locked by another transaction are left for a later run.
+ */
 export async function jobDeleteBefore(
   db: PgDatabase,
   params: PgJobDeleteBeforeParams,
@@ -55,7 +61,7 @@ export async function jobDeleteBefore(
     "jobDeleteBefore",
     `
       DELETE FROM ${db.table("river_job")}
-      WHERE id IN (
+      WHERE id = ANY(ARRAY(
         SELECT id
         FROM ${db.table("river_job")}
         WHERE (
@@ -67,7 +73,8 @@ export async function jobDeleteBefore(
           AND ($5::text[] IS NULL OR queue = ANY($5::text[]))
         ORDER BY id ASC
         LIMIT $6::int
-      )
+        FOR UPDATE SKIP LOCKED
+      ))
       RETURNING 1
     `,
     [

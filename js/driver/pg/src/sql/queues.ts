@@ -73,7 +73,12 @@ export async function queueUpsert(
   return toQueueRow(row);
 }
 
-/** Delete stale queue rows, returning the deleted names in order. */
+/**
+ * Delete stale queue rows, returning the deleted names in order.
+ *
+ * Rows are locked as they're selected so that a queue which becomes active
+ * meanwhile isn't deleted. See `jobDeleteBefore`.
+ */
 export async function queueDeleteExpired(
   db: PgDatabase,
   params: {
@@ -90,13 +95,14 @@ export async function queueDeleteExpired(
     "queueDeleteExpired",
     `
       DELETE FROM ${db.table("river_queue")}
-      WHERE name IN (
+      WHERE name = ANY(ARRAY(
         SELECT name FROM ${db.table("river_queue")}
         WHERE updated_at < coalesce($1::timestamptz, now())
           - make_interval(secs => $2::double precision)
         ORDER BY name ASC
         LIMIT $3::int
-      )
+        FOR UPDATE SKIP LOCKED
+      ))
       RETURNING name
     `,
     [instantParameter(params.now), params.retentionSeconds, params.max],

@@ -467,18 +467,26 @@ async fn leader_renews_while_maintenance_is_blocked() {
     use riverqueue::MaintenanceConfig;
 
     let database = PostgresSchema::new("rpp_slow_maintenance").await;
-    let expired = insert_raw_job(&database, "completed", Some(48 * 3_600)).await;
+    insert_raw_job(&database, "completed", Some(48 * 3_600)).await;
 
-    // Hold the expired row so the job cleaner's delete blocks on it.
-    let mut blocker = database.pool.begin().await.unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM {} WHERE id = $1 FOR UPDATE",
-        database.table("river_job")
+    // Make the job cleaner's delete wait for a lock held here. A lock on the
+    // expired row wouldn't work, because the cleaner skips locked rows.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_advisory_xact_lock(472019); RETURN NULL; END $$; \
+         CREATE TRIGGER block_delete BEFORE DELETE ON {table} \
+             FOR EACH STATEMENT EXECUTE FUNCTION {function}()",
+        function = database.table("block_delete"),
+        table = database.table("river_job"),
     )))
-    .bind(expired)
-    .execute(&mut *blocker)
+    .execute(&database.pool)
     .await
     .unwrap();
+    let mut blocker = database.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(472019)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
 
     let client = Client::builder(
         PostgresDatabase::new(database.pool.clone()).with_schema(database.schema.clone()),
@@ -525,7 +533,7 @@ async fn leader_renews_while_maintenance_is_blocked() {
         }
     })
     .await
-    .expect("the job cleaner should block on the locked row");
+    .expect("the job cleaner should block on the lock");
 
     // The lease keeps being renewed within the same term while maintenance is
     // stuck, rather than waiting for the blocked service.

@@ -244,9 +244,9 @@ WHERE id=? AND attempt=? AND attempted_at=? RETURNING {columns}
 SELECT pg_advisory_unlock(1789812276)
 
 -- name: delete_finalized
-DELETE FROM {schema}river_job WHERE id IN (SELECT id FROM {schema}river_job
+DELETE FROM {schema}river_job WHERE id = ANY(ARRAY(SELECT id FROM {schema}river_job
 WHERE state IN ('cancelled','completed','discarded') AND finalized_at < ?
-AND queue NOT IN (SELECT jsonb_array_elements_text(?::jsonb)) AND (? OR queue IN (SELECT jsonb_array_elements_text(?::jsonb))) ORDER BY id LIMIT ?)
+AND queue NOT IN (SELECT jsonb_array_elements_text(?::jsonb)) AND (? OR queue IN (SELECT jsonb_array_elements_text(?::jsonb))) ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED))
 -- name: rescue_select
 SELECT {columns} FROM {schema}river_job WHERE state='running' AND attempted_at<? AND id>? ORDER BY id LIMIT 1000
 
@@ -268,8 +268,8 @@ UPDATE {schema}river_job SET state='available' WHERE id=? AND state IN ('schedul
 UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=metadata || '{"unique_key_conflict":"scheduler_discarded"}'::jsonb,unique_states=set_bit(unique_states,4,0) WHERE id=? AND state IN ('scheduled','retryable')
 
 -- name: clean_jobs
-DELETE FROM {schema}river_job WHERE id IN (SELECT id FROM {schema}river_job WHERE
-(state='cancelled' AND finalized_at<?) OR (state='completed' AND finalized_at<?) OR (state='discarded' AND finalized_at<?) LIMIT 1000)
+DELETE FROM {schema}river_job WHERE id = ANY(ARRAY(SELECT id FROM {schema}river_job WHERE
+(state='cancelled' AND finalized_at<?) OR (state='completed' AND finalized_at<?) OR (state='discarded' AND finalized_at<?) LIMIT 1000 FOR UPDATE SKIP LOCKED))
 -- name: clean_queues
 DELETE FROM {schema}river_queue WHERE updated_at<now()-make_interval(secs => ?)
 

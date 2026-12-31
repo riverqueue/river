@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed the job cleaner on Postgres deleting a finished job that was being retried at the same time, so that the retry never ran. [PR #1662](https://github.com/riverqueue/river/pull/1662).
+
+  If a cancelled, completed, or discarded job was past its retention period and was retried just as the cleaner selected it, the cleaner waited for the retry to commit and then deleted the job even though it was available again. The cleaner now locks the rows it selects, and leaves any that another transaction has locked for a later run. No migration or configuration change is needed.
 - Leader election, queue heartbeats, and queue pause, resume, and update now use the database's clock instead of the client's, like River for Go, unless the application configures its own clock. Previously, a client whose clock ran fast could take over a peer's current leadership lease, leaving two leaders, and one whose clock ran slow could leave an expired lease in place. [PR #1652](https://github.com/riverqueue/river/pull/1652).
 - Cleanup of unused queues now uses the database's clock to decide which queues have expired, so a leader whose own clock is far ahead no longer deletes queues that are still in use. [PR #1652](https://github.com/riverqueue/river/pull/1652).
 - Fixed uniqueness by arguments rejecting arguments that don't encode to a JSON object, such as a list or string. They're now hashed whole, matching River for Go. If uniqueness is limited to selected fields, those fields match nothing in such arguments, so all of these jobs with the same kind count as duplicates. Unique keys for object arguments are unchanged. [PR #1664](https://github.com/riverqueue/river/pull/1664).

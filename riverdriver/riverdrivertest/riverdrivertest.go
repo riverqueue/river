@@ -13,6 +13,8 @@ import (
 
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
+	"github.com/riverqueue/river/rivershared/riversharedtest"
+	"github.com/riverqueue/river/rivershared/util/dbutil"
 )
 
 // Exercise fully exercises a driver. The driver's listener is exercised if
@@ -42,9 +44,9 @@ func Exercise[TTx any](ctx context.Context, t *testing.T,
 	exerciseJobInsert(ctx, t, driverWithSchema, executorWithTx)
 	exerciseJobRead(ctx, t, executorWithTx)
 	exerciseJobUpdate(ctx, t, driverWithSchema, executorWithTx)
-	exerciseJobDelete(ctx, t, executorWithTx)
+	exerciseJobDelete(ctx, t, driverWithSchema, executorWithTx)
 	exerciseLeader(ctx, t, executorWithTx)
-	exerciseQueue(ctx, t, executorWithTx)
+	exerciseQueue(ctx, t, driverWithSchema, executorWithTx)
 }
 
 const testClientID = "test-client-id"
@@ -115,6 +117,32 @@ func exerciseDriverPool[TTx any](ctx context.Context, t *testing.T,
 			require.FailNow(t, "Don't know how to check SupportsListenNotify for: "+driver.DatabaseName())
 		}
 	})
+}
+
+// deleteDuringChange runs deleteFunc while an open transaction holds the locks
+// taken by changeFunc, then commits the transaction and returns deleteFunc's
+// result. The delete has to finish while the transaction is open, so this fails
+// if it waits for a changed row instead of skipping it. Postgres only.
+func deleteDuringChange[T any](ctx context.Context, t *testing.T, exec riverdriver.Executor,
+	changeFunc func(execTx riverdriver.ExecutorTx) error,
+	deleteFunc func(ctx context.Context) (T, error),
+) T {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(ctx, riversharedtest.WaitTimeout())
+	defer cancel()
+
+	execTx, err := exec.Begin(ctx)
+	require.NoError(t, err)
+	defer dbutil.RollbackWithoutCancel(ctx, execTx)
+
+	require.NoError(t, changeFunc(execTx))
+
+	result, err := deleteFunc(ctx)
+	require.NoError(t, err, "delete should skip rows locked by another transaction")
+
+	require.NoError(t, execTx.Commit(ctx))
+	return result
 }
 
 func requireMissingRelation(t *testing.T, err error, schema, missingRelation string) {
