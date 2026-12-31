@@ -23,7 +23,16 @@ import {
   type PilotDatabase,
   type PilotHost,
 } from "riverqueue/unstable-driver";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 import { PgDriver, testPgDriver } from "./driver.js";
 
@@ -1646,6 +1655,98 @@ describe("Postgres pilot", () => {
     }
 
     expect(texts).toEqual(['{"retries": 2}']);
+  });
+
+  it("offers a queue's metadata change when this client's clock is ahead", async () => {
+    const queue = `${prefix}_metadata_clock_ahead`;
+    const texts: string[] = [];
+    const { client } = setup(
+      () => ({
+        startProducer: () =>
+          Promise.resolve({
+            configurationChanged: (configuration) => {
+              texts.push(configuration.metadataText);
+            },
+          }),
+      }),
+      {
+        clientId: `${prefix}_metadata_clock_ahead`,
+        leaderElectionDisabled: true,
+        // Only the notification can deliver the change in time.
+        queueControlPollInterval: { hours: 1 },
+        queues: { [queue]: { maxWorkers: 1 } },
+        workers: new Workers().add(job, () => undefined),
+      }
+    );
+    const systemNow = Temporal.Now.instant.bind(Temporal.Now);
+    vi.spyOn(Temporal.Now, "instant").mockImplementation(() =>
+      systemNow().add({ hours: 1 })
+    );
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+
+    const run = await client.start();
+    const { rows } = await admin.query<{ database_clock: boolean }>(
+      `SELECT created_at <= now() AND updated_at <= now() AS database_clock
+       FROM river_queue WHERE name = $1`,
+      [queue]
+    );
+    try {
+      await new Client(new PgDriver(admin)).queues.update(queue, {
+        metadata: { retries: 2 },
+      });
+      await waitFor(() => texts.length === 1, 4_000);
+    } finally {
+      await run.stop();
+    }
+
+    expect(texts).toEqual(['{"retries": 2}']);
+    // The database's clock sets the queue's times, like River for Go.
+    expect(rows).toEqual([{ database_clock: true }]);
+  });
+
+  it("offers a queue's metadata change after a heartbeat from a client whose clock is ahead", async () => {
+    const queue = `${prefix}_metadata_peer_ahead`;
+    const texts: string[] = [];
+    const { client } = setup(
+      () => ({
+        startProducer: () =>
+          Promise.resolve({
+            configurationChanged: (configuration) => {
+              texts.push(configuration.metadataText);
+            },
+          }),
+      }),
+      {
+        clientId: `${prefix}_metadata_peer_ahead`,
+        leaderElectionDisabled: true,
+        queueControlPollInterval: { milliseconds: 20 },
+        queues: { [queue]: { maxWorkers: 1 } },
+        workers: new Workers().add(job, () => undefined),
+      }
+    );
+
+    const run = await client.start();
+    try {
+      // A client that writes its own clock's time heartbeats the queue, along
+      // with a change that shows this client read that row.
+      await admin.query(
+        `UPDATE river_queue
+         SET metadata = '{"retries": 1}', updated_at = now() + interval '1 hour'
+         WHERE name = $1`,
+        [queue]
+      );
+      await waitFor(() => texts.length === 1, 4_000);
+      await new Client(new PgDriver(admin)).queues.update(queue, {
+        metadata: { retries: 2 },
+      });
+      await waitFor(() => texts.length === 2, 4_000);
+    } finally {
+      await run.stop();
+    }
+
+    expect(texts).toEqual(['{"retries": 1}', '{"retries": 2}']);
   });
 
   it("requires a pool-backed driver", async () => {

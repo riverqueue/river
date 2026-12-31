@@ -2399,10 +2399,14 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
     params: QueueUpdateParams,
     options?: InsertDriverOptions<Transaction>
   ): BackendResult<QueueRow | null>;
-  /** Refresh one locally configured queue without replacing its controls. */
+  /**
+   * Refresh one locally configured queue without replacing its controls. A
+   * null `now` uses the database's current time, like River for Go, so its
+   * timestamps are comparable with those the database sets elsewhere.
+   */
   runtimeQueueUpsert?(
     name: string,
-    now: Temporal.Instant,
+    now: Temporal.Instant | null,
     options?: RuntimeWaitOptions
   ): BackendResult<QueueRow>;
   /**

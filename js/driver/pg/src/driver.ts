@@ -734,11 +734,15 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
    */
   runtimeQueueUpsert(
     name: string,
-    now: Temporal.Instant,
+    now: Temporal.Instant | null,
     options?: RuntimeWaitOptions
   ): Promise<QueueRow> {
     return this.#db.withConnection(options?.signal, (connection) =>
-      queueSql.queueUpsert(this.#db, { name, now }, connection)
+      queueSql.queueUpsert(
+        this.#db,
+        now === null ? { name } : { name, now },
+        connection
+      )
     );
   }
 

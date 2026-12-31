@@ -301,6 +301,7 @@ export class RuntimeController {
       guard: (task: Promise<void>) => this.#guard(task),
       logger: settings.logger,
       now: () => this.#now(),
+      nowOrNull: () => dependencies.now?.() ?? null,
       operations: binding.operations,
       random,
       runSignal: this.#runAbort.signal,

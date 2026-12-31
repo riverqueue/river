@@ -232,7 +232,8 @@ class FakeRuntimeDriver implements RuntimeDriver {
     return null;
   }
 
-  runtimeQueueUpsert(name: string, now: Temporal.Instant): QueueRow {
+  runtimeQueueUpsert(name: string, at: Temporal.Instant | null): QueueRow {
+    const now = at ?? Temporal.Now.instant();
     const existing = this.queues.get(name);
     if (existing !== undefined) {
       const refreshed = { ...existing, updatedAt: now };
@@ -4380,7 +4381,7 @@ describe("Client runtime database faults", () => {
     Object.defineProperty(driver, "runtimeQueueUpsert", {
       value: async (
         name: string,
-        at: Temporal.Instant,
+        at: Temporal.Instant | null,
         options?: { signal?: AbortSignal }
       ) => {
         if (name === "broken" && options?.signal !== undefined) {
@@ -4915,7 +4916,7 @@ describe("Client runtime database faults", () => {
     Object.defineProperty(driver, "runtimeQueueUpsert", {
       value: (
         _name: string,
-        _now: Temporal.Instant,
+        _now: Temporal.Instant | null,
         options?: { readonly signal?: AbortSignal }
       ) =>
         new Promise<never>((_resolve, reject) => {
