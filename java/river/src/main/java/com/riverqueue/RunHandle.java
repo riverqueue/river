@@ -2382,11 +2382,7 @@ public final class RunHandle implements AutoCloseable {
                     ? Job.State.DISCARDED
                     : Job.State.RETRYABLE;
         Instant scheduled = job.scheduledAt();
-        if (!state.isFinalized()) {
-          Duration delay = retryDelay(job, now);
-          scheduled = now.plus(delay);
-          if (bypassScheduler(delay)) state = Job.State.AVAILABLE;
-        }
+        if (!state.isFinalized()) scheduled = now.plus(retryDelay(job, now));
         String error =
             Json.encode(
                 new Job.AttemptError(now, job.attempt(), "Stuck job rescued by JobRescuer", ""));
@@ -2395,15 +2391,13 @@ public final class RunHandle implements AutoCloseable {
       if (!ownsTerm(term)) return;
       try {
         if (!rescues.isEmpty()) {
-          var ready =
-              river.transaction(
-                  c -> {
-                    // Attempts may have started here since, including while waiting to connect.
-                    rescues.removeIf(rescue -> latest.containsKey(rescue.id()));
-                    return rescueMany(c, rescues, now, horizon);
-                  });
-          // Only committed rescues may wake fetching; use the database's timestamp precision.
-          fetchWakeups.addAll(ready);
+          river.transaction(
+              c -> {
+                // Attempts may have started here since, including while waiting to connect.
+                rescues.removeIf(rescue -> latest.containsKey(rescue.id()));
+                rescueMany(c, rescues, now, horizon);
+                return null;
+              });
         }
       } catch (RuntimeException error) {
         rescueBatch.failed(error, System.nanoTime());
@@ -2418,17 +2412,9 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
-  /** Returns wake-ups for the rescued jobs that skip the scheduler. */
-  private List<FetchWakeup> rescueMany(
-      Connection connection, List<Rescue> rescues, Instant now, Instant horizon)
+  private void rescueMany(Connection connection, List<Rescue> rescues, Instant now, Instant horizon)
       throws SQLException {
     var database = river.database();
-    var available =
-        rescues.stream()
-            .filter(rescue -> rescue.state() == Job.State.AVAILABLE)
-            .map(Rescue::id)
-            .collect(java.util.stream.Collectors.toSet());
-    var ready = new ArrayList<FetchWakeup>();
     java.util.function.Function<Rescue, Instant> finalizedAt =
         rescue -> rescue.state().isFinalized() ? now : null;
     if (database.dialect() == Database.Dialect.POSTGRES)
@@ -2445,35 +2431,22 @@ public final class RunHandle implements AutoCloseable {
                   "state", database.array("text", map(rescues, rescue -> rescue.state().value()))),
               Sql.param("stuck_horizon", database.timestamp(horizon)))) {
         database.limit(statement, BatchSize.QUERY_TIMEOUT);
-        try (var rows = statement.executeQuery()) {
-          while (rows.next()) wakeRescued(rows, available, ready);
-        }
+        statement.executeUpdate();
       }
     else
       for (var rescue : rescues)
         try (var statement =
-                Sql.prepareNamed(
-                    connection,
-                    Sql.query(database, "JobRescue"),
-                    Sql.param("error", rescue.error()),
-                    Sql.param("finalized_at", database.timestamp(finalizedAt.apply(rescue))),
-                    Sql.param("id", rescue.id()),
-                    Sql.param("scheduled_at", database.timestamp(rescue.scheduled())),
-                    Sql.param("state", rescue.state().value()),
-                    Sql.param("stuck_horizon", database.timestamp(horizon)));
-            var rows = statement.executeQuery()) {
-          while (rows.next()) wakeRescued(rows, available, ready);
+            Sql.prepareNamed(
+                connection,
+                Sql.query(database, "JobRescue"),
+                Sql.param("error", rescue.error()),
+                Sql.param("finalized_at", database.timestamp(finalizedAt.apply(rescue))),
+                Sql.param("id", rescue.id()),
+                Sql.param("scheduled_at", database.timestamp(rescue.scheduled())),
+                Sql.param("state", rescue.state().value()),
+                Sql.param("stuck_horizon", database.timestamp(horizon)))) {
+          statement.executeUpdate();
         }
-    return ready;
-  }
-
-  private static void wakeRescued(
-      java.sql.ResultSet rows, java.util.Set<Long> available, List<FetchWakeup> ready)
-      throws SQLException {
-    if (available.contains(rows.getLong("id")))
-      ready.add(
-          new FetchWakeup(
-              Database.instant(rows.getString("scheduled_at")), rows.getString("queue"), true));
   }
 
   private static <A, B> List<B> map(List<A> values, java.util.function.Function<A, B> operation) {

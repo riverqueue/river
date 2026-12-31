@@ -640,7 +640,6 @@ SET
 WHERE id = @id
     AND state = 'running'
     AND attempted_at < cast(@stuck_horizon AS text)
-RETURNING id, queue, scheduled_at
 
 -- Notes on IndexesExist:
 --

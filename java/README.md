@@ -964,9 +964,8 @@ Leadership leases last `serviceInterval` plus ten seconds, keeping the same
 renewal margin even when the interval is increased.
 `serviceInterval` also controls maintenance and queue heartbeats. It must be
 positive and shorter than one day, the retention period for inactive queues.
-Short retries and snoozes, including rescued retries, use timed fetch wake-ups
-when they are due before the next maintenance interval. Rescued jobs also notify
-their queue's peers when due.
+Short retries and snoozes use timed fetch wake-ups when they are due before the
+next maintenance interval.
 
 ## Development
 

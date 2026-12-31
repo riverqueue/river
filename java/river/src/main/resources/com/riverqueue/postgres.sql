@@ -786,7 +786,6 @@ FROM (
 WHERE river_job.id = updated_job.id
     AND river_job.state = 'running'
     AND river_job.attempted_at < @stuck_horizon::timestamptz
-RETURNING river_job.id, river_job.queue, river_job.scheduled_at
 
 -- name: IndexesExist
 WITH index_names AS (

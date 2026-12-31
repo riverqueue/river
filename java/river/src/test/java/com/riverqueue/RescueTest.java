@@ -2,19 +2,14 @@ package com.riverqueue;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import javax.sql.DataSource;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -286,16 +281,12 @@ class RescueTest {
     assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = {"local", "peer", "peer_claim_retry", "peer_notification_retry"})
+  /** The scheduler makes rescued jobs available, no matter how soon they're due. */
+  @Test
   @SuppressWarnings("try") // Resources intentionally scope background activity.
-  void shortRescuedRetriesWakeFetchingBeforeMaintenance(String mode) throws Exception {
-    boolean peer = !mode.equals("local");
+  void rescuedJobsAreRetriedByTheScheduler() throws Exception {
     var database = databases.open(directory.resolve("river.db"));
-    var maintained = new CompletableFuture<Void>();
-    var failNotification = new AtomicBoolean(mode.equals("peer_notification_retry"));
-    var failClaim = new AtomicBoolean(mode.equals("peer_claim_retry"));
-    var client = new Client(failingNotifications(database, maintained, failNotification));
+    var client = new Client(database);
     var inserted = client.insert(TYPE, "abandoned").job();
     client.transaction(
         connection -> {
@@ -311,121 +302,36 @@ class RescueTest {
           }
           return null;
         });
+    var rescued = new CompletableFuture<Job<?>>();
     var worked = new CompletableFuture<Job<String>>();
     var errors = new LinkedBlockingQueue<Throwable>();
-    var listening = new CompletableFuture<Void>();
-    var fetched = new CompletableFuture<Void>();
-    var peerClient =
-        new Client(database)
-            .withPilot(
-                new Pilot() {
-                  @Override
-                  public List<Client.Decoded> claim(
-                      Connection connection,
-                      Client.Driver driver,
-                      Claim claim,
-                      Client.Transaction<List<Client.Decoded>> next)
-                      throws Exception {
-                    listening.get(5, TimeUnit.SECONDS);
-                    var rows = next.run(connection);
-                    if (!rows.isEmpty() && failClaim.compareAndSet(true, false))
-                      throw new SQLException("claim temporarily unavailable");
-                    fetched.complete(null);
-                    return rows;
-                  }
-                });
-    try (var follower =
-        peer
-            ? peerClient.toBuilder()
-                .queue("default", 1)
-                .leadership(false)
-                .pollInterval(Duration.ofHours(1))
-                .serviceInterval(Duration.ofHours(1))
-                .stopTimeout(Duration.ofSeconds(5))
-                .errorHandler(errors::add)
-                .observe(
-                    event -> {
-                      if (event.equals("listen_ready")) listening.complete(null);
-                    })
-                .worker(TYPE, context -> worked.complete(context.job()))
-                .build()
-                .start()
-            : null) {
-      if (peer) fetched.get(5, TimeUnit.SECONDS);
-      try (var workers =
-          client.toBuilder()
-              .queue(peer ? "other" : "default", 1)
-              .pollOnly(true)
-              .pollInterval(Duration.ofHours(1))
-              .serviceInterval(Duration.ofHours(1))
-              .stopTimeout(Duration.ofSeconds(5))
-              .retryPolicy(job -> Duration.ofSeconds(1))
-              .observe(
-                  event -> {
-                    if (event.equals("rescue_check")) maintained.complete(null);
-                  })
-              .errorHandler(errors::add)
-              .worker(TYPE, context -> worked.complete(context.job()))
-              .build()
-              .start()) {
-        maintained.get(5, TimeUnit.SECONDS);
-        var rescued = client.jobs().get(inserted.id());
-        assertEquals(Job.State.AVAILABLE, rescued.state());
-        var attempt = worked.get(5, TimeUnit.SECONDS);
-        assertEquals(inserted.id(), attempt.id());
-        assertEquals(2, attempt.attempt());
-        assertFalse(attempt.attemptedAt().isBefore(rescued.scheduledAt()));
-        assertEquals(1, attempt.metadata().path(Protocol.METADATA_RESCUE_COUNT).asInt());
-        assertEquals(1, attempt.errors().size());
-      }
-    }
-    assertFalse(failNotification.get());
-    assertFalse(failClaim.get());
-    if (mode.equals("peer_claim_retry")) {
-      var error = errors.poll();
-      assertNotNull(error);
-      assertTrue(error.getMessage().contains("default"));
-      assertTrue(error.getMessage().contains("claim temporarily unavailable"));
-      assertInstanceOf(SQLException.class, error.getCause().getCause());
-    }
-    if (mode.equals("peer_notification_retry")) {
-      var error = errors.poll();
-      assertNotNull(error);
-      assertTrue(error.getMessage().contains("notification temporarily unavailable"));
+    try (var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .stopTimeout(Duration.ofSeconds(5))
+            // Not due yet when the rescuer finishes, but before the next maintenance run.
+            .maintenanceInterval(Duration.ofMillis(1))
+            .serviceInterval(Duration.ofSeconds(2))
+            .retryPolicy(job -> Duration.ofMillis(1500))
+            .observe(
+                event -> {
+                  if (event.equals("rescue_check"))
+                    rescued.complete(client.jobs().get(inserted.id()));
+                })
+            .errorHandler(errors::add)
+            .worker(TYPE, context -> worked.complete(context.job()))
+            .build()
+            .start()) {
+      var job = rescued.get(5, TimeUnit.SECONDS);
+      assertEquals(Job.State.RETRYABLE, job.state());
+      assertNull(job.finalizedAt());
+      var attempt = worked.get(10, TimeUnit.SECONDS);
+      assertEquals(inserted.id(), attempt.id());
+      assertEquals(2, attempt.attempt());
+      assertFalse(attempt.attemptedAt().isBefore(job.scheduledAt()));
+      assertEquals(1, attempt.metadata().path(Protocol.METADATA_RESCUE_COUNT).asInt());
+      assertEquals(1, attempt.errors().size());
     }
     assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
-  }
-
-  private static Database failingNotifications(
-      Database database, CompletableFuture<Void> maintained, AtomicBoolean fail) {
-    if (!fail.get()) return database;
-    var source =
-        (DataSource)
-            Proxy.newProxyInstance(
-                DataSource.class.getClassLoader(),
-                new Class<?>[] {DataSource.class},
-                (proxy, method, args) -> {
-                  if (!method.getName().equals("getConnection"))
-                    throw new UnsupportedOperationException();
-                  var connection = database.connection();
-                  return Proxy.newProxyInstance(
-                      Connection.class.getClassLoader(),
-                      new Class<?>[] {Connection.class},
-                      (ignored, operation, arguments) -> {
-                        if (operation.getName().equals("prepareStatement")
-                            && arguments[0]
-                                .toString()
-                                .matches("(?s).*(pg_notify|INTO river_notification).*")
-                            && maintained.isDone()
-                            && fail.compareAndSet(true, false))
-                          throw new SQLException("notification temporarily unavailable");
-                        try {
-                          return operation.invoke(connection, arguments);
-                        } catch (InvocationTargetException error) {
-                          throw error.getCause();
-                        }
-                      });
-                });
-    return new Database(source, database.dialect()).withSchema(database.schema());
   }
 }
