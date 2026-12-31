@@ -9,6 +9,7 @@ import type {
   RuntimeJobRescue,
   RuntimeLeader,
   RuntimeMaintenanceBatch,
+  RuntimeQueueCleanupParams,
   RuntimeScheduleParams,
 } from "riverqueue/unstable-driver";
 import type { PgDatabase } from "../database.js";
@@ -495,8 +496,7 @@ export function maintenanceTransaction<T>(
 export async function maintenanceCleanQueues(
   db: PgDatabase,
   leader: RuntimeLeader,
-  updatedBefore: Temporal.Instant,
-  limit: number,
+  params: RuntimeQueueCleanupParams,
   batch?: RuntimeMaintenanceBatch
 ): Promise<number> {
   return (
@@ -509,7 +509,11 @@ export async function maintenanceCleanQueues(
         (
           await queueDeleteExpired(
             db,
-            { max: limit, updatedAtHorizon: updatedBefore },
+            {
+              max: params.limit,
+              now: params.now ?? null,
+              retentionSeconds: params.retentionMs / 1_000,
+            },
             { tx }
           )
         ).length

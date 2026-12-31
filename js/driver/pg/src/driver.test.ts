@@ -598,8 +598,7 @@ describe("PgDriver", () => {
 
     const cleaning = pgDriver.maintenanceCleanQueues(
       { electedAt: now, expiresAt: now, leaderId: "leader" },
-      now,
-      10,
+      { limit: 10, retentionMs: 1_000 },
       { signal: controller.signal, timeoutMs: 1_000 }
     );
     controller.abort(new Error("stopping"));

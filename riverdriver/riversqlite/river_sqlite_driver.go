@@ -1297,8 +1297,9 @@ func (e *Executor) QueueCreateOrSetUpdatedAt(ctx context.Context, params *riverd
 
 func (e *Executor) QueueDeleteExpired(ctx context.Context, params *riverdriver.QueueDeleteExpiredParams) ([]string, error) {
 	queues, err := dbsqlc.New().QueueDeleteExpired(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.QueueDeleteExpiredParams{
-		Max:              int64(params.Max),
-		UpdatedAtHorizon: timeString(params.UpdatedAtHorizon),
+		Max:             int64(params.Max),
+		Now:             timeStringNullable(params.Now),
+		RetentionPeriod: durationAsString(params.RetentionPeriod),
 	})
 	if err != nil {
 		return nil, interpretError(err)

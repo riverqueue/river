@@ -925,9 +925,10 @@ type QueueCreateOrSetUpdatedAtParams struct {
 }
 
 type QueueDeleteExpiredParams struct {
-	Max              int
-	Schema           string
-	UpdatedAtHorizon time.Time
+	Max             int
+	Now             *time.Time
+	RetentionPeriod time.Duration
+	Schema          string
 }
 
 type QueueGetParams struct {

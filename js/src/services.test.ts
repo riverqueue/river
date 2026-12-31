@@ -779,7 +779,7 @@ describe("RuntimeServices", () => {
     const observed = new Map<string, number | null | undefined>();
     const driver: RuntimeDriver = {
       ...serviceDriver(shared),
-      maintenanceCleanQueues: (_leader, _before, _limit, batch) => {
+      maintenanceCleanQueues: (_leader, _params, batch) => {
         observed.set("queue_cleaner", batch?.timeoutMs);
         return 0;
       },
@@ -883,7 +883,7 @@ describe("RuntimeServices", () => {
           interrupted(signal),
         maintenanceCleanNotifications: (_leader, _horizon, _limit, batch) =>
           interrupted(batch!.signal),
-        maintenanceCleanQueues: (_leader, _horizon, _limit, batch) =>
+        maintenanceCleanQueues: (_leader, _params, batch) =>
           interrupted(batch!.signal),
         maintenanceGetStuck: (_leader, _horizon, _afterId, _limit, batch) =>
           interrupted(batch!.signal),

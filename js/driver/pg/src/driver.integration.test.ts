@@ -2282,15 +2282,15 @@ describe("PgDriver integration", () => {
   });
 
   it("cleans expired queues whose metadata can't be decoded alongside others", async () => {
-    const horizon = Temporal.Instant.from("2026-08-30T12:00:00Z");
+    const now = Temporal.Instant.from("2026-08-30T12:00:00Z");
     const names = ["a", "b", "c"].map(
       (suffix) => `${filePrefix}_clean_undecodable_${suffix}`
     );
     for (const name of names) {
       await driver.queueUpsert({
         name,
-        now: horizon,
-        updatedAt: horizon.subtract({ hours: 1 }),
+        now,
+        updatedAt: now.subtract({ hours: 2 }),
       });
     }
     await pool.query(
@@ -2305,7 +2305,11 @@ describe("PgDriver integration", () => {
     ))!;
     try {
       await expect(
-        driver.maintenanceCleanQueues(leader, horizon, 100)
+        driver.maintenanceCleanQueues(leader, {
+          limit: 100,
+          now,
+          retentionMs: 3_600_000,
+        })
       ).resolves.toBe(names.length);
       const { rows } = await pool.query(
         "SELECT name FROM river_queue WHERE name = ANY($1::text[])",
@@ -2315,6 +2319,24 @@ describe("PgDriver integration", () => {
     } finally {
       await driver.maintenanceLeaderResign(leader);
     }
+  });
+
+  it("measures a queue's age with the database's clock when no time is given", async () => {
+    const expired = `${filePrefix}_clean_clock_expired`;
+    const recent = `${filePrefix}_clean_clock_recent`;
+    await pool.query(
+      `INSERT INTO river_queue (name, updated_at)
+       VALUES ($1, now() - interval '25 hours'), ($2, now() - interval '23 hours')`,
+      [expired, recent]
+    );
+
+    const deleted = await driver.queueDeleteExpired({
+      max: 1_000,
+      retentionSeconds: 86_400,
+    });
+
+    expect(deleted).toContain(expired);
+    expect(deleted).not.toContain(recent);
   });
 
   it("bounds scheduler, rescuer, and queue cleaner batches with a database timeout", async () => {
@@ -2351,7 +2373,11 @@ describe("PgDriver integration", () => {
         driver.maintenanceGetStuck(leader, now, 0n, 10, batch)
       ).rejects.toMatchObject(timedOut);
       await expect(
-        driver.maintenanceCleanQueues(leader, now, 10, batch)
+        driver.maintenanceCleanQueues(
+          leader,
+          { limit: 10, retentionMs: 86_400_000 },
+          batch
+        )
       ).rejects.toMatchObject(timedOut);
       expect(performance.now() - startedAt).toBeLessThan(3_000);
     } finally {
@@ -3122,7 +3148,8 @@ describe("PgDriver integration", () => {
     });
     const expired = await driver.queueDeleteExpired({
       max: 10,
-      updatedAtHorizon: Temporal.Instant.from("2026-08-30T13:00:00Z"),
+      now: Temporal.Instant.from("2026-08-30T14:00:00Z"),
+      retentionSeconds: 3_600,
     });
     expect(expired).toContain(expiredQueue);
 

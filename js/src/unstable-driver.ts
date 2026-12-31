@@ -154,6 +154,7 @@ export type {
   RuntimeLeader,
   RuntimeMaintenanceBatch,
   RuntimeNotification,
+  RuntimeQueueCleanupParams,
   RuntimeScheduleParams,
   RuntimeWaitOptions,
   QueueListParams,

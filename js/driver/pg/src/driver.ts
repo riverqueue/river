@@ -23,6 +23,7 @@ import type {
   RuntimeLeader,
   RuntimeMaintenanceBatch,
   RuntimeNotification,
+  RuntimeQueueCleanupParams,
   RuntimeScheduleParams,
   RuntimeDriver,
   RuntimeWaitOptions,
@@ -450,7 +451,11 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
    * @internal
    */
   queueDeleteExpired(
-    params: { max: number; updatedAtHorizon: Temporal.Instant },
+    params: {
+      max: number;
+      now?: Temporal.Instant | null;
+      retentionSeconds: number;
+    },
     options?: PgOperationOptions
   ): Promise<readonly string[]> {
     return queueSql.queueDeleteExpired(this.#db, params, options);
@@ -839,15 +844,13 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
   /** @internal */
   maintenanceCleanQueues(
     leader: RuntimeLeader,
-    updatedBefore: Temporal.Instant,
-    limit: number,
+    params: RuntimeQueueCleanupParams,
     batch?: RuntimeMaintenanceBatch
   ): Promise<number> {
     return maintenanceSql.maintenanceCleanQueues(
       this.#db,
       leader,
-      updatedBefore,
-      limit,
+      params,
       batch
     );
   }

@@ -179,6 +179,11 @@ interface RuntimeServicesOptions {
   readonly maintenance: MaintenanceSettings;
   readonly now: () => Temporal.Instant;
   /**
+   * A test clock's time, or null to use the database's current time, like
+   * River for Go's `NowOrNil`. Defaults to null.
+   */
+  readonly nowOrNull?: () => Temporal.Instant | null;
+  /**
    * The rescuer's reads and updates, which the client's pilot may intercept.
    * Defaults to the driver's own.
    */
@@ -217,6 +222,7 @@ export class RuntimeServices {
   readonly #logger: Pick<InternalLogger, "error" | "warn">;
   readonly #maintenance: NormalizedMaintenanceOptions;
   readonly #now: () => Temporal.Instant;
+  readonly #nowOrNull: () => Temporal.Instant | null;
   readonly #operations: PilotOperations;
   readonly #onPeriodicJobsStart: (
     params: PeriodicJobsStartParams
@@ -277,6 +283,7 @@ export class RuntimeServices {
     this.#logger = options.logger ?? internalLogger(resolveLogger(false));
     this.#maintenance = normalizeMaintenance(options.maintenance);
     this.#now = options.now;
+    this.#nowOrNull = options.nowOrNull ?? (() => null);
     this.#operations = options.operations ?? new PilotOperations();
     this.#onPeriodicJobsStart =
       options.onPeriodicJobsStart ?? (() => Promise.resolve());
@@ -353,8 +360,7 @@ export class RuntimeServices {
         "queue_cleaner",
         this.#maintenance.queueCleanerIntervalMs,
         signal,
-        (now, term, termSignal) =>
-          this.#drainQueueCleaner(now, termSignal, term)
+        (_now, term, termSignal) => this.#drainQueueCleaner(termSignal, term)
       ),
     ];
     if (this.#driver.maintenanceCleanNotifications !== undefined) {
@@ -1164,15 +1170,7 @@ export class RuntimeServices {
     return total;
   }
 
-  async #drainQueueCleaner(
-    now: Temporal.Instant,
-    signal: AbortSignal,
-    term: RuntimeLeader
-  ) {
-    const horizon = subtractMilliseconds(
-      now,
-      this.#maintenance.queueRetentionMs
-    );
+  async #drainQueueCleaner(signal: AbortSignal, term: RuntimeLeader) {
     const batcher = this.#batchers.queue_cleaner;
     let total = 0;
     while (!signal.aborted && this.#ownsLeadership(term)) {
@@ -1182,8 +1180,11 @@ export class RuntimeServices {
         async (batch) =>
           (await this.#driver.maintenanceCleanQueues?.(
             term,
-            horizon,
-            limit,
+            {
+              limit,
+              now: this.#nowOrNull(),
+              retentionMs: this.#maintenance.queueRetentionMs,
+            },
             batch
           )) ?? 0
       );

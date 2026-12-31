@@ -1287,11 +1287,11 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		startProducer(t, ctx, ctx, producer)
 		producer.testSignals.ReportedProducerStatus.WaitOrTimeout()
 
-		// Delete the queue by using a future-dated horizon:
+		// Delete the queue by using a future-dated current time:
 		_, err := bundle.exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{
-			Max:              100,
-			Schema:           producer.config.Schema,
-			UpdatedAtHorizon: time.Now().Add(time.Minute),
+			Max:    100,
+			Now:    new(time.Now().Add(time.Minute)),
+			Schema: producer.config.Schema,
 		})
 		require.NoError(t, err)
 

@@ -369,6 +369,7 @@ export class RuntimeController {
             logger: settings.logger,
             maintenance: settings.maintenance,
             now: () => this.#now(),
+            nowOrNull: () => dependencies.now?.() ?? null,
             onPeriodicJobsStart: (params) => this.#onPeriodicJobsStart(params),
             operations: binding.operations,
             periodicJobStore:
