@@ -426,6 +426,56 @@ RSpec.describe River::ClientRuntime do
     expect(fetched).to be true
   end
 
+  it "reserves a retry after a nonempty fetch without delaying the next fetch" do
+    job = row
+    driver = Object.new
+    driver.define_singleton_method(:queue_get) { |_queue| nil }
+    fetches = 0
+    driver.define_singleton_method(:job_get_available) do |**|
+      fetches += 1
+      (fetches == 1) ? [job] : []
+    end
+    driver.define_singleton_method(:job_fetch_retry_after) { |_queue| (fetches == 1) ? 0.5 : 0.75 }
+    value = runtime(driver: driver)
+    now = 100.0
+    value.define_singleton_method(:monotonic_now) { now }
+    value.define_singleton_method(:launch) { |_| }
+    value.define_singleton_method(:wait) { |duration| now += duration }
+    delay = nil
+    value.define_singleton_method(:wait_for_queue) do |_queue, duration, _generation|
+      delay = duration
+      @stop_requested = true
+    end
+
+    value.send(:producer_loop, "branch", River::QueueConfig.new(max_workers: 2, fetch_cooldown: 0.125, fetch_poll_interval: 1))
+
+    expect(fetches).to eq(2)
+    expect(delay).to eq(0.375)
+  end
+
+  it "keeps the earliest positive retry across notifications and polls" do
+    driver = Object.new
+    driver.define_singleton_method(:queue_get) { |_queue| nil }
+    driver.define_singleton_method(:job_get_available) { |**| [] }
+    hints = [0.25, 0.75, 1.5, 0.0, nil]
+    driver.define_singleton_method(:job_fetch_retry_after) { |_queue| hints.shift }
+    waits = []
+    value = runtime(driver: driver)
+    now = 100.0
+    value.define_singleton_method(:monotonic_now) { now }
+    value.define_singleton_method(:wait_for_queue) do |_queue, duration, _generation|
+      waits << duration
+      # A notification interrupts the first wait. The regular poll also
+      # must not discard a retry that's still half a second away.
+      now += (waits.length == 1) ? 0.125 : duration
+      @stop_requested = hints.empty?
+    end
+
+    value.send(:producer_loop, "branch", River::QueueConfig.new(max_workers: 1, fetch_poll_interval: 1))
+
+    expect(waits).to eq([0.25, 0.125, 1, 0.5, 1])
+  end
+
   it "honors fetch cooldown even when inserts or completions wake the producer early" do
     now = 100.0
     fetched_at = []

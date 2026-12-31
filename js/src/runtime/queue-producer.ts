@@ -92,6 +92,8 @@ interface QueueRuntime {
   queue: QueueRow | undefined;
   /** The removal of this generation, once one began. */
   removal: Promise<boolean> | undefined;
+  /** Earliest pending claim retry on the monotonic clock, or infinity. */
+  retryAtMs: number;
   session: ProducerSession | undefined;
   readonly signal: AbortSignal;
   /** Settles once the generation started, or failed to. */
@@ -265,6 +267,7 @@ export class QueueProducer {
       pilotSettings: resolved.pilotSettings,
       queue: undefined,
       removal: undefined,
+      retryAtMs: Number.POSITIVE_INFINITY,
       session: undefined,
       signal: link.signal,
       started,
@@ -477,6 +480,9 @@ export class QueueProducer {
     const attempts = new Set<Promise<void>>();
     let claimFailures = 0;
     let databaseLikelyHasMore = false;
+    let finishes = 0;
+    let finishesBeforeClaim = 0;
+    let retryOnFinish = false;
     const { signal } = runtime;
     try {
       while (!signal.aborted) {
@@ -500,6 +506,13 @@ export class QueueProducer {
           if (limit <= 0 || runtime.paused) continue;
           runtime.lastClaimStartedAtMs = performance.now();
           const claimStartedAtMs = runtime.lastClaimStartedAtMs;
+          // Only a claim started after a finish satisfies a pending hint.
+          if (finishes !== finishesBeforeClaim) retryOnFinish = false;
+          finishesBeforeClaim = finishes;
+          // A retry may have come due while waiting for cooldown or capacity.
+          if (claimStartedAtMs >= runtime.retryAtMs) {
+            runtime.retryAtMs = Number.POSITIVE_INFINITY;
+          }
           // Cancellations of jobs not yet worked here that arrive while
           // this claim runs apply to the attempts it starts.
           const cancellations = this.#runner.watchCancellations();
@@ -554,6 +567,20 @@ export class QueueProducer {
               continue;
             }
             claimFailures = 0;
+            retryOnFinish ||= claim.retryOnJobFinish === true;
+            const { retryAfterMs } = claim;
+            if (
+              retryAfterMs !== undefined &&
+              Number.isFinite(retryAfterMs) &&
+              retryAfterMs > 0
+            ) {
+              // A poll or notification can trigger an intervening claim,
+              // but must not push an earlier retry back.
+              runtime.retryAtMs = Math.min(
+                runtime.retryAtMs,
+                performance.now() + retryAfterMs
+              );
+            }
             this.#context.emitMetric({
               duration: measuredDuration(performance.now() - claimStartedAtMs),
               name: "job_get_available_duration",
@@ -593,6 +620,9 @@ export class QueueProducer {
                 releaseCapacity();
                 // The attempt ended and its outcome went to the completer.
                 runtime.session?.jobFinished(job);
+                if (retryOnFinish && finishes === finishesBeforeClaim)
+                  runtime.wake?.();
+                finishes++;
               });
               attempts.add(attempt);
               void attempt.catch((error: unknown) => this.#context.fail(error));
@@ -609,7 +639,11 @@ export class QueueProducer {
           } finally {
             cancellations.end();
           }
-          if (databaseLikelyHasMore) continue;
+          if (
+            databaseLikelyHasMore ||
+            (retryOnFinish && finishes !== finishesBeforeClaim)
+          )
+            continue;
           if (claimedCount > 0) {
             await this.#waitForQueue(runtime, signal);
             continue;
@@ -791,21 +825,33 @@ export class QueueProducer {
     runtime: QueueRuntime,
     signal: AbortSignal
   ): Promise<void> {
-    const remaining =
-      runtime.config.fetchCooldownMs -
-      (performance.now() - runtime.lastClaimStartedAtMs);
-    if (remaining > 0) await abortableDelay(Math.ceil(remaining), signal);
+    for (;;) {
+      const remaining =
+        runtime.config.fetchCooldownMs -
+        (performance.now() - runtime.lastClaimStartedAtMs);
+      if (remaining <= 0) return;
+      await abortableDelay(Math.ceil(remaining), signal);
+    }
   }
 
   #waitForQueue(runtime: QueueRuntime, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return Promise.reject(signal.reason);
+    const pollMs = jitteredPollInterval(
+      runtime.config.pollIntervalMs,
+      this.#context.random
+    );
+    const retryMs = runtime.paused
+      ? Number.POSITIVE_INFINITY
+      : Math.ceil(runtime.retryAtMs - performance.now());
+    if (retryMs <= 0) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const cancel = unrefTimeout(
-        done,
-        jitteredPollInterval(
-          runtime.config.pollIntervalMs,
-          this.#context.random
-        )
+        () => {
+          // Node's timer can fire just before the high-resolution deadline.
+          if (retryMs <= pollMs) runtime.retryAtMs = Number.POSITIVE_INFINITY;
+          done();
+        },
+        Math.min(pollMs, retryMs)
       );
       const onAbort = () => {
         cleanup();

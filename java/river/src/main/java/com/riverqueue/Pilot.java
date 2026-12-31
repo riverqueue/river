@@ -64,6 +64,14 @@ public interface Pilot {
 
   default void leadershipStarted() {}
 
+  /**
+   * After a committed claim, request another attempt after a positive delay. Return zero for no new
+   * request. Regular polls and notifications don't postpone an earlier pending retry.
+   */
+  default java.time.Duration retryAfter(String queue) {
+    return java.time.Duration.ZERO;
+  }
+
   default int workerLimit(String queue, int configured) {
     return configured;
   }
