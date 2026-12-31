@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -147,8 +148,21 @@ public final class Database {
     return new Database(connector, dialect, name);
   }
 
+  /** The schema as queries expect it: null selects the connection's current schema. */
+  String schemaParam() {
+    return schema.isEmpty() ? null : schema;
+  }
+
   String prefix() {
     return schema.isEmpty() ? "" : '"' + schema + "\".";
+  }
+
+  /** Formats a leadership TTL the way each dialect's election queries expect it. */
+  Object ttl(Duration value) {
+    double seconds = value.toNanos() / 1e9;
+    return dialect == Dialect.POSTGRES
+        ? seconds
+        : String.format(java.util.Locale.ROOT, "%.3f seconds", seconds);
   }
 
   Object timestamp(Instant value) {

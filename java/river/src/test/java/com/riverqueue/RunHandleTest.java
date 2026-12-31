@@ -569,12 +569,11 @@ class RunHandleTest {
                   // Persist the control without NOTIFY or a SQLite outbox entry,
                   // as if the listener were disconnected for both operations.
                   try (var statement =
-                      Sql.prepare(
+                      Sql.prepareNamed(
                           connection,
-                          Sql.query(client.database(), paused ? "queue_pause" : "queue_resume"),
-                          client.database().timestamp(Instant.now()),
-                          "default",
-                          "default")) {
+                          Sql.query(client.database(), paused ? "QueuePause" : "QueueResume"),
+                          Sql.param("name", "default"),
+                          Sql.param("now", null))) {
                     assertEquals(1, statement.executeUpdate());
                   }
                   return null;
@@ -670,14 +669,13 @@ class RunHandleTest {
     Instant previousTerm =
         client.transaction(
             connection -> {
-              var now = Instant.now();
               try (var statement =
-                      Sql.prepare(
+                      Sql.prepareNamed(
                           connection,
-                          Sql.query(client.database(), "leader_elect"),
-                          leaderId,
-                          client.database().timestamp(now),
-                          client.database().timestamp(now.plusSeconds(3600)));
+                          Sql.query(client.database(), "LeaderAttemptElect"),
+                          Sql.param("leader_id", leaderId),
+                          Sql.param("now", null),
+                          Sql.param("ttl", client.database().ttl(Duration.ofHours(1))));
                   var rows = statement.executeQuery()) {
                 assertTrue(rows.next());
                 return Database.instant(rows.getString("elected_at"));
@@ -712,11 +710,14 @@ class RunHandleTest {
       client.transaction(
           connection -> {
             try (var statement =
-                Sql.prepare(
+                Sql.prepareNamed(
                     connection,
-                    Sql.query(client.database(), "leader_resign"),
-                    leaderId,
-                    client.database().timestamp(previousTerm))) {
+                    Sql.query(client.database(), "LeaderResign"),
+                    Sql.param("elected_at", client.database().timestamp(previousTerm)),
+                    Sql.param("leader_id", leaderId),
+                    Sql.param("leadership_topic", Protocol.TOPIC_LEADERSHIP),
+                    Sql.param("notify", false),
+                    Sql.param("schema", client.database().schemaParam()))) {
               assertEquals(1, statement.executeUpdate());
             }
             client

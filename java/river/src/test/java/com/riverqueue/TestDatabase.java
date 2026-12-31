@@ -1,9 +1,16 @@
 package com.riverqueue;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
 
@@ -35,6 +42,73 @@ final class TestDatabase implements AfterEachCallback {
     databases.add(database);
     new Migrator(database).migrate();
     return database;
+  }
+
+  /**
+   * Shifts the database's {@code now()} without affecting this process, as when a client runs on a
+   * machine whose clock is wrong. A negative offset makes the client's clock look fast. This is
+   * only possible on Postgres; a SQLite database always shares its clients' clock.
+   */
+  static Database shiftClock(Database database, Duration offset) throws Exception {
+    Assumptions.assumeTrue(database.dialect() == Database.Dialect.POSTGRES);
+    String schema = database.prefix();
+    try (var connection = database.connection();
+        var statement = connection.createStatement()) {
+      statement.execute(
+          "CREATE FUNCTION "
+              + schema
+              + "now() RETURNS timestamptz LANGUAGE sql STABLE AS 'SELECT pg_catalog.now() + "
+              + "make_interval(secs => "
+              + offset.toSeconds()
+              + ")'");
+    }
+    var source =
+        (DataSource)
+            Proxy.newProxyInstance(
+                DataSource.class.getClassLoader(),
+                new Class<?>[] {DataSource.class},
+                (proxy, method, args) -> {
+                  if (!method.getName().equals("getConnection"))
+                    throw new UnsupportedOperationException();
+                  var connection = database.connection();
+                  // Postgres searches pg_catalog first unless the path names it explicitly.
+                  try (var statement = connection.createStatement()) {
+                    statement.execute(
+                        "SET search_path TO \"" + database.schema() + "\", pg_catalog");
+                  } catch (Exception error) {
+                    connection.close();
+                    throw error;
+                  }
+                  return connection;
+                });
+    return new Database(source, database.dialect()).withSchema(database.schema());
+  }
+
+  /** Reports the SQL of every statement prepared through the returned database. */
+  static Database observeQueries(Database database, Consumer<String> observer) {
+    var source =
+        (DataSource)
+            Proxy.newProxyInstance(
+                DataSource.class.getClassLoader(),
+                new Class<?>[] {DataSource.class},
+                (proxy, method, args) -> {
+                  if (!method.getName().equals("getConnection"))
+                    throw new UnsupportedOperationException();
+                  var connection = database.connection();
+                  return Proxy.newProxyInstance(
+                      Connection.class.getClassLoader(),
+                      new Class<?>[] {Connection.class},
+                      (ignored, operation, arguments) -> {
+                        if (operation.getName().equals("prepareStatement"))
+                          observer.accept((String) arguments[0]);
+                        try {
+                          return operation.invoke(connection, arguments);
+                        } catch (InvocationTargetException error) {
+                          throw error.getCause();
+                        }
+                      });
+                });
+    return new Database(source, database.dialect()).withSchema(database.schema());
   }
 
   static Database sqlite(Path file) {

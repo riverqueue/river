@@ -1,3 +1,12 @@
+-- Queries with CamelCase names are copies of Go's queries in
+-- riverdriver/riverpgxv5/internal/dbsqlc. Change them together: only the
+-- `{schema}` and `@parameter` markers and the returned columns may differ.
+-- Queries with snake_case names have no equivalent in Go, or haven't been
+-- aligned with it yet.
+--
+-- Notes on how a query works go in a comment above its `-- name:` line, as in Go.
+-- They aren't sent to the database: comments are removed when queries are loaded.
+
 -- name: columns
 id, args, attempt, attempted_at, array_to_json(attempted_by) AS attempted_by,
 created_at, array_to_json(errors) AS errors, finalized_at, kind, max_attempts,
@@ -7,13 +16,16 @@ unique_key, unique_states
 -- name: get
 SELECT {columns} FROM {schema}river_job WHERE id = ?
 
+-- Notes on insert:
+--
+-- The existing kind is kept on a conflict because it may differ when uniqueness
+-- excludes kind.
 -- name: insert
 INSERT INTO {schema}river_job
 (args, created_at, kind, max_attempts, metadata, priority, queue, scheduled_at, state, tags, unique_key, unique_states)
 VALUES (?::jsonb, ?, ?, ?, ?::jsonb, ?, ?, ?, ?::{schema}river_job_state, ?, ?, ?::bit(8))
 ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL
 AND {schema}river_job_state_in_bitmask(unique_states, state)
--- Keep the existing kind, which may differ when uniqueness excludes kind.
 DO UPDATE SET kind = river_job.kind
 RETURNING {columns}, {duplicate} AS duplicate
 
@@ -107,24 +119,83 @@ queue IN (SELECT jsonb_array_elements_text(?::jsonb)::text)
 -- name: filter_states
 state::text IN (SELECT jsonb_array_elements_text(?::jsonb)::text)
 
--- name: queue_pause
-UPDATE {schema}river_queue SET updated_at=CASE WHEN paused_at IS NULL THEN ? ELSE updated_at END,
-paused_at=coalesce(paused_at, CURRENT_TIMESTAMP) WHERE (?='*' OR name=?)
--- name: queue_resume
-UPDATE {schema}river_queue SET updated_at=CASE WHEN paused_at IS NOT NULL THEN ? ELSE updated_at END,
-paused_at=NULL WHERE (?='*' OR name=?)
--- name: queue_heartbeat
-INSERT INTO {schema}river_queue (name,created_at,updated_at) VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET updated_at=excluded.updated_at
--- name: leader_get
-SELECT leader_id,elected_at FROM {schema}river_leader WHERE name='default'
--- name: leader_elect
-INSERT INTO {schema}river_leader (leader_id,elected_at,expires_at) VALUES (?,?,?) ON CONFLICT(name) DO NOTHING RETURNING elected_at
--- name: leader_expire
-DELETE FROM {schema}river_leader WHERE expires_at < ?
--- name: leader_renew
-UPDATE {schema}river_leader SET expires_at=? WHERE leader_id=? AND elected_at=? AND expires_at >= ?
--- name: leader_resign
-DELETE FROM {schema}river_leader WHERE leader_id=? AND elected_at=?
+-- name: QueuePause
+UPDATE {schema}river_queue
+SET
+    paused_at = CASE WHEN paused_at IS NULL THEN coalesce(@now::timestamptz, now()) ELSE paused_at END,
+    updated_at = CASE WHEN paused_at IS NULL THEN coalesce(@now::timestamptz, now()) ELSE updated_at END
+WHERE CASE WHEN @name::text = '*' THEN true ELSE name = @name END
+
+-- name: QueueResume
+UPDATE {schema}river_queue
+SET
+    paused_at = NULL,
+    updated_at = CASE WHEN paused_at IS NOT NULL THEN coalesce(@now::timestamptz, now()) ELSE updated_at END
+WHERE CASE WHEN @name::text = '*' THEN true ELSE name = @name END
+
+-- name: QueueCreateOrSetUpdatedAt
+INSERT INTO {schema}river_queue (
+    created_at,
+    metadata,
+    name,
+    paused_at,
+    updated_at
+) VALUES (
+    coalesce(@now::timestamptz, now()),
+    coalesce(@metadata::jsonb, '{}'::jsonb),
+    @name::text,
+    coalesce(@paused_at::timestamptz, NULL),
+    coalesce(@updated_at::timestamptz, @now::timestamptz, now())
+) ON CONFLICT (name) DO UPDATE
+SET
+    updated_at = EXCLUDED.updated_at
+RETURNING *
+
+-- name: LeaderAttemptElect
+INSERT INTO {schema}river_leader (
+    leader_id,
+    elected_at,
+    expires_at
+) VALUES (
+    @leader_id,
+    coalesce(@now::timestamptz, now()),
+    coalesce(@now::timestamptz, now()) + make_interval(secs => @ttl)
+)
+ON CONFLICT (name)
+    DO NOTHING
+RETURNING *
+
+-- name: LeaderAttemptReelect
+UPDATE {schema}river_leader
+SET expires_at = coalesce(@now::timestamptz, now()) + make_interval(secs => @ttl)
+WHERE
+    elected_at = @elected_at::timestamptz
+    AND expires_at >= coalesce(@now::timestamptz, now())
+    AND leader_id = @leader_id
+RETURNING *
+
+-- name: LeaderDeleteExpired
+DELETE FROM {schema}river_leader
+WHERE expires_at < coalesce(@now::timestamptz, now())
+
+-- name: LeaderResign
+WITH currently_held_leaders AS (
+    SELECT *
+    FROM {schema}river_leader
+    WHERE
+        elected_at = @elected_at::timestamptz
+        AND leader_id = @leader_id::text
+    FOR UPDATE
+),
+notified_resignations AS (
+    SELECT CASE WHEN @notify::boolean THEN pg_notify(
+        concat(coalesce(@schema::text, current_schema()), '.', @leadership_topic::text),
+        json_build_object('leader_id', leader_id, 'action', 'resigned')::text
+    ) END
+    FROM currently_held_leaders
+)
+DELETE FROM {schema}river_leader USING notified_resignations
+
 -- name: schedule
 UPDATE {schema}river_job SET state='available' WHERE state IN ('scheduled','retryable') AND scheduled_at<=? RETURNING queue
 -- name: notifications
@@ -134,8 +205,12 @@ SELECT id,payload FROM {schema}river_notification WHERE id>? ORDER BY id
 SELECT name,created_at,metadata,paused_at,updated_at FROM {schema}river_queue WHERE name=?
 -- name: queue_list
 SELECT name,created_at,metadata,paused_at,updated_at FROM {schema}river_queue ORDER BY name LIMIT ?
--- name: queue_update
-UPDATE {schema}river_queue SET metadata=?::jsonb,updated_at=? WHERE name=?
+-- name: QueueUpdate
+UPDATE {schema}river_queue
+SET
+    metadata = CASE WHEN @metadata_do_update::boolean THEN @metadata::jsonb ELSE metadata END,
+    updated_at = now()
+WHERE name = @name
 RETURNING name,created_at,metadata,paused_at,updated_at
 
 -- name: claim
@@ -196,7 +271,7 @@ UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=metadata 
 DELETE FROM {schema}river_job WHERE id IN (SELECT id FROM {schema}river_job WHERE
 (state='cancelled' AND finalized_at<?) OR (state='completed' AND finalized_at<?) OR (state='discarded' AND finalized_at<?) LIMIT 1000)
 -- name: clean_queues
-DELETE FROM {schema}river_queue WHERE updated_at<?
+DELETE FROM {schema}river_queue WHERE updated_at<now()-make_interval(secs => ?)
 
 -- name: rescue_update
 UPDATE {schema}river_job SET

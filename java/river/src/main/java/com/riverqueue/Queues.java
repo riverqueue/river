@@ -110,21 +110,21 @@ public final class Queues {
   }
 
   private Queue updateWithinTransaction(Connection connection, String name, Object metadata) {
-    if (metadata == null) return get(connection, name);
-    var value = Json.tree(metadata);
-    if (!value.isObject()) throw new IllegalArgumentException("Queue metadata must be an object");
+    boolean updateMetadata = metadata != null;
+    if (updateMetadata && !Json.tree(metadata).isObject())
+      throw new IllegalArgumentException("Queue metadata must be an object");
     try (var statement =
-            Sql.prepare(
+            Sql.prepareNamed(
                 connection,
-                Sql.query(river.database(), "queue_update"),
-                Json.encode(metadata),
-                river.database().timestamp(Instant.now()),
-                name);
+                Sql.query(river.database(), "QueueUpdate"),
+                Sql.param("metadata", updateMetadata ? Json.encode(metadata) : "{}"),
+                Sql.param("metadata_do_update", updateMetadata),
+                Sql.param("name", name));
         var rows = statement.executeQuery()) {
       if (!rows.next())
         throw new RiverException(RiverException.Code.NOT_FOUND, "Queue not found: " + name);
       var queue = read(rows);
-      river.notify(connection, Protocol.queueMetadataChanged(name, metadata));
+      if (updateMetadata) river.notify(connection, Protocol.queueMetadataChanged(name, metadata));
       return queue;
     } catch (SQLException e) {
       throw Client.databaseError("Update queue", e);
@@ -132,14 +132,12 @@ public final class Queues {
   }
 
   private void control(Connection connection, String name, boolean pause) {
-    var now = river.database().timestamp(Instant.now());
     try (var statement =
-        Sql.prepare(
+        Sql.prepareNamed(
             connection,
-            Sql.query(river.database(), pause ? "queue_pause" : "queue_resume"),
-            now,
-            name,
-            name)) {
+            Sql.query(river.database(), pause ? "QueuePause" : "QueueResume"),
+            Sql.param("name", name),
+            Sql.param("now", river.queryTime()))) {
       if (statement.executeUpdate() == 0 && !name.equals("*"))
         throw new RiverException(RiverException.Code.NOT_FOUND, "Queue not found: " + name);
       river.notify(connection, Protocol.queuePause(name, pause));

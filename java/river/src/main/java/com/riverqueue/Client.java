@@ -543,6 +543,17 @@ public final class Client {
     }
   }
 
+  /**
+   * The time to pass to queries: null, so they use the database's clock, unless the application
+   * configured its own clock. Clients on different machines share a database, so their clocks can't
+   * be compared with each other.
+   */
+  Object queryTime() {
+    return clock.withZone(java.time.ZoneOffset.UTC).equals(Clock.systemUTC())
+        ? null
+        : database.timestamp(clock.instant());
+  }
+
   Pilot pilot() {
     return pilot;
   }

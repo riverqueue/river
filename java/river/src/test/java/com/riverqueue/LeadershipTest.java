@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -16,6 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
@@ -98,6 +100,117 @@ class LeadershipTest {
         reported.complete(null);
       }
     }
+  }
+
+  @ParameterizedTest
+  @Tag("postgres")
+  @ValueSource(longs = {-3600, 3600})
+  void leasesFollowTheDatabaseClock(long offsetSeconds) throws Exception {
+    // The client's clock is an hour ahead of the database's, then an hour behind it.
+    var database =
+        TestDatabase.shiftClock(
+            databases.open(directory.resolve("river.db")), Duration.ofSeconds(offsetSeconds));
+    var client = new Client(database);
+    execute(
+        client,
+        "INSERT INTO "
+            + database.prefix()
+            + "river_leader (elected_at, expires_at, leader_id)"
+            + " VALUES (now(), now() + interval '30 seconds', 'peer')");
+    var checks = new LinkedBlockingQueue<String>();
+    var errors = new LinkedBlockingQueue<Throwable>();
+    try (var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .pollOnly(true)
+            .serviceInterval(Duration.ofMillis(20))
+            .stopTimeout(Duration.ofSeconds(5))
+            .errorHandler(errors::add)
+            .observe(
+                event -> {
+                  if (event.equals("leadership_check")) checks.add(event);
+                })
+            .worker(TYPE, context -> {})
+            .build()
+            .start()) {
+      for (int i = 0; i < 3; i++) assertNotNull(checks.poll(5, TimeUnit.SECONDS));
+      assertFalse(workers.isLeader(), "A peer's current lease must not be taken over");
+      assertEquals(1, leaderCount(client));
+
+      execute(
+          client,
+          "UPDATE "
+              + database.prefix()
+              + "river_leader SET expires_at = now() - interval '1 second'");
+      checks.clear();
+      for (int i = 0; i < 3; i++) assertNotNull(checks.poll(5, TimeUnit.SECONDS));
+      assertTrue(workers.isLeader(), "An expired lease must be replaced");
+      var elected = lease(client);
+      checks.clear();
+      for (int i = 0; i < 3; i++) assertNotNull(checks.poll(5, TimeUnit.SECONDS));
+      var renewed = lease(client);
+      assertEquals(elected.electedAt(), renewed.electedAt());
+      assertTrue(renewed.expiresAt().isAfter(elected.expiresAt()));
+      var expected = Instant.now().plusSeconds(offsetSeconds);
+      for (var time :
+          List.of(
+              renewed.electedAt(),
+              renewed.expiresAt(),
+              client.queues().get("default").createdAt(),
+              client.queues().get("default").updatedAt()))
+        assertTrue(Duration.between(expected, time).abs().compareTo(Duration.ofMinutes(1)) < 0);
+    }
+    assertEquals(0, leaderCount(client), "Stopping must release the lease");
+    assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
+  }
+
+  @Test
+  void aLostTermEndsEvenIfTheNextElectionFails() throws Exception {
+    var database = databases.open(directory.resolve("river.db"));
+    var client = new Client(database);
+    var failing = new AtomicBoolean();
+    var observed =
+        TestDatabase.observeQueries(
+            database,
+            sql -> {
+              if (failing.get() && sql.contains("DELETE FROM") && sql.contains("river_leader"))
+                throw new IllegalStateException("election failed");
+            });
+    var checks = new LinkedBlockingQueue<String>();
+    var errors = new LinkedBlockingQueue<Throwable>();
+    try (var workers =
+        new Client(observed)
+            .toBuilder()
+                .queue("default", 1)
+                .pollOnly(true)
+                .serviceInterval(Duration.ofMillis(20))
+                .stopTimeout(Duration.ofSeconds(5))
+                .errorHandler(errors::add)
+                .observe(
+                    event -> {
+                      if (event.equals("leadership_check")) checks.add(event);
+                    })
+                .worker(TYPE, context -> {})
+                .build()
+                .start()) {
+      assertNotNull(checks.poll(5, TimeUnit.SECONDS));
+      assertTrue(workers.isLeader());
+      failing.set(true);
+      execute(client, "UPDATE " + database.prefix() + "river_leader SET leader_id = 'peer'");
+      assertNotNull(errors.poll(5, TimeUnit.SECONDS));
+      assertFalse(workers.isLeader());
+      failing.set(false);
+    }
+  }
+
+  private static void execute(Client client, String sql) {
+    client.transaction(
+        connection -> {
+          try (var statement = connection.createStatement()) {
+            assertEquals(1, statement.executeUpdate(sql));
+          }
+          return null;
+        });
   }
 
   private static int leaderCount(Client client) {

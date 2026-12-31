@@ -906,13 +906,15 @@ public final class RunHandle implements AutoCloseable {
     river.transaction(
         c -> {
           try (var statement =
-              Sql.prepare(
+              Sql.prepareNamed(
                   c,
-                  Sql.query(river.database(), "queue_heartbeat"),
-                  queue,
-                  river.database().timestamp(Instant.now()),
-                  river.database().timestamp(Instant.now()))) {
-            statement.executeUpdate();
+                  Sql.query(river.database(), "QueueCreateOrSetUpdatedAt"),
+                  Sql.param("metadata", "{}"),
+                  Sql.param("name", queue),
+                  Sql.param("now", null),
+                  Sql.param("paused_at", null),
+                  Sql.param("updated_at", null))) {
+            statement.execute();
           }
           river
               .pilot()
@@ -1113,7 +1115,7 @@ public final class RunHandle implements AutoCloseable {
       if (System.nanoTime() - leaderEligibleAt < 0) return;
       long attemptStarted = System.nanoTime();
       Instant now = Instant.now();
-      Instant expiresAt = now.plus(config.serviceInterval).plusSeconds(10);
+      Object ttl = river.database().ttl(config.serviceInterval.plusSeconds(10));
       var previousTerm = leaderTerm;
       if (previousTerm != null && !previousTerm.active(attemptStarted)) {
         resign();
@@ -1122,32 +1124,38 @@ public final class RunHandle implements AutoCloseable {
       Instant elected =
           river.transaction(
               c -> {
+                // Leases are only compared with the database's clock. A client whose own clock runs
+                // fast would otherwise see a peer's current lease as expired and delete it.
+                if (previousTerm != null)
+                  try (var statement =
+                          Sql.prepareNamed(
+                              c,
+                              Sql.query(river.database(), "LeaderAttemptReelect"),
+                              Sql.param(
+                                  "elected_at",
+                                  river.database().timestamp(previousTerm.electedAt())),
+                              Sql.param("leader_id", id),
+                              Sql.param("now", null),
+                              Sql.param("ttl", ttl));
+                      var rows = statement.executeQuery()) {
+                    if (rows.next()) return Database.instant(rows.getString("elected_at"));
+                    // The term is over even if the statements below fail.
+                    leaderTerm = null;
+                  }
                 try (var statement =
-                    Sql.prepare(
+                    Sql.prepareNamed(
                         c,
-                        Sql.query(river.database(), "leader_expire"),
-                        river.database().timestamp(now))) {
+                        Sql.query(river.database(), "LeaderDeleteExpired"),
+                        Sql.param("now", null))) {
                   statement.executeUpdate();
                 }
-                if (previousTerm != null) {
-                  try (var statement =
-                      Sql.prepare(
-                          c,
-                          Sql.query(river.database(), "leader_renew"),
-                          river.database().timestamp(expiresAt),
-                          id,
-                          river.database().timestamp(previousTerm.electedAt()),
-                          river.database().timestamp(now))) {
-                    if (statement.executeUpdate() > 0) return previousTerm.electedAt();
-                  }
-                }
                 try (var statement =
-                        Sql.prepare(
+                        Sql.prepareNamed(
                             c,
-                            Sql.query(river.database(), "leader_elect"),
-                            id,
-                            river.database().timestamp(now),
-                            river.database().timestamp(expiresAt));
+                            Sql.query(river.database(), "LeaderAttemptElect"),
+                            Sql.param("leader_id", id),
+                            Sql.param("now", null),
+                            Sql.param("ttl", ttl));
                     var rows = statement.executeQuery()) {
                   return rows.next() ? Database.instant(rows.getString("elected_at")) : null;
                 }
@@ -1300,9 +1308,7 @@ public final class RunHandle implements AutoCloseable {
           }
           try (var statement =
               Sql.prepare(
-                  c,
-                  Sql.query(river.database(), "clean_queues"),
-                  river.database().timestamp(now.minus(QUEUE_RETENTION)))) {
+                  c, Sql.query(river.database(), "clean_queues"), QUEUE_RETENTION.toSeconds())) {
             statement.executeUpdate();
           }
           return null;
@@ -1635,13 +1641,19 @@ public final class RunHandle implements AutoCloseable {
       if (elected == null) return;
       river.transaction(
           c -> {
+            boolean postgres = river.database().dialect() == Database.Dialect.POSTGRES;
             try (var statement =
-                Sql.prepare(
+                Sql.prepareNamed(
                     c,
-                    Sql.query(river.database(), "leader_resign"),
-                    id,
-                    river.database().timestamp(elected))) {
-              if (statement.executeUpdate() > 0) river.notify(c, Protocol.resigned(id));
+                    Sql.query(river.database(), "LeaderResign"),
+                    Sql.param("elected_at", river.database().timestamp(elected)),
+                    Sql.param("leader_id", id),
+                    Sql.param("leadership_topic", Protocol.TOPIC_LEADERSHIP),
+                    Sql.param("notify", river.database().supportsNotifications(c)),
+                    Sql.param("schema", river.database().schemaParam()))) {
+              // Postgres notifies peers in the same statement.
+              if (statement.executeUpdate() > 0 && !postgres)
+                river.notify(c, Protocol.resigned(id));
             }
             return null;
           });
