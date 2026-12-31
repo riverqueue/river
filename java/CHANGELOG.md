@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A job's timeout now starts when its handler does, like River for Go. Time spent in worker middleware and work-begin hooks no longer counts toward it. [PR #1663](https://github.com/riverqueue/river/pull/1663).
 - On Postgres, `jobs().deleteMany` now skips jobs that another transaction is changing instead of waiting for it, and skipped jobs no longer reduce the size of the deleted batch. This matches River for Go. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - `insertMany` now inserts the whole batch with one statement, like River for Go, and sends one notification per queue that received an available job. Insert hooks for all jobs of a batch now run before any of them is inserted. Arguments are encoded before middleware and hooks run, so changing a mutable argument object there no longer affects the inserted job. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Rebuilding an index now times out after a minute by default, like River for Go. Previously, it timed out after five minutes. Use the new `Client.Builder.reindexTimeout` to raise or remove the limit if you have indexes that take longer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
@@ -18,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When a job is retried or rescued and starts again on a client that's still running an earlier attempt of it, each attempt now keeps its own timeout, is cancelled by `stopAndCancel()`, is interrupted if it's stuck, and counts toward the queue's `maxWorkers`. Previously, the client lost track of the earlier attempt, and could interrupt the wrong one. [PR #1663](https://github.com/riverqueue/river/pull/1663).
+- When a worker handles several jobs as a batch, one job whose result can't be stored no longer keeps the worker and its other jobs from completing. [PR #1663](https://github.com/riverqueue/river/pull/1663).
 - The leader now schedules jobs with one statement per batch on Postgres, repeats until no due jobs are left, and makes jobs available shortly before they're due, like River for Go. Previously, it ran several statements for each job, so a large number of scheduled or retryable jobs that were due at once could start late. [PR #1660](https://github.com/riverqueue/river/pull/1660).
 - Listing and bulk deletion filters can now use indexes on Postgres. Previously, filtering a large table by state could read every row. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - The times at which jobs are finalized when cancelled and scheduled when retried now come from the database's clock, like River for Go. [PR #1658](https://github.com/riverqueue/river/pull/1658).

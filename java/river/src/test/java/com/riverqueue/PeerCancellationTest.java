@@ -12,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
@@ -113,6 +114,226 @@ class PeerCancellationTest {
     }
   }
 
+  @Test
+  void anOutcomeThatCannotBeStoredDoesNotHoldUpTheBatch() throws Exception {
+    var reject = new AtomicBoolean(true);
+    var client =
+        new Client(databases.open(directory.resolve("river.db")))
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public void afterAttempt(
+                      Connection connection, Client.Driver driver, Job<JsonNode> original) {
+                    if (original.args().asString().equals("rejected") && reject.get())
+                      throw new IllegalStateException("outcome rejected");
+                  }
+                });
+    var peerOptions = InsertOptions.builder().maxAttempts(1).queue("peers").build();
+    var rejected = client.insert(TYPE, "rejected", peerOptions).job();
+    var other = client.insert(TYPE, "other", peerOptions).job();
+    var completed = new LinkedBlockingQueue<Long>();
+    var errors = new LinkedBlockingQueue<Throwable>();
+    var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .leadership(false)
+            .stopTimeout(Duration.ofSeconds(10))
+            .errorHandler(errors::add)
+            .worker(
+                TYPE,
+                context -> {
+                  if (context.args().equals("next")) return;
+                  var peers =
+                      context.claimPeers(TYPE, connection -> claimPeers(client, connection, 2));
+                  assertEquals(2, peers.count());
+                  // Without outcomes, the peers fail with their parent.
+                  throw new IllegalStateException("batch failed");
+                })
+            .build()
+            .start();
+    try (var subscription = workers.client().subscribe(event -> completed.add(event.job().id()))) {
+      assertNotNull(subscription);
+      var once = InsertOptions.builder().maxAttempts(1).build();
+      var parent = workers.client().insert(TYPE, "parent", once).job();
+      assertEquals(other.id(), completed.poll(10, TimeUnit.SECONDS));
+      assertEquals(parent.id(), completed.poll(10, TimeUnit.SECONDS));
+      // The parent's slot is free again.
+      var next = workers.client().insert(TYPE, "next").job();
+      assertEquals(next.id(), completed.poll(10, TimeUnit.SECONDS));
+      assertEquals(Job.State.RUNNING, client.jobs().get(rejected.id()).state());
+      reject.set(false);
+      assertEquals(rejected.id(), completed.poll(10, TimeUnit.SECONDS));
+      // Each attempt is only stored once.
+      assertNull(completed.poll(300, TimeUnit.MILLISECONDS));
+    } finally {
+      reject.set(false);
+      workers.stop();
+    }
+    assertFalse(errors.isEmpty());
+    assertTrue(
+        errors.stream().allMatch(error -> error.toString().contains("outcome rejected")),
+        errors::toString);
+  }
+
+  @Test
+  void aBatchCanWorkTwoAttemptsOfAPeer() throws Exception {
+    var client = new Client(databases.open(directory.resolve("river.db")));
+    var peer = client.insert(TYPE, "peer", InsertOptions.builder().queue("peers").build()).job();
+    var errors = new LinkedBlockingQueue<Throwable>();
+    var finished = new CompletableFuture<Void>();
+    var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .leadership(false)
+            .stopTimeout(Duration.ofSeconds(5))
+            .errorHandler(errors::add)
+            .worker(
+                TYPE,
+                context -> {
+                  if (context.args().equals("next")) {
+                    finished.complete(null);
+                    return;
+                  }
+                  var first = context.claimPeers(TYPE, connection -> claimPeer(client, connection));
+                  client.transaction(first.peers().getFirst()::complete);
+                  client.jobs().retry(peer.id());
+                  var second =
+                      context.claimPeers(TYPE, connection -> claimPeer(client, connection));
+                  context.completePeer(second.peers().getFirst(), null);
+                  context.completePeer(first.peers().getFirst(), null);
+                })
+            .build()
+            .start();
+    Job<?> parent;
+    try {
+      parent = workers.client().insert(TYPE, "parent").job();
+      workers.client().insert(TYPE, "next");
+      finished.get(10, TimeUnit.SECONDS);
+    } finally {
+      workers.stop();
+    }
+    assertTrue(errors.isEmpty(), errors::toString);
+    assertEquals(Job.State.COMPLETED, client.jobs().get(peer.id()).state());
+    assertEquals(2, client.jobs().get(peer.id()).attempt());
+    var worked = client.jobs().get(parent.id());
+    assertEquals(Job.State.COMPLETED, worked.state(), () -> "Parent's errors: " + worked.errors());
+  }
+
+  /** Storing one peer may take longer than a cancelled attempt has before it's interrupted. */
+  @Test
+  void peersOfAStoppedBatchAreRequeuedWhileStoringIsSlow() throws Exception {
+    var slow = new AtomicBoolean(true);
+    var client =
+        new Client(databases.open(directory.resolve("river.db")))
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public void afterAttempt(
+                      Connection connection, Client.Driver driver, Job<JsonNode> original) {
+                    if (original.args().asString().startsWith("peer") && slow.getAndSet(false))
+                      try {
+                        TimeUnit.MILLISECONDS.sleep(700);
+                      } catch (InterruptedException error) {
+                        throw new IllegalStateException(error);
+                      }
+                  }
+                });
+    var options = InsertOptions.builder().maxAttempts(1).queue("peers").build();
+    var peers = new ArrayList<Long>();
+    for (int i = 0; i < 2; i++) peers.add(client.insert(TYPE, "peer" + i, options).job().id());
+    var claimed = new CompletableFuture<Integer>();
+    var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .leadership(false)
+            .stuckThreshold(Duration.ofMillis(300))
+            .stopTimeout(Duration.ofSeconds(10))
+            .worker(
+                TYPE,
+                context -> {
+                  var batch =
+                      context.claimPeers(TYPE, connection -> claimPeers(client, connection, 2));
+                  claimed.complete(batch.peers().size());
+                  context.awaitCancellation();
+                  throw new InterruptedException("stopping");
+                })
+            .build()
+            .start();
+    try {
+      workers.client().insert(TYPE, "parent");
+      assertEquals(2, claimed.get(10, TimeUnit.SECONDS));
+    } finally {
+      workers.stopAndCancel();
+    }
+    assertFalse(slow.get());
+    for (var id : peers) {
+      var job = client.jobs().get(id);
+      assertEquals(Job.State.AVAILABLE, job.state(), () -> "Errors: " + job.errors());
+      assertEquals(0, job.attempt());
+    }
+  }
+
+  @Test
+  void aPeerThatFinishesAfterItsBatchFreesItsSlot() throws Exception {
+    var reject = new AtomicBoolean(true);
+    var client =
+        new Client(databases.open(directory.resolve("river.db")))
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public void afterAttempt(
+                      Connection connection, Client.Driver driver, Job<JsonNode> original) {
+                    if (original.args().asString().equals("peer") && reject.get())
+                      throw new IllegalStateException("outcome rejected");
+                  }
+                });
+    // With another attempt, the peer's own retry would wake its queue.
+    var peers = InsertOptions.builder().maxAttempts(1).queue("peers").build();
+    var next = new CompletableFuture<Void>();
+    var stored = new CompletableFuture<Void>();
+    var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .queue("peers", 1)
+            .leadership(false)
+            .pollInterval(Duration.ofMinutes(1))
+            .stopTimeout(Duration.ofSeconds(10))
+            .errorHandler(error -> {})
+            .worker(
+                TYPE,
+                context -> {
+                  if (context.args().equals("next")) next.complete(null);
+                  else
+                    context.claimPeers(
+                        TYPE,
+                        connection -> {
+                          client.insert(connection, TYPE, "peer", peers);
+                          return claimPeer(client, connection);
+                        });
+                })
+            .build()
+            .start();
+    try (var subscription =
+        workers
+            .client()
+            .subscribe(
+                event -> {
+                  if (event.job().queue().equals("default")) stored.complete(null);
+                })) {
+      assertNotNull(subscription);
+      workers.client().insert(TYPE, "parent");
+      stored.get(10, TimeUnit.SECONDS);
+      workers.client().insert(TYPE, "next", peers);
+      TimeUnit.MILLISECONDS.sleep(300);
+      assertFalse(next.isDone(), "The peer holds the only slot");
+      reject.set(false);
+      next.get(10, TimeUnit.SECONDS);
+    } finally {
+      reject.set(false);
+      workers.stop();
+    }
+  }
+
   private static List<Client.Decoded> claimPeer(Client client, Connection connection)
       throws java.sql.SQLException {
     return claimPeers(client, connection, 1);
@@ -203,7 +424,7 @@ class PeerCancellationTest {
     try {
       client.insert(TYPE, "parent");
       decoding.get(5, TimeUnit.SECONDS);
-      var provisional = parent.get(5, TimeUnit.SECONDS).peers.get(inserted.id()).context();
+      var provisional = parent.get(5, TimeUnit.SECONDS).peers.values().iterator().next().context();
       if (!when.equals("after_decode")) provisional.requestCancellation(cause);
       if (when.equals("forced")) assertTrue(provisional.forceIfStuck(Duration.ZERO));
       decode.complete(null);

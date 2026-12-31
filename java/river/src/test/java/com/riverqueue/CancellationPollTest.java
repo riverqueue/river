@@ -270,8 +270,10 @@ class CancellationPollTest {
     assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
   }
 
-  @Test
-  void aPollDoesNotCancelAnAttemptStartedMeanwhile() throws Exception {
+  /** The replaced attempt may have finished, or may keep running after completing its job. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aPollDoesNotCancelTheWrongAttempt(boolean overlapping) throws Exception {
     var client = new Client(databases.open(directory.resolve("river.db")));
     var polls = new AtomicInteger();
     var polled = List.of(new CompletableFuture<Void>(), new CompletableFuture<Void>());
@@ -292,7 +294,7 @@ class CancellationPollTest {
     var finish = new CompletableFuture<Void>();
     var workers =
         observed.toBuilder()
-            .queue("default", 1)
+            .queue("default", 2)
             .errorHandler(errors::add)
             .leadership(false)
             .pollOnly(true)
@@ -301,14 +303,19 @@ class CancellationPollTest {
                 TYPE,
                 context -> {
                   started.add(context);
-                  if (context.job().attempt() == 1) finish.join();
-                  else context.awaitCancellation();
+                  if (context.job().attempt() == 1) {
+                    finish.join();
+                    if (!overlapping) return;
+                    client.transaction(context::complete);
+                  }
+                  context.awaitCancellation();
                 })
             .build()
             .start();
     try {
       var job = client.insert(TYPE, "retried").job();
-      assertNotNull(started.poll(5, TimeUnit.SECONDS));
+      var first = started.poll(5, TimeUnit.SECONDS);
+      assertNotNull(first);
       polled.get(0).get(5, TimeUnit.SECONDS);
       // The poll already knows which attempts it's for. Replace the attempt before it finds that
       // the job was cancelled.
@@ -325,9 +332,11 @@ class CancellationPollTest {
       release.get(0).complete(null);
       // The next poll only starts once the results of this one were used.
       polled.get(1).get(5, TimeUnit.SECONDS);
+      assertFalse(first.isCancelled());
       assertFalse(retried.isCancelled());
       release.get(1).complete(null);
       assertTrue(retried.awaitCancellation(Duration.ofSeconds(5)));
+      assertFalse(first.isCancelled());
     } finally {
       finish.complete(null);
       for (var future : release) future.complete(null);
