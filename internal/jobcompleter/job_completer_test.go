@@ -931,6 +931,152 @@ func TestBatchCompleter_JobStatsSnapshotsPerUpdate(t *testing.T) {
 	require.NotSame(t, firstUpdates[0].JobStats, secondUpdates[0].JobStats)
 }
 
+func TestBatchCompleter_LaterAttemptedAtWinsOverStaleQueuedCompletion(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	type testBundle struct {
+		completer *BatchCompleter
+		exec      riverdriver.Executor
+		schema    string
+	}
+
+	setup := func(t *testing.T, failFirstBatch bool, onFirstCall func()) *testBundle {
+		t.Helper()
+
+		var (
+			dbPool      = riversharedtest.DBPool(ctx, t)
+			driver      = riverpgxv5.New(dbPool)
+			schema      = riverdbtest.TestSchema(ctx, t, driver, nil)
+			exec        = driver.GetExecutor()
+			subscribeCh = make(chan []CompleterJobUpdated, 10)
+			completer   = NewBatchCompleter(riversharedtest.BaseServiceArchetype(t), schema, exec, &riverpilot.StandardPilot{}, subscribeCh)
+		)
+		completer.disableSleep = true
+
+		if failFirstBatch {
+			var calls atomic.Int32
+			execMock := NewPartialExecutorMock(exec)
+			execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+				if calls.Add(1) == 1 && onFirstCall != nil {
+					onFirstCall()
+				}
+				if calls.Load() <= numRetries {
+					return nil, errors.New("error from batch completion")
+				}
+				return exec.JobSetStateIfRunningMany(ctx, params)
+			}
+			completer.exec = execMock
+		}
+
+		return &testBundle{
+			completer: completer,
+			exec:      exec,
+			schema:    schema,
+		}
+	}
+
+	fenceComplete := func(jobID int64, attemptedAt *time.Time) *riverdriver.JobSetStateIfRunningParams {
+		params := riverdriver.JobSetStateCompleted(jobID, time.Now().UTC(), []byte(`{"output":{"token":"done"}}`))
+		params.AttemptedAt = attemptedAt
+		params.AttemptedAtDoMatch = attemptedAt != nil
+		return params
+	}
+
+	insertRescuedRunningJob := func(t *testing.T, bundle *testBundle) (*rivertype.JobRow, *time.Time, *time.Time) {
+		t.Helper()
+
+		job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			Schema: bundle.schema,
+			State:  new(rivertype.JobStateRunning),
+		})
+		require.NotNil(t, job.AttemptedAt)
+
+		staleAttemptedAt := job.AttemptedAt
+		newerAttemptedAt := job.AttemptedAt.Add(time.Minute)
+		_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+			ID:                  job.ID,
+			AttemptedAt:         &newerAttemptedAt,
+			AttemptedAtDoUpdate: true,
+			Schema:              bundle.schema,
+		})
+		require.NoError(t, err)
+
+		updated, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID, Schema: bundle.schema})
+		require.NoError(t, err)
+		require.NotNil(t, updated.AttemptedAt)
+		return updated, staleAttemptedAt, updated.AttemptedAt
+	}
+
+	requireCompleted := func(t *testing.T, bundle *testBundle, jobID int64, attemptedAt *time.Time) {
+		t.Helper()
+
+		updated, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: jobID, Schema: bundle.schema})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateCompleted, updated.State)
+		require.NotNil(t, updated.AttemptedAt)
+		require.True(t, updated.AttemptedAt.Equal(*attemptedAt))
+	}
+
+	for _, tt := range []struct {
+		currentFirst bool
+		name         string
+		requeue      bool
+	}{
+		{currentFirst: true, name: "CurrentThenStale"},
+		{currentFirst: true, name: "RequeueCurrentThenStaleDuringFailure", requeue: true},
+		{name: "RequeueStaleThenCurrentDuringFailure", requeue: true},
+		{name: "StaleThenCurrent"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				bundle             *testBundle
+				currentAttemptedAt *time.Time
+				job                *rivertype.JobRow
+				staleAttemptedAt   *time.Time
+			)
+
+			firstAttemptedAt := func() *time.Time {
+				if tt.currentFirst {
+					return currentAttemptedAt
+				}
+				return staleAttemptedAt
+			}
+			secondAttemptedAt := func() *time.Time {
+				if tt.currentFirst {
+					return staleAttemptedAt
+				}
+				return currentAttemptedAt
+			}
+
+			bundle = setup(t, tt.requeue, func() {
+				require.NoError(t, bundle.completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, fenceComplete(job.ID, secondAttemptedAt())))
+			})
+			job, staleAttemptedAt, currentAttemptedAt = insertRescuedRunningJob(t, bundle)
+
+			require.NoError(t, bundle.completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, fenceComplete(job.ID, firstAttemptedAt())))
+			if tt.requeue {
+				require.Error(t, bundle.completer.handleBatch(ctx))
+
+				bundle.completer.setStateParamsMu.RLock()
+				queued := bundle.completer.setStateParams[job.ID]
+				bundle.completer.setStateParamsMu.RUnlock()
+				require.NotNil(t, queued.Params)
+				require.NotNil(t, queued.Params.AttemptedAt)
+				require.True(t, queued.Params.AttemptedAt.Equal(*currentAttemptedAt))
+			} else {
+				require.NoError(t, bundle.completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, fenceComplete(job.ID, secondAttemptedAt())))
+			}
+
+			require.NoError(t, bundle.completer.handleBatch(ctx))
+			requireCompleted(t, bundle, job.ID, currentAttemptedAt)
+		})
+	}
+}
+
 func TestInlineCompleter(t *testing.T) {
 	t.Parallel()
 
@@ -1335,7 +1481,7 @@ func testCompleter[TCompleter JobCompleter](
 			metadata string
 			state    rivertype.JobState
 		}
-		var jobs []finalizedJob
+		jobs := make([]finalizedJob, 0, 3)
 		for _, state := range []rivertype.JobState{
 			rivertype.JobStateCancelled,
 			rivertype.JobStateCompleted,

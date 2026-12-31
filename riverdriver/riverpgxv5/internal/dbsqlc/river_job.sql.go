@@ -1455,8 +1455,6 @@ WITH job_input AS (
         unnest($11::jsonb[])         AS metadata_updates,
         unnest($12::boolean[]) AS scheduled_at_do_update,
         unnest($13::timestamptz[])       AS scheduled_at,
-        -- To avoid requiring pgx users to register the OID of the river_job_state[]
-        -- type, we cast the array to text[] and then to river_job_state.
         unnest($14::text[])::/* TEMPLATE: schema */river_job_state AS state
 ),
 updated AS (

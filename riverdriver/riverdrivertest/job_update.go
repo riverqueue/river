@@ -1886,36 +1886,20 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 				set      func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams
 			}
 			transitions := []transition{
-				{name: "Available", set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
-					return riverdriver.JobSetStateErrorAvailable(id, now, errData, metadata)
-				}},
-				{name: "AvailableWithMetadata", metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
-					return riverdriver.JobSetStateErrorAvailable(id, now, errData, metadata)
-				}},
-				{name: "Cancelled", set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
-					return riverdriver.JobSetStateCancelled(id, now, errData, metadata)
-				}},
-				{name: "CancelledWithMetadata", metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
-					return riverdriver.JobSetStateCancelled(id, now, errData, metadata)
-				}},
+				{name: "Available", set: riverdriver.JobSetStateErrorAvailable},
+				{metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), name: "AvailableWithMetadata", set: riverdriver.JobSetStateErrorAvailable},
+				{name: "Cancelled", set: riverdriver.JobSetStateCancelled},
+				{metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), name: "CancelledWithMetadata", set: riverdriver.JobSetStateCancelled},
 				{name: "Completed", set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
 					return riverdriver.JobSetStateCompleted(id, now, metadata)
 				}},
-				{name: "CompletedWithMetadata", metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
+				{metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), name: "CompletedWithMetadata", set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
 					return riverdriver.JobSetStateCompleted(id, now, metadata)
 				}},
-				{name: "Discarded", set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
-					return riverdriver.JobSetStateDiscarded(id, now, errData, metadata)
-				}},
-				{name: "DiscardedWithMetadata", metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
-					return riverdriver.JobSetStateDiscarded(id, now, errData, metadata)
-				}},
-				{name: "Retryable", set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
-					return riverdriver.JobSetStateErrorRetryable(id, now, errData, metadata)
-				}},
-				{name: "RetryableWithMetadata", metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), set: func(id int64, now time.Time, errData []byte, metadata []byte) *riverdriver.JobSetStateIfRunningParams {
-					return riverdriver.JobSetStateErrorRetryable(id, now, errData, metadata)
-				}},
+				{name: "Discarded", set: riverdriver.JobSetStateDiscarded},
+				{metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), name: "DiscardedWithMetadata", set: riverdriver.JobSetStateDiscarded},
+				{name: "Retryable", set: riverdriver.JobSetStateErrorRetryable},
+				{metadata: []byte(`{"output":{"checkpoint":"step1","token":"stale"}}`), name: "RetryableWithMetadata", set: riverdriver.JobSetStateErrorRetryable},
 			}
 
 			for _, transition := range transitions {

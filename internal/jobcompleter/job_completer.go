@@ -48,6 +48,13 @@ type CompleterJobUpdated struct {
 	Reason   riverdriver.JobSetStateReason
 }
 
+// attemptedAtIsBefore reports whether a is strictly earlier than b. Nil
+// timestamps are incomparable so callers keep historical last-write or
+// requeue behavior when the fence is off.
+func attemptedAtIsBefore(a, b *time.Time) bool {
+	return a != nil && b != nil && a.Before(*b)
+}
+
 func attemptedAtFenceIndex(params *riverdriver.JobSetStateIfRunningManyParams, id int64) int {
 	if params == nil {
 		return -1
@@ -665,8 +672,15 @@ func (c *BatchCompleter) releaseBacklogWaitIfReady(ctx context.Context) {
 func (c *BatchCompleter) requeueBatch(ctx context.Context, setStateBatch map[int64]batchCompleterSetState) {
 	c.setStateParamsMu.Lock()
 	for id, setState := range setStateBatch {
-		if _, exists := c.setStateParams[id]; exists {
-			continue
+		if existing, exists := c.setStateParams[id]; exists {
+			// Keep a completion that arrived while this batch was in flight
+			// unless the failed batch holds a later attempt. A stale entry
+			// that landed during the failure must not replace the current
+			// attempt: the fence would reject it and the job would stay
+			// running.
+			if !attemptedAtIsBefore(existing.Params.AttemptedAt, setState.Params.AttemptedAt) {
+				continue
+			}
 		}
 		c.setStateParams[id] = setState
 	}
@@ -723,6 +737,13 @@ func (c *BatchCompleter) tryEnqueueSetState(ctx context.Context, now time.Time, 
 	)
 	if backlogSize >= waitAt {
 		c.initBacklogWaitLocked(ctx, backlogSize, waitAt)
+	}
+
+	// BatchCompleter keeps one completion per job ID. If the current attempt
+	// is already queued, a later stale result must not replace it: the fence
+	// would reject the stale write and the current attempt would never finish.
+	if existing, ok := c.setStateParams[params.ID]; ok && attemptedAtIsBefore(params.AttemptedAt, existing.Params.AttemptedAt) {
+		return len(c.setStateParams), nil
 	}
 
 	statsSnapshot := *stats

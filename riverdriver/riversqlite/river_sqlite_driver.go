@@ -975,6 +975,7 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 		dbtx := templateReplaceWrapper{dbtx: e.driver.UnwrapTx(execTx), replacer: &e.driver.replacer}
 
 		// Should be a batch update, but that's currently impossible with SQLite/sqlc. https://github.com/sqlc-dev/sqlc/issues/3802
+		lookupCtx := ctx
 		for i := range params.ID {
 			// Bind this job's metadata updates to the shared merge expression.
 			ctx := metadataMergeTemplateParam(schemaTemplateParam(ctx, params.Schema), params.MetadataUpdates[i])
@@ -1035,17 +1036,13 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 							// fence or state predicate skips the update. Load it
 							// on this same transaction so callers see that row
 							// instead of a missing id. A deleted id stays omitted.
-							// The loop context carries the metadata-merge template, which
-							// JobGetByID's SQL does not. Start from a clean context so
-							// the lookup only binds the schema template.
-							lookupCtx, lookupCancel := context.WithCancel(context.Background())
-							stopLookup := context.AfterFunc(ctx, lookupCancel)
+							// Use the transaction context rather than the loop
+							// context: the loop context carries the metadata-merge
+							// template, which JobGetByID's SQL does not bind.
 							existing, getErr := execTx.JobGetByID(lookupCtx, &riverdriver.JobGetByIDParams{
 								ID:     params.ID[i],
 								Schema: params.Schema,
 							})
-							stopLookup()
-							lookupCancel()
 							if getErr != nil {
 								if errors.Is(getErr, rivertype.ErrNotFound) {
 									continue
