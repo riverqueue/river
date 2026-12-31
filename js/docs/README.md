@@ -39,14 +39,16 @@ rejected when you call `defineJob`; validate the JSON shape (for example an
 ISO string) and convert it in the schema's output or in the worker.
 
 Without a validation library, write a decoder. It receives the persisted JSON
-object and returns the worker's arguments, or throws to reject them:
+value and returns the worker's arguments, or throws to reject them. Use
+`isJsonObject` to check that the value is an object before reading its fields:
 
 ```ts
-import { defineJob } from "riverqueue";
+import { defineJob, isJsonObject } from "riverqueue";
 
 export const resizeImage = defineJob({
   kind: "resize_image",
   decode(value) {
+    if (!isJsonObject(value)) throw new TypeError("expected an object");
     const { url, width } = value;
     if (typeof url !== "string" || typeof width !== "number") {
       throw new TypeError("expected { url: string, width: number }");
@@ -61,7 +63,7 @@ something that is not JSON, declare the producer type separately with
 `defineJob<Input>()`:
 
 ```ts
-import { defineJob } from "riverqueue";
+import { defineJob, isJsonObject } from "riverqueue";
 
 interface ReportInput {
   reportId: string;
@@ -71,7 +73,11 @@ interface ReportInput {
 export const buildReport = defineJob<ReportInput>()({
   kind: "build_report",
   decode(value) {
-    if (typeof value.reportId !== "string" || typeof value.since !== "string") {
+    if (
+      !isJsonObject(value) ||
+      typeof value.reportId !== "string" ||
+      typeof value.since !== "string"
+    ) {
       throw new TypeError("expected { reportId, since }");
     }
     return {
@@ -83,9 +89,77 @@ export const buildReport = defineJob<ReportInput>()({
 ```
 
 `defineJob<Input>()({ kind })` without a decoder types producers only: its
-workers receive an unvalidated `JsonObject`, because a type annotation cannot
+workers receive an unvalidated `JsonValue`, because a type annotation cannot
 check what another producer stored. `defineJob({ kind })` accepts any JSON
-object on both sides.
+value on both sides.
+
+### Arguments that aren't objects
+
+Arguments are usually an object, which leaves room to add fields later. They can
+also be any other JSON value: a list, string, number, boolean, or `null`.
+
+<!-- ts-setup
+import { Client } from "riverqueue";
+import { PgDriver } from "@riverqueue/driver-pg";
+import { Pool } from "pg";
+const client = new Client(new PgDriver(new Pool()));
+-->
+
+```ts
+import { defineJob } from "riverqueue";
+import { z } from "zod";
+
+const sum = defineJob({ kind: "sum", schema: z.array(z.number()) });
+await client.insert(sum, [1, 2, 3]);
+```
+
+Versions before 0.4.0 accept only objects, and fail a job whose stored arguments
+are anything else. Upgrade every JavaScript client that uses a database to 0.4.0
+or newer before any client, in any language, stores other values there.
+
+### Upgrading to 0.4.0
+
+**If your jobs have an object schema, you probably don't need to change
+anything.** The type of `job.args` in their workers is the same as before. This
+is mainly a compile-time change, and jobs whose arguments are objects run as
+before.
+
+Any River client can now store a job whose arguments aren't an object, so
+TypeScript can't assume that stored arguments have fields. Until a schema or
+decoder has checked them, they're typed as `JsonValue` instead of `JsonObject`,
+and code that reads their fields no longer compiles. These need an object check
+first:
+
+- a worker that reads fields from `job.args` for a job without a schema or
+  decoder, including one defined with `defineJob<Input>()({ kind })`;
+- a decoder that reads fields from its `value`; and
+- code that reads fields from `job.rawArgs` in a worker, or from the `args` of a
+  job row such as a result of `client.jobs.get`. These hold the arguments from
+  before the schema is applied, so they need the check even if the job has one.
+
+Make the same changes in plain JavaScript, where there's no compile error. A
+worker without a schema or decoder can now receive a value that isn't an object,
+where River used to fail the job before calling it.
+
+For example, `job.args.url` becomes:
+
+<!-- ts-setup
+import { Workers, defineJob } from "riverqueue";
+const fetchPage = defineJob({ kind: "fetch_page" });
+const workers = new Workers();
+-->
+
+```ts
+import { isJsonObject } from "riverqueue";
+
+workers.add(fetchPage, async ({ job }) => {
+  if (!isJsonObject(job.args)) throw new TypeError("expected an object");
+  console.log(job.args.url);
+});
+```
+
+For a worker, giving the job a schema is usually better, because it also checks
+the fields.
 
 Kinds are persisted and shared with other languages, so treat them as part of
 your data model. A kind starts with a letter, digit, or underscore, and kinds
@@ -180,6 +254,10 @@ fixed `byPeriod` windows. `excludeKind` requires `byArgs`, `byQueue`, or
 is every state except `cancelled` and `discarded`. Unique keys are computed
 exactly as other River clients compute them, so uniqueness holds across
 languages.
+
+Arguments that aren't an object are hashed whole with `byArgs: true`, except
+that an empty list is hashed as an empty object. Selected `byArgs` paths match
+nothing in them, so every such job of a kind has the same key.
 
 By-args uniqueness hashes the JSON River writes. Top-level keys are sorted, but
 nested objects are hashed in their own key order, so jobs from different
@@ -324,8 +402,12 @@ job's completion commits atomically with the handler's writes:
 <!-- ts-setup
 import { defineJob } from "riverqueue";
 import { Pool } from "pg";
+import { z } from "zod";
 const pool = new Pool();
-const chargeCard = defineJob<{ amountCents: number }>()({ kind: "charge_card" });
+const chargeCard = defineJob({
+  kind: "charge_card",
+  schema: z.object({ amountCents: z.number() }),
+});
 -->
 
 ```ts

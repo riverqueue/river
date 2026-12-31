@@ -4,5 +4,6 @@ module River
     def self.members: (String json) -> Hash[String, String]
     def self.encode_object: (Hash[String, untyped] object) -> String
     def self.encode_key: (String key) -> String
+    def self.escape_html: (String json) -> String
   end
 end

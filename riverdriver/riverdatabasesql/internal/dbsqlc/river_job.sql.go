@@ -699,7 +699,7 @@ const jobInsertFastMany = `-- name: JobInsertFastMany :many
 WITH raw_job_data AS (
     SELECT
         unnest($1::bigint[]) AS id,
-        unnest($2::jsonb[]) AS args,
+        unnest($2::text[])::jsonb AS args,
         unnest($3::timestamptz[]) AS created_at,
         unnest($4::text[]) AS kind,
         unnest($5::smallint[]) AS max_attempts,
@@ -844,7 +844,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) SELECT
-    unnest($1::jsonb[]),
+    unnest($1::text[])::jsonb,
     unnest($2::timestamptz[]),
     unnest($3::text[]),
     unnest($4::smallint[]),
@@ -1008,7 +1008,7 @@ func (q *Queries) JobInsertFull(ctx context.Context, db DBTX, arg *JobInsertFull
 const jobInsertFullMany = `-- name: JobInsertFullMany :many
 WITH raw_job_data AS (
     SELECT
-        unnest($1::jsonb[]) AS args,
+        unnest($1::text[])::jsonb AS args,
         unnest($2::smallint[]) AS attempt,
         unnest($3::timestamptz[]) AS attempted_at,
         unnest($4::timestamptz[]) AS created_at,

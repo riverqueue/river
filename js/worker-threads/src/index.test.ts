@@ -11,7 +11,7 @@ import type { JsonObject, JsonValue, WorkContext } from "riverqueue";
 import { WorkerThreadHandlerError, WorkerThreads } from "./index.js";
 import type { WorkerThreadModule } from "./index.js";
 import type * as testHandlers from "./testdata/handlers.js";
-import { richJob, testJob } from "./testdata/jobs.js";
+import { anyJob, richJob, testJob } from "./testdata/jobs.js";
 
 // Only `handlers.ts` exists; threads resolve the `.js` name to the source.
 const handlers: WorkerThreadModule<typeof testHandlers> = new URL(
@@ -364,6 +364,30 @@ describe("WorkerThreads", () => {
         },
         type: "complete",
       });
+      await executor.close();
+    });
+
+    it("passes args that aren't objects", async () => {
+      const executor = new WorkerThreads({ maxThreads: 1 });
+      const base = context({});
+      const target = executor.handler(anyJob, {
+        exportName: "echoAny",
+        module: handlers,
+      });
+      for (const args of [[1, "2"], 5, "5", "[1]", true, null]) {
+        await expect(
+          executor.start(
+            {
+              ...base,
+              job: { ...base.job, args, kind: anyJob.kind, rawArgs: args },
+            },
+            target.handler
+          ).result
+        ).resolves.toEqual({
+          output: { args, rawArgs: args },
+          type: "complete",
+        });
+      }
       await executor.close();
     });
 

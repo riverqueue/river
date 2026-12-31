@@ -38,13 +38,9 @@ RSpec.describe "Go-generated conformance fixtures" do
         ))
       client = River::Client.new(Object.new)
       client.instance_variable_set(:@time_now_utc, -> { Time.iso8601(fixture.fetch("now")) })
-      if fixture["expected_error"]
-        expect { client.send(:make_insert_params, args, options) }.to raise_error(ArgumentError, "unique args must encode a JSON object")
-      else
-        prepared = client.send(:make_insert_params, args, options)
-        expect(prepared.unique_key.unpack1("H*")).to eq(fixture.fetch("expected_sha256"))
-        expect(prepared.unique_states.to_i(2)).to eq(fixture.fetch("expected_state_mask"))
-      end
+      prepared = client.send(:make_insert_params, args, options)
+      expect(prepared.unique_key.unpack1("H*")).to eq(fixture.fetch("expected_sha256"))
+      expect(prepared.unique_states.to_i(2)).to eq(fixture.fetch("expected_state_mask"))
     end
   end
 

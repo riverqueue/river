@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { Client } from "./client.js";
 import { ValidationError } from "./errors.js";
 import { registerDriver } from "./internal/driver-registry.js";
-import type { JsonObject } from "./json.js";
+import { exactJsonNumber, type JsonValue } from "./json.js";
 import {
   buildUniqueKey,
   createJobArgsTransformPlugin,
@@ -134,19 +134,34 @@ describe("encodeUniqueArgs", () => {
     expect(encodeUniqueArgs({ "a#b": 1 }, true)).toBe('{"a#b":1}');
   });
 
-  it("rejects non-object arguments like Go", () => {
-    // Go hashes an empty array as `{}` only when every argument is hashed.
-    expect(encodeUniqueArgs([] as unknown as JsonObject, true)).toBe("{}");
-    for (const value of [[1], [[]], [{}], 1, true, null, "text", []]) {
-      const nonObject = value as unknown as JsonObject;
-      if (!Array.isArray(value) || value.length > 0) {
-        expect(() => encodeUniqueArgs(nonObject, true)).toThrow(
-          new ValidationError("unique args must encode a JSON object")
-        );
+  it("keeps the key of a path into an exact number", () => {
+    const args = { id: exactJsonNumber("9007199254740993") };
+    expect(encodeUniqueArgs(args, ["id.rawJSON"])).toBe(
+      '{"id":{"rawJSON":"9007199254740993"}}'
+    );
+  });
+
+  it("hashes arguments that aren't an object as Go encodes them", () => {
+    for (const [value, expected] of [
+      [[1, { b: 1, a: 2 }], '[1,{"b":1,"a":2}]'],
+      [[], "{}"],
+      [[[]], "[[]]"],
+      [5, "5"],
+      [exactJsonNumber("9007199254740993"), "9007199254740993"],
+      ["5", '"5"'],
+      ["<&>\u2028", '"\\u003c\\u0026\\u003e\\u2028"'],
+      [true, "true"],
+      [null, "null"],
+    ] as const) {
+      expect(encodeUniqueArgs(value as JsonValue, true)).toBe(expected);
+      expect(encodeUniqueArgs(value as JsonValue, ["a", "rawJSON"])).toBe("");
+    }
+    for (const invalid of [undefined, 1n]) {
+      for (const byArgs of [true, ["a"]] as const) {
+        expect(() =>
+          encodeUniqueArgs(invalid as unknown as JsonValue, byArgs)
+        ).toThrow(ValidationError);
       }
-      expect(() => encodeUniqueArgs(nonObject, ["a"])).toThrow(
-        new ValidationError("unique args must encode a JSON object")
-      );
     }
   });
 });

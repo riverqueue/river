@@ -3,12 +3,14 @@ import { describe, expect, expectTypeOf, it } from "vitest";
 import { z } from "zod";
 
 import { PayloadValidationError } from "./errors.js";
-import type { JsonObject } from "./json.js";
+import type { JsonObject, JsonValue } from "./json.js";
+import { isJsonObject } from "./json.js";
 import {
   decodeJobArgs,
   defineJob,
   isJobDefinition,
   prepareJobInput,
+  type JobDefinition,
   type JobDefinitionArgs,
   type JobDefinitionInput,
   type StandardSchemaV1,
@@ -30,23 +32,23 @@ describe("defineJob", () => {
     expect(isJobDefinition({ defaults: {}, kind: "immutable" })).toBe(false);
   });
 
-  it("types unchecked definitions as JSON objects on both sides", async () => {
+  it("types unchecked definitions as JSON values on both sides", async () => {
     const definition = defineJob({ kind: "unchecked" });
     const decoded = await decodeJobArgs(definition, { value: "hello" });
 
     expectTypeOf(definition.kind).toEqualTypeOf<"unchecked">();
     expectTypeOf<
       JobDefinitionInput<typeof definition>
-    >().toEqualTypeOf<JsonObject>();
-    expectTypeOf(decoded).toEqualTypeOf<JsonObject>();
+    >().toEqualTypeOf<JsonValue>();
+    expectTypeOf(decoded).toEqualTypeOf<JsonValue>();
     expect(decoded).toEqual({ value: "hello" });
 
-    // Without a type argument, the curried form takes JSON objects too.
+    // Without a type argument, the curried form takes JSON values too.
     const curried = defineJob()({ kind: "curried_unchecked" });
     expect(curried.kind).toBe("curried_unchecked");
     expectTypeOf<
       JobDefinitionInput<typeof curried>
-    >().toEqualTypeOf<JsonObject>();
+    >().toEqualTypeOf<JsonValue>();
   });
 
   it("keeps worker args unvalidated when only a producer type is declared", async () => {
@@ -60,7 +62,7 @@ describe("defineJob", () => {
     expectTypeOf<
       JobDefinitionInput<typeof definition>
     >().toEqualTypeOf<Input>();
-    expectTypeOf(decoded).toEqualTypeOf<JsonObject>();
+    expectTypeOf(decoded).toEqualTypeOf<JsonValue>();
     expect(decoded).toEqual({ value: 1 });
   });
 
@@ -146,7 +148,73 @@ describe("defineJob", () => {
     });
   });
 
+  it("infers args that aren't objects from a schema, decoder, or type", async () => {
+    const sum = defineJob({ kind: "sum", schema: z.array(z.number()) });
+    const greet = defineJob({ kind: "greet", schema: v.string() });
+    const maybe = defineJob({ kind: "maybe", schema: z.number().nullable() });
+    const decoded = defineJob({
+      decode: (value) => {
+        if (typeof value !== "boolean") throw new TypeError("not a boolean");
+        return value;
+      },
+      kind: "decoded",
+    });
+    const declared = defineJob<readonly string[]>()({ kind: "declared" });
+
+    expectTypeOf<JobDefinitionInput<typeof sum>>().toEqualTypeOf<number[]>();
+    expectTypeOf<JobDefinitionArgs<typeof sum>>().toEqualTypeOf<number[]>();
+    expectTypeOf<JobDefinitionInput<typeof greet>>().toEqualTypeOf<string>();
+    expectTypeOf<JobDefinitionInput<typeof maybe>>().toEqualTypeOf<
+      number | null
+    >();
+    expectTypeOf<JobDefinitionArgs<typeof decoded>>().toEqualTypeOf<boolean>();
+    expectTypeOf<JobDefinitionInput<typeof declared>>().toEqualTypeOf<
+      readonly string[]
+    >();
+
+    await expect(prepareJobInput(sum, [1, 2, 3])).resolves.toEqual([1, 2, 3]);
+    await expect(prepareJobInput(greet, "5")).resolves.toBe("5");
+    await expect(prepareJobInput(maybe, null)).resolves.toBeNull();
+    await expect(prepareJobInput(declared, ["a"])).resolves.toEqual(["a"]);
+    await expect(decodeJobArgs(decoded, false)).resolves.toBe(false);
+    await expect(decodeJobArgs(sum, { 0: 1 })).rejects.toMatchObject({
+      code: "payload_validation",
+      phase: "work",
+    });
+    // @ts-expect-error -- The schema takes a list, not one number.
+    await expect(prepareJobInput(sum, 1)).rejects.toThrow("invalid payload");
+
+    const widened: JobDefinition = greet;
+    await expect(
+      // @ts-expect-error -- No job accepts a bigint, which isn't JSON.
+      prepareJobInput(widened, 1n)
+    ).rejects.toThrow("bigint");
+  });
+
+  it("doesn't let unchecked args be read as an object", async () => {
+    const args = await decodeJobArgs(defineJob({ kind: "unchecked" }), {
+      url: "https://example.com",
+    });
+    // @ts-expect-error -- The args may be any JSON value.
+    expect(args.url).toBe("https://example.com");
+    expect(isJsonObject(args) && args.url).toBe("https://example.com");
+  });
+
   it("rejects schemas whose input is not JSON at definition time", () => {
+    expect(() =>
+      defineJob({
+        kind: "date_input",
+        // @ts-expect-error -- A Date cannot be persisted as River JSON.
+        schema: z.date(),
+      })
+    ).not.toThrow();
+    expect(() =>
+      defineJob({
+        kind: "optional_input",
+        // @ts-expect-error -- JSON has no undefined.
+        schema: z.string().optional(),
+      })
+    ).not.toThrow();
     expect(() =>
       defineJob({
         kind: "not_json",
@@ -163,7 +231,9 @@ describe("defineJob", () => {
     }
     const definition = defineJob({
       decode(value): EmailArgs {
-        if (typeof value.to !== "string") throw new TypeError("to required");
+        if (!isJsonObject(value) || typeof value.to !== "string") {
+          throw new TypeError("to required");
+        }
         return { to: value.to };
       },
       kind: "interface_args",
@@ -181,7 +251,9 @@ describe("defineJob", () => {
   it("requires an explicit producer type when a decoder returns non-JSON args", async () => {
     const definition = defineJob({
       decode(value) {
-        if (typeof value.at !== "string") throw new TypeError("at required");
+        if (!isJsonObject(value) || typeof value.at !== "string") {
+          throw new TypeError("at required");
+        }
         return { at: Temporal.Instant.from(value.at) };
       },
       kind: "non_json_args",
@@ -192,7 +264,9 @@ describe("defineJob", () => {
 
     const declared = defineJob<{ at: string }>()({
       decode(value) {
-        if (typeof value.at !== "string") throw new TypeError("at required");
+        if (!isJsonObject(value) || typeof value.at !== "string") {
+          throw new TypeError("at required");
+        }
         return { at: Temporal.Instant.from(value.at) };
       },
       kind: "declared_non_json",
@@ -207,7 +281,7 @@ describe("defineJob", () => {
     const definition = defineJob({
       async decode(value) {
         await Promise.resolve();
-        if (typeof value.value !== "string") {
+        if (!isJsonObject(value) || typeof value.value !== "string") {
           throw new TypeError("value must be a string");
         }
         return { length: value.value.length };
@@ -272,7 +346,10 @@ describe("defineJob", () => {
       phase: "insert",
     });
     await expect(
-      prepareJobInput(defineJob({ kind: "plain" }), [] as unknown as JsonObject)
+      prepareJobInput(
+        defineJob({ kind: "plain" }),
+        new Date() as unknown as JsonObject
+      )
     ).rejects.toMatchObject({ code: "validation" });
   });
 });

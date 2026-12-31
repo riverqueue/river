@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- ⚠️ **Breaking:** Job arguments can now be any JSON value, not just an object, so TypeScript code that reads fields from unchecked arguments no longer compiles. [PR #1664](https://github.com/riverqueue/river/pull/1664).
+
+  **If your jobs have an object schema, you probably don't need to change anything.** The type of `job.args` in their workers is the same as before. You need to make changes if you read argument fields in a `decode` function, in a worker for a job without a schema or decoder, or from `job.rawArgs` or a job row such as a `client.jobs.get()` result.
+
+  This is mainly a compile-time change. Jobs whose arguments are objects run as before.
+
+  Any River client can now store a list, string, number, boolean, or `null` as a job's arguments. For example, `defineJob({ kind: "sum", schema: z.array(z.number()) })` takes a list of numbers. Until a schema or decoder has checked stored arguments, they could be any of these, so their type is now `JsonValue` instead of `JsonObject`. Reading a field from them gives an error like `Property 'url' does not exist on type 'string | number | ...'`.
+
+  What to change, if you're affected:
+
+  - **Workers for jobs without a schema or decoder**, including `defineJob<Input>()({ kind })`: add a schema, or check `job.args` with the new `isJsonObject` before reading its fields. Do this in plain JavaScript too, where nothing warns you: these workers can now receive a value that isn't an object, where River used to fail the job before calling them.
+  - **Decoders:** check `value` with `isJsonObject` before reading its fields.
+  - **Job rows, such as from `client.jobs.get()`, and `job.rawArgs` in workers:** check these with `isJsonObject` even if the job has a schema, because they hold the arguments from before the schema is applied.
+
+  ```ts
+  import { isJsonObject } from "riverqueue";
+
+  workers.add(fetchPage, async ({ job }) => {
+    if (!isJsonObject(job.args)) throw new TypeError("expected an object");
+    console.log(job.args.url);
+  });
+  ```
+
+  Before any client, in any language, stores arguments that aren't an object, upgrade every JavaScript client that uses that database. Older versions fail those jobs. See [upgrading to 0.4.0](docs/README.md#upgrading-to-040).
+
 ### Fixed
 
 - Fixed the cleanup of unused queues comparing the database's timestamps with the client's clock. The cutoff is now based on the database's clock, so a leader whose clock is far ahead no longer removes queues that are still in use. [PR #1661](https://github.com/riverqueue/river/pull/1661).
@@ -15,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This affected unique jobs whose `byState` includes `discarded` but not `retryable`. Another job can take such a job's unique key while it waits to retry. When the retry came due, the scheduler tried to discard it as a duplicate, but `discarded` is one of its unique states, so it conflicted with the job holding the key and the whole batch failed with a unique constraint error. This repeated on every run for as long as the conflict remained. The scheduler now removes `discarded` from the unique states of a job it discards as a duplicate. The job keeps its unique key and other unique states, so it's still unique if it's retried, but it no longer blocks new jobs with the same key while it's discarded, including if it's discarded again after a retry. No migration or configuration change is needed.
 - Fixed one job with `args`, `metadata`, or `errors` that JavaScript can't decode stopping the job scheduler on Postgres. [PR #1651](https://github.com/riverqueue/river/pull/1651).
 
-  Any batch of due jobs that included such a job failed and was rolled back, and the next run tried the same job again. While a JavaScript client was leader, scheduled and retryable jobs could stop being made available, including jobs for River clients in other languages. For example, this happened when a job's `args` were a JSON array instead of an object. The scheduler now makes the job available like any other. A JavaScript client that works it fails the attempt with the decode error.
+  Any batch of due jobs that included such a job failed and was rolled back, and the next run tried the same job again. While a JavaScript client was leader, scheduled and retryable jobs could stop being made available, including jobs for River clients in other languages. For example, this happened when a job's `args` were a JSON array instead of an object. The scheduler now makes the job available like any other. A JavaScript client that can't decode a job it works fails the attempt with the decode error.
 - Fixed one expired queue with `metadata` that JavaScript can't decode stopping the cleanup of other expired queues on Postgres. [PR #1651](https://github.com/riverqueue/river/pull/1651).
 - Fixed the job scheduler on Postgres discarding every copy of a unique job, so that its work never ran. [PR #1649](https://github.com/riverqueue/river/pull/1649).
 

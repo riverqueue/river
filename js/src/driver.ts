@@ -321,7 +321,7 @@ export interface JobCancellationNotice {
 
 /** Internal exact insertion parameters sent to a first-party adapter. */
 export interface JobInsertParams {
-  readonly args: JsonObject;
+  readonly args: JsonValue;
   /**
    * The row's creation time. Omit it, as River's own inserts do, to use the
    * current time. A caller that reinserts a job it took out of River sets it

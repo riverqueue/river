@@ -24,7 +24,7 @@ export type SqliteJsonObject = JsonObject;
 export type SqliteAttemptError = AttemptError;
 
 /** Exact properties of a River job read from SQLite. */
-export type SqliteJobRow<TArgs extends SqliteJsonObject = SqliteJsonObject> =
+export type SqliteJobRow<TArgs extends SqliteJsonValue = SqliteJsonValue> =
   JobRow<TArgs>;
 
 /** Exact properties of a River queue read from SQLite. */
@@ -84,7 +84,7 @@ export interface SqliteScheduleResult {
 
 /** Already-resolved semantic inputs for one River job insertion. */
 export interface SqliteInsertJobParams<
-  TArgs extends SqliteJsonObject = SqliteJsonObject,
+  TArgs extends SqliteJsonValue = SqliteJsonValue,
 > {
   args: TArgs;
   attempt?: number;
@@ -110,7 +110,7 @@ export interface SqliteInsertJobParams<
 
 /** Result of one insert, including a unique-key conflict. */
 export interface SqliteInsertResult<
-  TArgs extends SqliteJsonObject = SqliteJsonObject,
+  TArgs extends SqliteJsonValue = SqliteJsonValue,
 > {
   job: SqliteJobRow<TArgs>;
   status: "duplicate" | "inserted";

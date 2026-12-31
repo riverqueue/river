@@ -334,9 +334,10 @@ fn control_escape(byte: u8) -> [u8; 6] {
 /// Compacts valid JSON like Go's `json.Compact` after `json.HTMLEscape`:
 /// whitespace between tokens is removed, and inside strings `<`, `>`, `&`,
 /// U+2028, and U+2029 are escaped. Numbers, key order, and existing escapes
-/// are kept byte for byte. Only raw JSON embedded in job arguments goes
-/// through it, since unique keys hash the argument bytes.
-fn go_compact(json: &str) -> String {
+/// are kept byte for byte. Only raw JSON embedded in job arguments, and
+/// arguments hashed whole for a unique key, go through it, since unique keys
+/// hash the argument bytes.
+pub(crate) fn go_compact(json: &str) -> String {
     let mut output = String::with_capacity(json.len());
     let mut in_string = false;
     let mut escaped = false;

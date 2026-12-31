@@ -150,6 +150,7 @@ export {
   exactJsonNumber,
   isExactJsonNumber,
   isJsonNumber,
+  isJsonObject,
   jsonNumberToBigInt,
   JsonValueError,
   parseJson,
@@ -158,7 +159,13 @@ export {
   toJsonObject,
   toJsonValue,
 } from "./json.js";
-export type { ExactJsonNumber, JsonObject, JsonValue } from "./json.js";
+export type {
+  ExactJsonNumber,
+  JsonObject,
+  JsonValue,
+  ReadonlyJsonObject,
+  ReadonlyJsonValue,
+} from "./json.js";
 export { periodicJob, PeriodicJobs } from "./periodic.js";
 export type {
   DurablePeriodicJob,

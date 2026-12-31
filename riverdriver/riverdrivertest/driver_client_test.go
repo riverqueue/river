@@ -187,6 +187,18 @@ type noOpWorker struct {
 
 func (w *noOpWorker) Work(ctx context.Context, job *river.Job[noOpArgs]) error { return nil }
 
+// rawJSONArgs are job args encoded as any JSON value.
+type rawJSONArgs struct {
+	json.RawMessage
+}
+
+func (rawJSONArgs) Kind() string { return "rawJSON" }
+
+// sliceArgs are job args with a Go type that isn't a struct.
+type sliceArgs []int
+
+func (sliceArgs) Kind() string { return "slice" }
+
 // Try to keep this helper close to the one found in the top-level package so we
 // can copy/paste between them reasonably easily.
 func newTestConfig(t *testing.T, schema string) *river.Config {
@@ -356,6 +368,128 @@ func ExerciseClient[TTx any](ctx context.Context, t *testing.T,
 			}
 		})
 	}
+
+	// Args can be any JSON value.
+	t.Run("InsertAndWorkArgsAnyJSONValue", func(t *testing.T) {
+		t.Parallel()
+
+		client, bundle := setup(t)
+
+		var (
+			mu         sync.Mutex
+			workedArgs = make(map[int64]string)
+		)
+		river.AddWorker(bundle.config.Workers, river.WorkFunc(func(ctx context.Context, job *river.Job[rawJSONArgs]) error {
+			mu.Lock()
+			defer mu.Unlock()
+
+			workedArgs[job.ID] = string(job.Args.RawMessage)
+			return nil
+		}))
+
+		// Only jobs inserted alone are worked. All jobs are worked in the same way
+		// however they're inserted, and working every one is slow on SQLite with the
+		// race detector on.
+		var (
+			expectedArgs       = make(map[int64]string)
+			expectedWorkedArgs = make(map[int64]string)
+			insertManyOpts     = &river.InsertOpts{ScheduledAt: time.Now().Add(time.Hour)}
+			insertManyParams   = make([]river.InsertManyParams, 0, len(jsonValueArgs()))
+		)
+
+		for _, encodedArgs := range jsonValueArgs() {
+			args := rawJSONArgs{json.RawMessage(encodedArgs)}
+
+			insertRes, err := client.Insert(ctx, args, nil)
+			require.NoError(t, err)
+			requireSameJSON(t, encodedArgs, insertRes.Job.EncodedArgs)
+
+			expectedArgs[insertRes.Job.ID] = encodedArgs
+			expectedWorkedArgs[insertRes.Job.ID] = encodedArgs
+			insertManyParams = append(insertManyParams, river.InsertManyParams{Args: args, InsertOpts: insertManyOpts})
+		}
+
+		insertRes, err := client.InsertMany(ctx, insertManyParams)
+		require.NoError(t, err)
+		for i, encodedArgs := range jsonValueArgs() {
+			expectedArgs[insertRes[i].Job.ID] = encodedArgs
+		}
+
+		count, err := client.InsertManyFast(ctx, insertManyParams)
+		require.NoError(t, err)
+		require.Equal(t, len(insertManyParams), count)
+
+		// Fast inserts don't return jobs, so pair them up in insertion order.
+		listRes, err := client.JobList(ctx, river.NewJobListParams().OrderBy(river.JobListOrderByID, river.SortOrderAsc))
+		require.NoError(t, err)
+		require.Len(t, listRes.Jobs, 3*len(jsonValueArgs()))
+		for i, encodedArgs := range jsonValueArgs() {
+			expectedArgs[listRes.Jobs[2*len(jsonValueArgs())+i].ID] = encodedArgs
+		}
+
+		// Also read args directly from the database in case the driver changes
+		// them in the same way when both reading and writing.
+		argsColumn, table := "args::text", "river_job"
+		if bundle.driver.DatabaseName() == riverdriver.DatabaseNameSQLite {
+			argsColumn = "json(args)"
+		}
+		if bundle.schema != "" {
+			table = bundle.schema + "." + table
+		}
+		for _, job := range listRes.Jobs {
+			requireSameJSON(t, expectedArgs[job.ID], job.EncodedArgs)
+
+			var storedArgs string
+			require.NoError(t, bundle.exec.QueryRow(ctx, fmt.Sprintf("SELECT %s FROM %s WHERE id = %d", argsColumn, table, job.ID)).Scan(&storedArgs))
+			requireSameJSON(t, expectedArgs[job.ID], []byte(storedArgs))
+		}
+
+		subscribeChan := subscribe(t, client)
+		startClient(ctx, t, client)
+
+		for _, event := range riversharedtest.WaitOrTimeoutN(t, subscribeChan, len(expectedWorkedArgs)) {
+			require.Equal(t, river.EventKindJobCompleted, event.Kind)
+			requireSameJSON(t, expectedWorkedArgs[event.Job.ID], event.Job.EncodedArgs)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		require.Len(t, workedArgs, len(expectedWorkedArgs))
+		for id, encodedArgs := range expectedWorkedArgs {
+			requireSameJSON(t, encodedArgs, []byte(workedArgs[id]))
+		}
+	})
+
+	// Uniqueness by all args works for any type of args, including those that
+	// aren't a struct and so have no unique fields.
+	t.Run("InsertUniqueByArgsAnyJSONValue", func(t *testing.T) {
+		t.Parallel()
+
+		client, bundle := setup(t)
+
+		river.AddWorker(bundle.config.Workers, river.WorkFunc(func(ctx context.Context, job *river.Job[sliceArgs]) error {
+			return nil
+		}))
+
+		insert := func(t *testing.T, args sliceArgs) *rivertype.JobInsertResult {
+			t.Helper()
+
+			insertRes, err := client.Insert(ctx, args, &river.InsertOpts{UniqueOpts: river.UniqueOpts{ByArgs: true}})
+			require.NoError(t, err)
+			return insertRes
+		}
+
+		insertRes := insert(t, sliceArgs{1, 2})
+		require.False(t, insertRes.UniqueSkippedAsDuplicate)
+
+		duplicateRes := insert(t, sliceArgs{1, 2})
+		require.True(t, duplicateRes.UniqueSkippedAsDuplicate)
+		require.Equal(t, insertRes.Job.ID, duplicateRes.Job.ID)
+
+		require.False(t, insert(t, sliceArgs{2, 1}).UniqueSkippedAsDuplicate)
+		require.False(t, insert(t, nil).UniqueSkippedAsDuplicate)
+	})
 
 	t.Run("InsertManyDuplicateUniqueKeysInBatch", func(t *testing.T) {
 		t.Parallel()

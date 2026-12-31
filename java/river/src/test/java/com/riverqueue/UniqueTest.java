@@ -11,6 +11,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Tag;
@@ -68,7 +69,7 @@ class UniqueTest {
                         value.required("scheduled_at").isString()
                             ? Instant.parse(value.required("scheduled_at").asString())
                             : null;
-                    org.junit.jupiter.api.function.ThrowingSupplier<String> key =
+                    Supplier<String> key =
                         () ->
                             unique.key(
                                 value.required("kind").asString(),
@@ -77,16 +78,10 @@ class UniqueTest {
                                 Instant.parse(value.required("now").asString()),
                                 value.required("queue").asString(),
                                 scheduledAt);
-                    if (value.has("expected_error")) {
-                      assertEquals("rejected", value.required("expected_error").asString());
-                      assertThrows(IllegalArgumentException.class, key::get);
-                    } else {
-                      assertEquals(value.required("expected_sha256").asString(), key.get());
-                      Collections.reverse(paths);
-                      assertEquals(value.required("expected_sha256").asString(), key.get());
-                      assertEquals(
-                          value.required("expected_state_mask").asInt(), unique.stateMask());
-                    }
+                    assertEquals(value.required("expected_sha256").asString(), key.get());
+                    Collections.reverse(paths);
+                    assertEquals(value.required("expected_sha256").asString(), key.get());
+                    assertEquals(value.required("expected_state_mask").asInt(), unique.stateMask());
                   });
             });
   }

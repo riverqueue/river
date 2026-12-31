@@ -2,8 +2,8 @@
  * Job definitions shared by the worker-thread tests and their thread-side
  * handlers. Handlers import this module for types only.
  */
-import { defineJob, isExactJsonNumber } from "riverqueue";
-import type { ExactJsonNumber, JsonObject } from "riverqueue";
+import { defineJob, isExactJsonNumber, toJsonObject } from "riverqueue";
+import type { ExactJsonNumber } from "riverqueue";
 
 /** Args accepted by {@link testJob}. */
 export interface TestArgs {
@@ -24,8 +24,9 @@ export interface RichArgs {
 /** The ordinary job used by most worker-thread tests. */
 export const testJob = defineJob({
   kind: "test",
-  decode(value: JsonObject): TestArgs {
-    const { id, milliseconds, value: text } = value;
+  decode(value): TestArgs {
+    const args = toJsonObject(value);
+    const { id, milliseconds, value: text } = args;
     if (id !== undefined && typeof id !== "number" && !isExactJsonNumber(id)) {
       throw new TypeError("id must be a number");
     }
@@ -35,15 +36,15 @@ export const testJob = defineJob({
     if (text !== undefined && typeof text !== "string") {
       throw new TypeError("value must be a string");
     }
-    return value;
+    return args;
   },
 });
 
 /** A job whose decoded args are not River JSON. */
 export const richJob = defineJob<{ at: string; big: string }>()({
   kind: "test_rich",
-  decode(value: JsonObject): RichArgs {
-    const { at, big } = value;
+  decode(value): RichArgs {
+    const { at, big } = toJsonObject(value);
     if (typeof at !== "string" || typeof big !== "string") {
       throw new TypeError("at and big must be strings");
     }
@@ -56,3 +57,6 @@ export const richJob = defineJob<{ at: string; big: string }>()({
     };
   },
 });
+
+/** A job whose args are any JSON value. */
+export const anyJob = defineJob({ kind: "test_any" });

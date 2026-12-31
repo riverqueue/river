@@ -46,8 +46,15 @@ export interface ExpectedInsertion<
 ```ts
 /** Fields an inserted job must match; omitted fields are not compared. */
 export interface InsertedJobMatch<Definition extends JobDefinition> {
-  /** Top-level args that must be equal (compared as JSON). */
-  readonly args?: Partial<JobDefinitionInput<Definition>>;
+  /**
+   * Args that must be equal (compared as JSON): the given top-level fields of
+   * an object, or the whole value of any other args.
+   */
+  readonly args?: JobDefinitionInput<Definition> extends infer Args
+    ? Args extends readonly unknown[]
+      ? Args
+      : Partial<Args>
+    : never;
   /** Attempts allowed before the job is discarded. */
   readonly maxAttempts?: number;
   /** Metadata that must be equal (compared as JSON). */

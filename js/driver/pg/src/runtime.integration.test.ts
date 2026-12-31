@@ -2,9 +2,27 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+} from "vitest";
 import pg from "pg";
-import { Client, defineJob, type Logger, Workers } from "riverqueue";
+import {
+  Client,
+  defineJob,
+  parseJson,
+  type JobRow,
+  type JsonValue,
+  type Logger,
+  periodicJob,
+  Workers,
+} from "riverqueue";
+import { JSON_ARGS } from "../../../src/testdata/json-args.js";
 import { PgDriver } from "./driver.js";
 
 const TEST_DATABASE_URL =
@@ -56,22 +74,23 @@ describe("Postgres runtime resilience", () => {
     ]);
   });
 
+  async function migrate(schema: string): Promise<void> {
+    for (const file of (await readdir(migrationDirectory))
+      .filter((name) => name.endsWith(".up.sql"))
+      .sort()) {
+      const migration = await readFile(join(migrationDirectory, file), "utf8");
+      await admin.query(
+        migration.replaceAll("/* TEMPLATE: schema */", `"${schema}".`)
+      );
+    }
+  }
+
   it("fails over within a second of a leader's resignation, like Go", async () => {
     // A schema of its own, so no other test's client contends for leadership.
     const schema = `${filePrefix}_failover`;
     await admin.query(`CREATE SCHEMA "${schema}"`);
     try {
-      for (const file of (await readdir(migrationDirectory))
-        .filter((name) => name.endsWith(".up.sql"))
-        .sort()) {
-        const migration = await readFile(
-          join(migrationDirectory, file),
-          "utf8"
-        );
-        await admin.query(
-          migration.replaceAll("/* TEMPLATE: schema */", `"${schema}".`)
-        );
-      }
+      await migrate(schema);
       const job = defineJob({ kind: `${filePrefix}_failover` });
       const client = (clientId: string) =>
         new Client(new PgDriver(admin, { schema }), {
@@ -102,6 +121,101 @@ describe("Postgres runtime resilience", () => {
       await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
     }
   });
+
+  it("keeps args that are any JSON value through every operation", async () => {
+    // A schema of its own, so no other test's client contends for leadership.
+    const schema = `${filePrefix}_any_json`;
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    onTestFinished(async () => {
+      await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    });
+    await migrate(schema);
+    const definition = defineJob({ kind: "any_json" });
+    const worked: JsonValue[] = [];
+    const workers = new Workers().add(definition, ({ job }) => {
+      worked.push(job.args);
+      expect(job.rawArgs).toEqual(job.args);
+      if (job.attempt === 1) throw new Error("temporary failure");
+    });
+    const client = new Client(new PgDriver(admin, { schema }), {
+      periodicJobs: [
+        periodicJob({
+          args: ["periodic"],
+          every: { hours: 1 },
+          job: definition,
+          runOnStart: true,
+        }),
+      ],
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 100,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      retryPolicy: (_job, now) => now,
+      workers,
+    });
+
+    const storedArgs = async () => {
+      const { rows } = await admin.query<{ args: string }>(
+        `SELECT args::text FROM "${schema}".river_job ORDER BY id`
+      );
+      return rows.map(({ args }) => parseJson(args));
+    };
+
+    // An empty list is a duplicate of an empty object, so leave it out here.
+    const uniqueArgs = JSON_ARGS.filter(
+      (args) => !Array.isArray(args) || args.length > 0
+    );
+    const uniqueItems = uniqueArgs.map((args) => ({
+      args,
+      job: definition,
+      options: { unique: { byArgs: true as const } },
+    }));
+    const jobs: JobRow[] = [];
+    for (const args of JSON_ARGS) {
+      jobs.push((await client.insert(definition, args)).job);
+    }
+    const bulk = await client.insertMany(
+      JSON_ARGS.map((args) => ({ args, job: definition }))
+    );
+    const unique = await client.insertMany(uniqueItems);
+    const duplicates = await client.insertMany(uniqueItems);
+    jobs.push(...[...bulk, ...unique].map(({ job }) => job));
+    const expected = [...JSON_ARGS, ...JSON_ARGS, ...uniqueArgs];
+    expect(jobs.map(({ args }) => args)).toEqual(expected);
+    expect(await storedArgs()).toEqual(expected);
+    expect(
+      duplicates.map(({ job, status }) => [status, job.id, job.args])
+    ).toEqual(
+      unique.map(({ job }, index) => ["duplicate", job.id, uniqueArgs[index]])
+    );
+
+    for (const [index, { id }] of jobs.entries()) {
+      const args = expected[index];
+      expect((await client.jobs.get(id))?.args).toEqual(args);
+      expect((await client.jobs.update(id, { output: 1 }))?.args).toEqual(args);
+      expect((await client.jobs.cancel(id))?.args).toEqual(args);
+      expect((await client.jobs.retry(id))?.args).toEqual(args);
+    }
+    expect(await storedArgs()).toEqual(expected);
+    const listed = await client.jobs.list({ orderBy: "id" });
+    expect(listed.jobs.map(({ args }) => args)).toEqual(expected);
+
+    const run = await client.start();
+    try {
+      // Each job fails once, and the periodic job is inserted once.
+      const attempts = 2 * (expected.length + 1);
+      await waitFor(() => worked.length === attempts, 15_000);
+    } finally {
+      await run.stop();
+    }
+    const sorted = (args: readonly JsonValue[]) =>
+      args.map((value) => JSON.stringify(value)).sort();
+    const everyJob = [...expected, ["periodic"]];
+    expect(sorted(worked)).toEqual(sorted([...everyJob, ...everyJob]));
+  }, 30_000);
 
   it("rejects a non-ISO DateStyle with a configuration error", async () => {
     const url = new URL(TEST_DATABASE_URL);

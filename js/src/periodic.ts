@@ -4,7 +4,7 @@ import { isUserSpecifiedIdOrKind } from "./identifiers.js";
 import type { InsertOptions } from "./insert-options.js";
 import type { JobDefinition, JobDefinitionInput } from "./job-definition.js";
 import { isJobDefinition } from "./job-definition.js";
-import type { JsonObject } from "./json.js";
+import type { JsonObject, JsonValue } from "./json.js";
 import {
   durationNanoseconds,
   toDuration,
@@ -512,8 +512,8 @@ export async function buildPeriodicInsert(
   };
   if (scheduledByOccurrence) periodicOccurrenceOptions.add(periodicOptions);
   return {
-    args: insert.args as JsonObject,
-    job: occurrence.job.job as JobDefinition<JsonObject>,
+    args: insert.args as JsonValue,
+    job: occurrence.job.job as JobDefinition<JsonValue>,
     options: periodicOptions,
   };
 }

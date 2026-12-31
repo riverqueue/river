@@ -22,6 +22,7 @@ public record Unique(
     boolean byQueue,
     Set<Job.State> byState,
     boolean excludeKind) {
+
   public Unique {
     byState = byState == null ? null : Set.copyOf(byState);
     if (byPeriod != null && byPeriod.compareTo(Duration.ofSeconds(1)) < 0)
@@ -123,10 +124,15 @@ public record Unique(
   }
 
   private static String arguments(String source, List<List<String>> paths) {
-    if (paths.isEmpty() && source.matches("\\s*\\[\\s*]\\s*")) return "{}";
-    Map<String, String> members = Json.members(source);
     var selected = new LinkedHashMap<String, Object>();
     if (paths.isEmpty()) {
+      String value = source.strip();
+      // River has always hashed an empty array as an empty object, even when it rejected other
+      // arrays. Hashing it as written would change the unique keys of existing jobs.
+      if (value.matches("\\[\\s*]")) return "{}";
+      // Only an object has keys to sort. Hash any other value as Go encodes it.
+      if (!value.startsWith("{")) return Json.goEscapes(Json.compact(value));
+      Map<String, String> members = Json.members(value);
       members.keySet().stream()
           .sorted(Json.UTF8_ORDER)
           .forEach(k -> selected.put(k, members.get(k)));

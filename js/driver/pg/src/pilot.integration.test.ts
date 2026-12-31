@@ -1681,7 +1681,10 @@ describe("Postgres pilot", () => {
               encodedArgs: JSON.stringify({ wrapped: encodedArgs }),
             }),
             onRead: ({ args }) =>
-              JSON.parse(args.wrapped as string) as Record<string, number>,
+              JSON.parse((args as { wrapped: string }).wrapped) as Record<
+                string,
+                number
+              >,
           }),
         ],
       }

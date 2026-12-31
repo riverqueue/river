@@ -17,9 +17,12 @@ import {
   type InsertClient,
   isExactJsonNumber,
   jsonNumberToBigInt,
+  parseJson,
+  toJsonObject,
 } from "riverqueue";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { JSON_ARGS } from "../../../src/testdata/json-args.js";
 import { testPrismaDriver } from "./driver.js";
 import type { PrismaClientLike, PrismaInserter } from "./driver.js";
 
@@ -103,7 +106,7 @@ datasource db {
       accountId: exactJsonNumber("9223372036854775807"),
     });
 
-    const accountId = job.args.accountId;
+    const { accountId } = toJsonObject(job.args);
     expect(isExactJsonNumber(accountId) && jsonNumberToBigInt(accountId)).toBe(
       9_223_372_036_854_775_807n
     );
@@ -112,6 +115,28 @@ datasource db {
       [job.id.toString(10)]
     );
     expect(stored.rows[0]?.args).toBe('{"accountId": 9223372036854775807}');
+  });
+
+  it("inserts args that are any JSON value", async () => {
+    const anyJob = defineJob({ kind: `${filePrefix}_any_json` });
+    const jobs = [];
+    for (const args of JSON_ARGS) {
+      jobs.push((await client.insert(anyJob, args)).job);
+    }
+    const many = await client.insertMany(
+      JSON_ARGS.map((args) => ({ args, job: anyJob }))
+    );
+    jobs.push(...many.map(({ job }) => job));
+    expect(jobs.map(({ args }) => args)).toEqual([...JSON_ARGS, ...JSON_ARGS]);
+    const stored = await pool.query<{ args: string }>(
+      `SELECT args::text FROM river_job
+       WHERE id = ANY($1::bigint[]) ORDER BY id`,
+      [jobs.map(({ id }) => id.toString())]
+    );
+    expect(stored.rows.map(({ args }) => parseJson(args))).toEqual([
+      ...JSON_ARGS,
+      ...JSON_ARGS,
+    ]);
   });
 
   it("commits and rolls back with Prisma's interactive transactions", async () => {

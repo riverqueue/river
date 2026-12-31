@@ -2617,13 +2617,7 @@
         "additionalProperties": false,
         "properties": {
           "args": {
-            "description": "Encoded job arguments. All-args fixtures include non-object values, which must fail with expected_error."
-          },
-          "expected_error": {
-            "description": "Fixture expectation; adapters ignore it.",
-            "enum": [
-              "rejected"
-            ]
+            "description": "Encoded job arguments, which may be any JSON value."
           },
           "expected_sha256": {
             "description": "Fixture expectation; adapters ignore it.",

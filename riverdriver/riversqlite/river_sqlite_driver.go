@@ -725,7 +725,7 @@ func (e *Executor) JobInsertFull(ctx context.Context, params *riverdriver.JobIns
 		Attempt:      int64(params.Attempt),
 		AttemptedAt:  timeStringNullable(params.AttemptedAt),
 		AttemptedBy:  attemptedBy,
-		Args:         params.EncodedArgs,
+		Args:         string(params.EncodedArgs),
 		CreatedAt:    timeStringNullable(params.CreatedAt),
 		Errors:       errors,
 		FinalizedAt:  timeStringNullable(params.FinalizedAt),

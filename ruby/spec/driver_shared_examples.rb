@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "driver_runtime_shared_examples"
+require_relative "support/json_args"
 
 class SimpleArgs
   attr_accessor :job_num
@@ -575,6 +576,51 @@ shared_examples "driver shared examples" do
         '{"decimal": 1.10, "unicode": "café", "exponent": 1000, "high_precision": 1234567890.1234567890}' :
         encoded))
       expect(inserted.map { |result| result.job.args }).to all(eq(JSON.parse(encoded)))
+    end
+  end
+
+  describe "args holding any JSON value" do
+    def stored_args(id)
+      postgres = driver.send(:runtime_postgres?)
+      rows = driver.send(:runtime_query_rows, "SELECT #{postgres ? "args::text" : "json(args)"} AS args FROM river_job WHERE id = #{id}")
+      JSON.parse(rows.first.values.first)
+    end
+
+    JSON_ARGS.each do |encoded|
+      it "keeps #{encoded} when inserting, reading, updating, and retrying" do
+        value = JSON.parse(encoded)
+        args = EncodedJSONArgs.new(encoded)
+
+        jobs = [client.insert(args).job, *client.insert_many([args, args]).map(&:job)]
+        expect(jobs.map(&:args)).to eq([value] * 3)
+        expect(jobs.map { |job| stored_args(job.id) }).to eq([value] * 3)
+        expect(client.job_list.jobs.map(&:args)).to eq([value] * 3)
+        expect(driver.job_get_available(queue: "default", max: 3, attempted_by: "test").map(&:args)).to eq([value] * 3)
+
+        id = jobs.first.id
+        expect(client.job_update(id, metadata: {"updated" => true}).args).to eq(value)
+        expect(client.job_cancel(jobs.last.id).args).to eq(value)
+        expect(client.job_retry(jobs.last.id).args).to eq(value)
+        expect(client.job_get(id).args).to eq(value)
+        expect(jobs.map { |job| stored_args(job.id) }).to eq([value] * 3)
+      end
+    end
+
+    it "gives each value its own unique key, except an empty array, which matches an empty object" do
+      unique_args = JSON_ARGS - ["[]"]
+      insert = -> do
+        client.insert_many(unique_args.map do |encoded|
+          River::InsertManyParams.new(EncodedJSONArgs.new(encoded),
+            insert_opts: River::InsertOpts.new(unique_opts: River::UniqueOpts.new(by_args: true)))
+        end)
+      end
+
+      inserted = insert.call
+      duplicates = insert.call
+      expect(inserted.map(&:unique_skipped_as_duplicate?)).to all(be false)
+      expect(duplicates.map(&:unique_skipped_as_duplicate?)).to all(be true)
+      expect(duplicates.map { |result| result.job.id }).to eq(inserted.map { |result| result.job.id })
+      expect(duplicates.map { |result| result.job.args }).to eq(unique_args.map { |encoded| JSON.parse(encoded) })
     end
   end
 

@@ -7,7 +7,8 @@
 //!
 //! * With no selected unique fields, every top-level member is hashed with
 //!   keys sorted bytewise and duplicate keys collapsed to their first value.
-//!   An empty array hashes as `{}`; other non-object arguments are rejected.
+//!   Arguments that aren't an object are hashed as encoded, except that an
+//!   empty array hashes as `{}`.
 //! * With selected fields, each selected dotted path is looked up and written
 //!   into a new object in sorted path order. Missing values are omitted, and
 //!   explicit `null` values are retained. When every selected path is
@@ -78,11 +79,18 @@ pub(crate) fn build_unique_key_parts(
 }
 
 /// Writes every top-level member sorted by key, like River Go's walk over the
-/// encoded object's members. Like Go, an empty array hashes as `{}` and any
-/// other non-object arguments are rejected.
+/// encoded object's members. Any other JSON value is written as encoded, like
+/// a value nested in an object is.
 fn write_all_args(encoded_args: &str, output: &mut String) -> Result<(), Error> {
+    // River has always hashed an empty array as `{}`, even when it rejected
+    // other arrays. Hashing `[]` would change the unique keys of existing jobs.
     if is_empty_array(encoded_args) {
         output.push_str("{}");
+        return Ok(());
+    }
+    if !encoded_args.trim_start().starts_with('{') {
+        // Args encoded elsewhere may lack the escaping that Go adds.
+        output.push_str(&crate::encoding::go_compact(encoded_args));
         return Ok(());
     }
     let mut members = object_members(encoded_args)?;
@@ -105,15 +113,13 @@ fn write_all_args(encoded_args: &str, output: &mut String) -> Result<(), Error> 
 }
 
 /// Writes selected paths into a new object in sorted path order, like River
-/// Go's `sjson` assembly of struct fields tagged `river:"unique"`.
+/// Go's `sjson` assembly of struct fields tagged `river:"unique"`. Arguments
+/// that aren't an object have none of the paths, so nothing is written.
 fn write_selected_args(
     encoded_args: &str,
     unique_fields: &[&[&str]],
     output: &mut String,
 ) -> Result<(), Error> {
-    // Reject non-object arguments consistently with the all-arguments mode.
-    object_members(encoded_args)?;
-
     let mut paths = unique_fields.to_vec();
     paths.sort_by(|left, right| {
         left.join(".")
@@ -303,7 +309,7 @@ fn is_empty_array(source: &str) -> bool {
 
 /// Splits a JSON object into its members without reinterpreting values.
 pub(crate) fn object_members(source: &str) -> Result<Vec<Member<'_>>, Error> {
-    let not_object = || unique_args_error("unique args must encode a JSON object".to_owned());
+    let not_object = || unique_args_error("expected a JSON object".to_owned());
     let mut scanner = Scanner::new(source);
     scanner.skip_whitespace();
     if !scanner.eat(b'{') {
@@ -488,8 +494,7 @@ mod tests {
     #[derive(Deserialize)]
     struct FixtureCase {
         args: Box<RawValue>,
-        expected_error: Option<String>,
-        expected_sha256: Option<String>,
+        expected_sha256: String,
         expected_state_mask: u8,
         kind: String,
         name: String,
@@ -518,10 +523,7 @@ mod tests {
         }
 
         fn expected_key(&self) -> [u8; 32] {
-            let expected = self
-                .expected_sha256
-                .as_deref()
-                .unwrap_or_else(|| panic!("golden {} expects an error", self.name));
+            let expected = &self.expected_sha256;
             let mut decoded = [0_u8; 32];
             for (index, byte) in decoded.iter_mut().enumerate() {
                 *byte = u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16).unwrap();
@@ -626,7 +628,7 @@ mod tests {
                 .map(Vec::as_slice)
                 .collect::<Vec<_>>();
             let opts = case.unique_opts();
-            let result = build_unique_key_parts(
+            let actual = build_unique_key_parts(
                 &case.kind,
                 &unique_path_refs,
                 &case.compact_args(),
@@ -634,18 +636,9 @@ mod tests {
                 &opts,
                 &case.queue,
                 case.scheduled_at,
-            );
-            if let Some(expected_error) = &case.expected_error {
-                // The contract's `rejected` is River's invalid job error.
-                assert_eq!(expected_error, "rejected", "fixture {}", case.name);
-                assert!(
-                    matches!(result, Err(Error::InvalidJob(_))),
-                    "fixture {}: {result:?}",
-                    case.name
-                );
-                continue;
-            }
-            let actual = result.unwrap().unwrap();
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(case.expected_key(), actual, "fixture {}", case.name);
             assert_eq!(
                 case.expected_state_mask,
@@ -1121,19 +1114,55 @@ mod tests {
     }
 
     #[test]
-    fn non_object_all_args_are_rejected() {
+    fn non_object_args_hash_as_encoded() {
         let opts = UniqueOpts::new().with_by_args(true);
         for json in ["[1]", "[[]]", "[{}]", "1", "true", "null", r#""text""#] {
             let raw = RawValue::from_string(json.to_owned()).unwrap();
-            let error = key_for("raw", &[], &raw, &opts).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("unique args must encode a JSON object"),
-                "{json}: {error}"
+            let expected: [u8; 32] = Sha256::digest(format!("&kind=raw&args={json}")).into();
+            assert_eq!(
+                key_for("raw", &[], &raw, &opts).unwrap(),
+                expected,
+                "{json}"
             );
-            assert!(key_for("raw", &[&["a"]], &raw, &opts).is_err(), "{json}");
+
+            // None of the selected fields are present.
+            let expected: [u8; 32] = Sha256::digest(b"&kind=raw&args=").into();
+            assert_eq!(
+                key_for("raw", &[&["a"]], &raw, &opts).unwrap(),
+                expected,
+                "{json}"
+            );
         }
+
+        let raw = RawValue::from_string(r#"[ 1, "a  &" ]"#.to_owned()).unwrap();
+        let expected: [u8; 32] = Sha256::digest(br#"&kind=raw&args=[1,"a  \u0026"]"#).into();
+        assert_eq!(key_for("raw", &[], &raw, &opts).unwrap(), expected);
+    }
+
+    #[test]
+    fn typed_non_object_args_match_go_goldens() {
+        #[derive(Deserialize, Serialize)]
+        struct FloatsArgs(Vec<f64>);
+
+        impl JobArgs for FloatsArgs {
+            const KIND: &'static str = "conformance_all_args";
+        }
+
+        #[derive(Deserialize, Serialize)]
+        struct StringArgs(String);
+
+        impl JobArgs for StringArgs {
+            const KIND: &'static str = "conformance_all_args";
+        }
+
+        assert_typed_golden(
+            "typed_array_of_floats",
+            &FloatsArgs(vec![1.5, 1e21, 1e-7, 100.0]),
+        );
+        assert_typed_golden(
+            "typed_string_escaping",
+            &StringArgs("<a href=\"x\">&\u{2028}\u{2029}é😀/\\\u{8}\n\u{1}\u{1f}\u{7f}".to_owned()),
+        );
     }
 
     #[test]

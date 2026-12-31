@@ -88,7 +88,9 @@ export interface CancelOutcome {
 
 ```ts
 /** Checks each batch item's args against its own item's definition. */
-export type CheckedInsertManyItems<Items extends readonly InsertManyItem[]> = {
+export type CheckedInsertManyItems<
+  Items extends readonly InsertManyItem<JobDefinition>[],
+> = {
   readonly [Index in keyof Items]: Items[Index] extends {
     readonly job: infer Definition extends JobDefinition;
   }
@@ -528,15 +530,11 @@ export interface DatabaseOperationErrorOptions extends RiverErrorSubclassOptions
 ```ts
 /**
  * The producer input type for a definition whose decoder returns `Args`:
- * `Args` itself when it is a JSON object, otherwise a type error asking for an
- * explicit producer type.
+ * `Args` itself when it is JSON, otherwise a type error asking for an explicit
+ * producer type.
  */
 export type DecodedJobInput<Args> = [Args] extends [JsonCompatible<Args>]
-  ? Args extends readonly unknown[]
-    ? JobDefinitionTypeError<"job args must be a JSON object, not an array">
-    : Args extends object
-      ? Args
-      : JobDefinitionTypeError<"job args must be a JSON object">
+  ? Args
   : JobDefinitionTypeError<"decode() returns values that are not JSON; declare the producer input with defineJob<Input>()({ ... })">;
 ```
 
@@ -551,8 +549,11 @@ export interface DecoderJobDefinitionConfig<
   /**
    * Validate the persisted JSON arguments and return the worker's args.
    * Throw to reject them. River calls it when inserting and before working.
+   *
+   * Another producer may have stored any JSON value, so check that it's the
+   * expected kind first, such as with `isJsonObject`.
    */
-  readonly decode: (value: JsonObject) => Args | PromiseLike<Args>;
+  readonly decode: (value: JsonValue) => Args | PromiseLike<Args>;
   readonly schema?: never;
 }
 ```
@@ -582,16 +583,12 @@ export declare function defineJob<
   const Kind extends string,
 >(
   config: SchemaJobDefinitionConfig<Schema & SchemaCheck<Schema>, Kind>
-): JobDefinition<
-  SchemaJobInput<Schema> extends object ? SchemaJobInput<Schema> : never,
-  StandardSchemaOutput<Schema>,
-  Kind
->;
+): JobDefinition<SchemaJobInput<Schema>, StandardSchemaOutput<Schema>, Kind>;
 
 /**
  * Define a job validated by an explicit decoder.
  *
- * The decoder receives the untrusted persisted JSON object and returns the
+ * The decoder receives the untrusted persisted JSON value and returns the
  * worker's args. Producers insert values of the decoder's return type, which
  * must therefore be JSON; to insert a different type, declare it with
  * `defineJob<Input>()({ ... })`.
@@ -601,7 +598,9 @@ export declare function defineJob<
  * export const resizeImage = defineJob({
  *   kind: "resize_image",
  *   decode(value) {
- *     if (typeof value.url !== "string") throw new TypeError("url required");
+ *     if (!isJsonObject(value) || typeof value.url !== "string") {
+ *       throw new TypeError("url required");
+ *     }
  *     return { url: value.url };
  *   },
  * });
@@ -615,7 +614,7 @@ export declare function defineJob<Args, const Kind extends string>(
  * Declare a job's producer input type explicitly, then define it.
  *
  * With a decoder, workers receive the decoder's return type. Without one,
- * workers receive `JsonObject`: a type argument alone never makes persisted
+ * workers receive `JsonValue`: a type argument alone never makes persisted
  * input from another producer appear validated.
  *
  * @example
@@ -627,7 +626,7 @@ export declare function defineJob<Args, const Kind extends string>(
  * export const buildReport = defineJob<ReportInput>()({
  *   kind: "build_report",
  *   decode(value) {
- *     if (typeof value.reportId !== "string") {
+ *     if (!isJsonObject(value) || typeof value.reportId !== "string") {
  *       throw new TypeError("reportId must be a string");
  *     }
  *     return { reportId: value.reportId, requestedAt: Temporal.Now.instant() };
@@ -635,34 +634,34 @@ export declare function defineJob<Args, const Kind extends string>(
  * });
  * ```
  */
-export declare function defineJob<Input extends object = JsonObject>(): [
-  Input,
-] extends [JsonCompatible<Input>]
+export declare function defineJob<Input = JsonValue>(): [Input] extends [
+  JsonCompatible<Input>,
+]
   ? DefineJobWithInput<Input>
   : JobDefinitionTypeError<"the declared producer input must be JSON (no Date, bigint, undefined, Map, or class values)">;
 
 /**
- * Define a job without runtime validation. Producers insert any JSON object
- * and workers receive `JsonObject` args.
+ * Define a job without runtime validation. Producers insert any JSON value
+ * and workers receive `JsonValue` args.
  */
 export declare function defineJob<const Kind extends string>(
   config: UncheckedJobDefinitionConfig<Kind>
-): JobDefinition<JsonObject, JsonObject, Kind>;
+): JobDefinition<JsonValue, JsonValue, Kind>;
 ````
 
 ## `DefineJobWithInput`
 
 ```ts
 /** Second step of `defineJob<Input>()`, with the producer type fixed. */
-export interface DefineJobWithInput<Input extends object> {
+export interface DefineJobWithInput<Input> {
   /** Define a job whose decoder returns the worker's args. */
   <Args, const Kind extends string>(
     config: DecoderJobDefinitionConfig<Args, Kind>
   ): JobDefinition<Input, Awaited<Args>, Kind>;
-  /** Define a job whose workers receive unvalidated `JsonObject` args. */
+  /** Define a job whose workers receive unvalidated `JsonValue` args. */
   <const Kind extends string>(
     config: UncheckedJobDefinitionConfig<Kind>
-  ): JobDefinition<Input, JsonObject, Kind>;
+  ): JobDefinition<Input, JsonValue, Kind>;
 }
 ```
 
@@ -869,7 +868,7 @@ export interface InsertClient<Transaction = unknown> {
    * Insert a heterogeneous batch atomically, preserving input order in the
    * result tuple. An empty batch is rejected with a {@link ValidationError}.
    */
-  insertMany<const Items extends readonly InsertManyItem[]>(
+  insertMany<const Items extends readonly InsertManyItem<JobDefinition>[]>(
     items: Items & CheckedInsertManyItems<Items>,
     options?: TransactionOptions<Transaction>
   ): Promise<InsertManyResults<Items>>;
@@ -892,7 +891,7 @@ export interface InsertContext {
 ```ts
 /** One plain-object item in an insertMany call. */
 export interface InsertManyItem<
-  Definition extends JobDefinition = JobDefinition<JsonObject>,
+  Definition extends JobDefinition = JobDefinition<JsonValue>,
 > {
   readonly args: JobDefinitionInput<Definition>;
   readonly job: Definition;
@@ -904,7 +903,9 @@ export interface InsertManyItem<
 
 ```ts
 /** Exact result tuple corresponding to a heterogeneous insertion tuple. */
-export type InsertManyResults<Items extends readonly InsertManyItem[]> = {
+export type InsertManyResults<
+  Items extends readonly InsertManyItem<JobDefinition>[],
+> = {
   readonly [Index in keyof Items]: Items[Index] extends {
     readonly job: infer Definition extends JobDefinition;
   }
@@ -979,7 +980,7 @@ export interface InsertOptions {
 ```ts
 /** Immutable application-level view of an insertion request. */
 export interface InsertRequest {
-  readonly args: JsonObject;
+  readonly args: JsonValue;
   /**
    * The job definition the caller inserted (the same object identity), or
    * undefined for an insertion without one.
@@ -1005,7 +1006,7 @@ export interface InsertRequest {
 ## `InsertResult`
 
 ```ts
-export interface InsertResult<Args extends object = JsonObject> {
+export interface InsertResult<Args = JsonValue> {
   /** Inserted row, or the conflicting row for a duplicate unique job. */
   readonly job: JobRow<Args>;
   /** Whether River inserted a new row or returned a unique conflict. */
@@ -1044,6 +1045,33 @@ export declare function isJsonNumber(
 ): value is ExactJsonNumber | number;
 ```
 
+## `isJsonObject`
+
+````ts
+/** Whether an immutable JSON value is an object. */
+export declare function isJsonObject(
+  value: ReadonlyJsonValue | undefined
+): value is ReadonlyJsonObject;
+
+/**
+ * Whether a JSON value is an object, as opposed to an array, `null`, a string,
+ * a boolean, or a number (including an {@link ExactJsonNumber}, whose
+ * `typeof` is also `"object"`).
+ *
+ * Job args can be any JSON value. Use this to read fields from args that no
+ * schema has checked:
+ *
+ * @example
+ * ```ts
+ * if (!isJsonObject(job.args)) throw new TypeError("expected an object");
+ * console.log(job.args.url);
+ * ```
+ */
+export declare function isJsonObject(
+  value: JsonValue | undefined
+): value is JsonObject;
+````
+
 ## `isRetryableError`
 
 ```ts
@@ -1064,7 +1092,7 @@ export type Job<Definition extends JobDefinition = JobDefinition> = Omit<
   "args"
 > & {
   readonly args: JobDefinitionArgs<Definition>;
-  readonly rawArgs: JsonObject;
+  readonly rawArgs: JsonValue;
 };
 ```
 
@@ -1160,7 +1188,7 @@ export interface JobCompletedEvent extends RiverEventBase<"job_completed"> {
  * so web producers can import them without worker dependencies.
  */
 export interface JobDefinition<
-  Input extends object = object,
+  Input = JsonValue | object,
   Args = unknown,
   Kind extends string = string,
 > {
@@ -1183,7 +1211,7 @@ export interface JobDefinition<
 ```ts
 /** Worker args produced by a job definition. */
 export type JobDefinitionArgs<Definition extends JobDefinition> =
-  Definition extends JobDefinition<object, infer Args> ? Args : never;
+  Definition extends JobDefinition<unknown, infer Args> ? Args : never;
 ```
 
 ## `JobDefinitionInput`
@@ -1406,7 +1434,7 @@ export interface JobRaceEvent extends RiverEventBase<"job_race"> {
 
 ```ts
 /** Exact properties of a persisted River job. */
-export interface JobRow<TArgs extends object = JsonObject> {
+export interface JobRow<TArgs = JsonValue> {
   readonly args: TArgs;
   readonly attempt: number;
   readonly attemptedAt: Temporal.Instant | null;
@@ -1433,7 +1461,7 @@ export interface JobRow<TArgs extends object = JsonObject> {
 ```ts
 /** JSON-safe form of {@link JobRow}. */
 export interface JobRowJson extends JsonObject {
-  args: JsonObject;
+  args: JsonValue;
   attempt: number;
   attemptedAt: string | null;
   attemptedBy: string[];
@@ -1597,7 +1625,7 @@ export interface JobUpdateOptions {
  * `T` itself when every value it describes can be stored as River job JSON,
  * otherwise a type that `T` is not assignable to.
  *
- * Unlike `T extends JsonObject`, this accepts interfaces (which have no
+ * Unlike `T extends JsonValue`, this accepts interfaces (which have no
  * implicit index signature) and optional properties (River omits properties
  * whose value is `undefined`, like `JSON.stringify`). It rejects `Date`,
  * `bigint`, functions, symbols, `Map`/`Set`, class instances, and `unknown`.
@@ -2301,6 +2329,29 @@ export interface QueueRuntimeDiagnostics {
 export interface QueueUpdateOptions {
   readonly metadata?: JsonObject;
 }
+```
+
+## `ReadonlyJsonObject`
+
+```ts
+/** A recursively immutable JSON object supplied to an argument transformer. */
+export interface ReadonlyJsonObject {
+  readonly [key: string]: ReadonlyJsonValue;
+}
+```
+
+## `ReadonlyJsonValue`
+
+```ts
+/** A recursively immutable JSON value supplied to an argument transformer. */
+export type ReadonlyJsonValue =
+  | boolean
+  | ExactJsonNumber
+  | null
+  | number
+  | ReadonlyJsonObject
+  | readonly ReadonlyJsonValue[]
+  | string;
 ```
 
 ## `recordOutput`
@@ -3480,9 +3531,7 @@ Type-level helper that rejects schemas whose input is not JSON-compatible.
 type SchemaCheck<Schema> = [SchemaJobInput<Schema>] extends [
   JsonCompatible<SchemaJobInput<Schema>>,
 ]
-  ? SchemaJobInput<Schema> extends readonly unknown[]
-    ? JobDefinitionTypeError<"schema input must be a JSON object, not an array">
-    : unknown
+  ? unknown
   : JobDefinitionTypeError<"schema input must be JSON (no Date, bigint, undefined, Map, or class values); validate the persisted JSON shape and convert in the worker">;
 ```
 
@@ -3493,7 +3542,7 @@ Type-level helper that extracts a schema's input type for `defineJob`.
 ```ts
 type SchemaJobInput<Schema> =
   unknown extends StandardSchemaInput<Schema>
-    ? JsonObject
+    ? JsonValue
     : StandardSchemaInput<Schema>;
 ```
 

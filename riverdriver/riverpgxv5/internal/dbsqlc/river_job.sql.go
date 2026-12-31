@@ -675,7 +675,7 @@ const jobInsertFastMany = `-- name: JobInsertFastMany :many
 WITH raw_job_data AS (
     SELECT
         unnest($1::bigint[]) AS id,
-        unnest($2::jsonb[]) AS args,
+        unnest($2::text[])::jsonb AS args,
         unnest($3::timestamptz[]) AS created_at,
         unnest($4::text[]) AS kind,
         unnest($5::smallint[]) AS max_attempts,
@@ -729,7 +729,7 @@ RETURNING
 
 type JobInsertFastManyParams struct {
 	ID           []int64
-	Args         [][]byte
+	Args         []string
 	CreatedAt    []time.Time
 	Kind         []string
 	MaxAttempts  []int16
@@ -817,7 +817,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) SELECT
-    unnest($1::jsonb[]),
+    unnest($1::text[])::jsonb,
     unnest($2::timestamptz[]),
     unnest($3::text[]),
     unnest($4::smallint[]),
@@ -839,7 +839,7 @@ DO NOTHING
 `
 
 type JobInsertFastManyNoReturningParams struct {
-	Args         [][]byte
+	Args         []string
 	CreatedAt    []time.Time
 	Kind         []string
 	MaxAttempts  []int16
@@ -981,7 +981,7 @@ func (q *Queries) JobInsertFull(ctx context.Context, db DBTX, arg *JobInsertFull
 const jobInsertFullMany = `-- name: JobInsertFullMany :many
 WITH raw_job_data AS (
     SELECT
-        unnest($1::jsonb[]) AS args,
+        unnest($1::text[])::jsonb AS args,
         unnest($2::smallint[]) AS attempt,
         unnest($3::timestamptz[]) AS attempted_at,
         unnest($4::timestamptz[]) AS created_at,
@@ -1035,7 +1035,7 @@ RETURNING id, args, attempt, attempted_at, attempted_by, created_at, errors, fin
 `
 
 type JobInsertFullManyParams struct {
-	Args         [][]byte
+	Args         []string
 	Attempt      []int16
 	AttemptedAt  []time.Time
 	CreatedAt    []time.Time

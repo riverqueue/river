@@ -7,8 +7,10 @@ next attempt skips every step up to and including it:
 
 <!-- ts-setup
 import { Workers, defineJob } from "riverqueue";
-const onboardAccount = defineJob<{ accountId: string }>()({
+import { z } from "zod";
+const onboardAccount = defineJob({
   kind: "onboard_account",
+  schema: z.object({ accountId: z.string() }),
 });
 declare const billing: { createCustomer(id: string): Promise<void> };
 declare const storage: { provision(id: string): Promise<void> };
@@ -19,7 +21,7 @@ declare const mailer: { sendWelcome(id: string): Promise<void> };
 const workers = new Workers().add(
   onboardAccount,
   async ({ job, resumable }) => {
-    const accountId = String(job.args.accountId);
+    const { accountId } = job.args;
     await resumable.step("billing", () => billing.createCustomer(accountId));
     await resumable.step("storage", () => storage.provision(accountId));
     await resumable.step("welcome", () => mailer.sendWelcome(accountId));

@@ -825,11 +825,15 @@ var inserted = client.insert(email, new SendEmail("hello@example.com", "Welcome"
 boolean duplicate = inserted.uniqueSkippedAsDuplicate();
 ```
 
-A period is an aligned time bucket, not a sliding delay since the last insertion.
-Use `email.uniqueBy("address")` to hash only selected top-level JSON fields,
-and insert with that returned `JobType`. Nested fields use component lists,
-such as `email.uniqueBy(List.of(List.of("account", "id")))`. Default unique states
-include completed jobs, so a retained completed row can still prevent insertion.
+A period is an aligned time bucket, not a sliding delay since the last
+insertion. Use `email.uniqueBy("address")` to hash only selected top-level JSON
+fields, and insert with that returned `JobType`. Nested fields use component
+lists, such as `email.uniqueBy(List.of(List.of("account", "id")))`. Arguments
+that aren't a JSON object, such as a list or string, are hashed whole with
+`Unique.args()`, except that an empty list is hashed as an empty object.
+Selected fields match nothing in them. Clients must encode arguments identically
+to share a key: `100` and `100.0` are different. Default unique states include
+completed jobs, so a retained completed row can still prevent insertion.
 
 ### Work functions
 

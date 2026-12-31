@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { Client, defineJob, type ClientOptions } from "riverqueue";
+import {
+  Client,
+  defineJob,
+  isJsonObject,
+  type ClientOptions,
+} from "riverqueue";
 import { describe, expect, onTestFinished, test } from "vitest";
 
 import {
@@ -154,7 +159,8 @@ describe("SqliteDriver insertion transactions", () => {
     const { client, count } = await setup({
       insertMiddleware: [
         async (context, next) => {
-          if (context.requests[0]?.args.wire === true) {
+          const args = context.requests[0]?.args;
+          if (isJsonObject(args) && args.wire === true) {
             for (let index = 0; index < 3; index++) {
               const flushed = Promise.withResolvers<unknown>();
               setImmediate(() => {

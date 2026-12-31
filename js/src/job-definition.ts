@@ -10,8 +10,8 @@ import type {
 } from "./insert-options.js";
 import { normalizeInsertOptions } from "./insert-options.js";
 import { isUserSpecifiedIdOrKind } from "./identifiers.js";
-import type { ExactJsonNumber, JsonObject, JsonValue } from "./json.js";
-import { toJsonObject } from "./json.js";
+import type { ExactJsonNumber, JsonValue } from "./json.js";
+import { toJsonValue } from "./json.js";
 
 declare const definitionTypes: unique symbol;
 
@@ -60,7 +60,7 @@ export type StandardSchemaOutput<Schema> =
  * `T` itself when every value it describes can be stored as River job JSON,
  * otherwise a type that `T` is not assignable to.
  *
- * Unlike `T extends JsonObject`, this accepts interfaces (which have no
+ * Unlike `T extends JsonValue`, this accepts interfaces (which have no
  * implicit index signature) and optional properties (River omits properties
  * whose value is `undefined`, like `JSON.stringify`). It rejects `Date`,
  * `bigint`, functions, symbols, `Map`/`Set`, class instances, and `unknown`.
@@ -89,28 +89,22 @@ export interface JobDefinitionTypeError<Message extends string> {
 
 /**
  * The producer input type for a definition whose decoder returns `Args`:
- * `Args` itself when it is a JSON object, otherwise a type error asking for an
- * explicit producer type.
+ * `Args` itself when it is JSON, otherwise a type error asking for an explicit
+ * producer type.
  */
 export type DecodedJobInput<Args> = [Args] extends [JsonCompatible<Args>]
-  ? Args extends readonly unknown[]
-    ? JobDefinitionTypeError<"job args must be a JSON object, not an array">
-    : Args extends object
-      ? Args
-      : JobDefinitionTypeError<"job args must be a JSON object">
+  ? Args
   : JobDefinitionTypeError<"decode() returns values that are not JSON; declare the producer input with defineJob<Input>()({ ... })">;
 
 type SchemaJobInput<Schema> =
   unknown extends StandardSchemaInput<Schema>
-    ? JsonObject
+    ? JsonValue
     : StandardSchemaInput<Schema>;
 
 type SchemaCheck<Schema> = [SchemaJobInput<Schema>] extends [
   JsonCompatible<SchemaJobInput<Schema>>,
 ]
-  ? SchemaJobInput<Schema> extends readonly unknown[]
-    ? JobDefinitionTypeError<"schema input must be a JSON object, not an array">
-    : unknown
+  ? unknown
   : JobDefinitionTypeError<"schema input must be JSON (no Date, bigint, undefined, Map, or class values); validate the persisted JSON shape and convert in the worker">;
 
 export interface JobDefinitionOptions<Kind extends string = string> {
@@ -149,8 +143,11 @@ export interface DecoderJobDefinitionConfig<
   /**
    * Validate the persisted JSON arguments and return the worker's args.
    * Throw to reject them. River calls it when inserting and before working.
+   *
+   * Another producer may have stored any JSON value, so check that it's the
+   * expected kind first, such as with `isJsonObject`.
    */
-  readonly decode: (value: JsonObject) => Args | PromiseLike<Args>;
+  readonly decode: (value: JsonValue) => Args | PromiseLike<Args>;
   readonly schema?: never;
 }
 
@@ -170,7 +167,7 @@ export interface UncheckedJobDefinitionConfig<
  * so web producers can import them without worker dependencies.
  */
 export interface JobDefinition<
-  Input extends object = object,
+  Input = JsonValue | object,
   Args = unknown,
   Kind extends string = string,
 > {
@@ -189,7 +186,7 @@ export interface JobDefinition<
 
 /** Worker args produced by a job definition. */
 export type JobDefinitionArgs<Definition extends JobDefinition> =
-  Definition extends JobDefinition<object, infer Args> ? Args : never;
+  Definition extends JobDefinition<unknown, infer Args> ? Args : never;
 
 /** Producer input accepted by a job definition. */
 export type JobDefinitionInput<Definition extends JobDefinition> =
@@ -197,7 +194,7 @@ export type JobDefinitionInput<Definition extends JobDefinition> =
 
 interface DefinitionInternals {
   readonly decode?: (
-    value: JsonObject,
+    value: JsonValue,
     phase: PayloadValidationPhase
   ) => Promise<unknown>;
 }
@@ -226,16 +223,12 @@ export function defineJob<
   const Kind extends string,
 >(
   config: SchemaJobDefinitionConfig<Schema & SchemaCheck<Schema>, Kind>
-): JobDefinition<
-  SchemaJobInput<Schema> extends object ? SchemaJobInput<Schema> : never,
-  StandardSchemaOutput<Schema>,
-  Kind
->;
+): JobDefinition<SchemaJobInput<Schema>, StandardSchemaOutput<Schema>, Kind>;
 
 /**
  * Define a job validated by an explicit decoder.
  *
- * The decoder receives the untrusted persisted JSON object and returns the
+ * The decoder receives the untrusted persisted JSON value and returns the
  * worker's args. Producers insert values of the decoder's return type, which
  * must therefore be JSON; to insert a different type, declare it with
  * `defineJob<Input>()({ ... })`.
@@ -245,7 +238,9 @@ export function defineJob<
  * export const resizeImage = defineJob({
  *   kind: "resize_image",
  *   decode(value) {
- *     if (typeof value.url !== "string") throw new TypeError("url required");
+ *     if (!isJsonObject(value) || typeof value.url !== "string") {
+ *       throw new TypeError("url required");
+ *     }
  *     return { url: value.url };
  *   },
  * });
@@ -259,7 +254,7 @@ export function defineJob<Args, const Kind extends string>(
  * Declare a job's producer input type explicitly, then define it.
  *
  * With a decoder, workers receive the decoder's return type. Without one,
- * workers receive `JsonObject`: a type argument alone never makes persisted
+ * workers receive `JsonValue`: a type argument alone never makes persisted
  * input from another producer appear validated.
  *
  * @example
@@ -271,7 +266,7 @@ export function defineJob<Args, const Kind extends string>(
  * export const buildReport = defineJob<ReportInput>()({
  *   kind: "build_report",
  *   decode(value) {
- *     if (typeof value.reportId !== "string") {
+ *     if (!isJsonObject(value) || typeof value.reportId !== "string") {
  *       throw new TypeError("reportId must be a string");
  *     }
  *     return { reportId: value.reportId, requestedAt: Temporal.Now.instant() };
@@ -279,42 +274,42 @@ export function defineJob<Args, const Kind extends string>(
  * });
  * ```
  */
-export function defineJob<Input extends object = JsonObject>(): [
-  Input,
-] extends [JsonCompatible<Input>]
+export function defineJob<Input = JsonValue>(): [Input] extends [
+  JsonCompatible<Input>,
+]
   ? DefineJobWithInput<Input>
   : JobDefinitionTypeError<"the declared producer input must be JSON (no Date, bigint, undefined, Map, or class values)">;
 
 /**
- * Define a job without runtime validation. Producers insert any JSON object
- * and workers receive `JsonObject` args.
+ * Define a job without runtime validation. Producers insert any JSON value
+ * and workers receive `JsonValue` args.
  */
 export function defineJob<const Kind extends string>(
   config: UncheckedJobDefinitionConfig<Kind>
-): JobDefinition<JsonObject, JsonObject, Kind>;
+): JobDefinition<JsonValue, JsonValue, Kind>;
 
 export function defineJob(
   config?:
     | DecoderJobDefinitionConfig<unknown>
     | SchemaJobDefinitionConfig<StandardSchemaV1>
     | UncheckedJobDefinitionConfig
-): JobDefinition | DefineJobWithInput<JsonObject> {
+): JobDefinition | DefineJobWithInput<JsonValue> {
   if (config === undefined) {
-    return createDefinition as DefineJobWithInput<JsonObject>;
+    return createDefinition as DefineJobWithInput<JsonValue>;
   }
   return createDefinition(config);
 }
 
 /** Second step of `defineJob<Input>()`, with the producer type fixed. */
-export interface DefineJobWithInput<Input extends object> {
+export interface DefineJobWithInput<Input> {
   /** Define a job whose decoder returns the worker's args. */
   <Args, const Kind extends string>(
     config: DecoderJobDefinitionConfig<Args, Kind>
   ): JobDefinition<Input, Awaited<Args>, Kind>;
-  /** Define a job whose workers receive unvalidated `JsonObject` args. */
+  /** Define a job whose workers receive unvalidated `JsonValue` args. */
   <const Kind extends string>(
     config: UncheckedJobDefinitionConfig<Kind>
-  ): JobDefinition<Input, JsonObject, Kind>;
+  ): JobDefinition<Input, JsonValue, Kind>;
 }
 
 function createDefinition(
@@ -383,12 +378,12 @@ function createDefinition(
   return Object.freeze(definition);
 }
 
-/** Validate insertion input and return the exact JSON object to persist. */
+/** Validate insertion input and return the exact JSON value to persist. */
 export async function prepareJobInput<Definition extends JobDefinition>(
   definition: Definition,
   input: JobDefinitionInput<Definition>
-): Promise<JsonObject> {
-  const persisted = toJsonObject(input);
+): Promise<JsonValue> {
+  const persisted = toJsonValue(input);
   const decode = requireInternals(definition).decode;
   if (decode !== undefined) await decode(persisted, "insert");
   return persisted;
@@ -399,7 +394,7 @@ export async function decodeJobArgs<Definition extends JobDefinition>(
   definition: Definition,
   value: unknown
 ): Promise<JobDefinitionArgs<Definition>> {
-  const persisted = toJsonObject(value);
+  const persisted = toJsonValue(value);
   const decode = requireInternals(definition).decode;
   return (
     decode === undefined ? persisted : await decode(persisted, "work")

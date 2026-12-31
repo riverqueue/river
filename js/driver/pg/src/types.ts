@@ -23,12 +23,14 @@ export interface PgDriverOptions<Transaction = never> {
    * import { Client, defineJob, Workers } from "riverqueue";
    * import { knexTransactionAdapter } from "@riverqueue/driver-knex";
    * import { PgDriver } from "@riverqueue/driver-pg";
+   * import { z } from "zod";
    *
    * const connectionString = "postgres://localhost/river";
    * const db = knex({ client: "pg", connection: connectionString });
    * const pool = new Pool({ connectionString });
-   * const syncAccount = defineJob<{ accountId: string }>()({
+   * const syncAccount = defineJob({
    *   kind: "sync_account",
+   *   schema: z.object({ accountId: z.string() }),
    * });
    * const workers = new Workers<Knex.Transaction>().add(
    *   syncAccount,
@@ -53,12 +55,14 @@ export interface PgDriverOptions<Transaction = never> {
    * import { Client, defineJob, Workers } from "riverqueue";
    * import { prismaTransactionAdapter } from "@riverqueue/driver-prisma";
    * import { PgDriver } from "@riverqueue/driver-pg";
+   * import { z } from "zod";
    * import type { Prisma, PrismaClient } from "./generated/prisma/client.js";
    *
    * declare const prisma: PrismaClient; // Your generated application client.
    * const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-   * const syncAccount = defineJob<{ accountId: string }>()({
+   * const syncAccount = defineJob({
    *   kind: "sync_account",
+   *   schema: z.object({ accountId: z.string() }),
    * });
    * const workers = new Workers<Prisma.TransactionClient>().add(
    *   syncAccount,

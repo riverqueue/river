@@ -772,7 +772,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_states
 ) VALUES (
     cast(?1 AS integer),
-    jsonb(?2),
+    jsonb(cast(?2 AS text)),
     coalesce(cast(?3 AS text), datetime('now', 'subsec')),
     ?4,
     ?5,
@@ -807,7 +807,7 @@ RETURNING id, json(args), attempt, attempted_at, json(attempted_by), created_at,
 
 type JobInsertFastParams struct {
 	ID           *int64
-	Args         interface{}
+	Args         string
 	CreatedAt    *string
 	Kind         string
 	MaxAttempts  int64
@@ -879,7 +879,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
 )
 SELECT
     cast(json_extract(value, '$.id') AS integer),
-    jsonb(json_extract(value, '$.args')),
+    jsonb(value -> '$.args'),
     coalesce(cast(json_extract(value, '$.created_at') AS text), datetime('now', 'subsec')),
     cast(json_extract(value, '$.kind') AS text),
     cast(json_extract(value, '$.max_attempts') AS integer),
@@ -913,6 +913,11 @@ ON CONFLICT (unique_key)
 RETURNING id, json(args), attempt, attempted_at, json(attempted_by), created_at, json(errors), finalized_at, kind, max_attempts, json(metadata), priority, queue, state, scheduled_at, json(tags), unique_key, unique_states
 `
 
+// Notes on JobInsertFastMany:
+//
+// Args may be any JSON value, so they're read with `->` here and in the other bulk
+// inserts. `json_extract` converts scalars to SQL values, losing their JSON type.
+// For example, the string `"5"` would be stored as the number `5`.
 func (q *Queries) JobInsertFastMany(ctx context.Context, db DBTX, jobs []byte) ([]*RiverJob, error) {
 	rows, err := db.QueryContext(ctx, jobInsertFastMany, jobs)
 	if err != nil {
@@ -971,7 +976,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_states
 )
 SELECT
-    jsonb(json_extract(value, '$.args')),
+    jsonb(value -> '$.args'),
     coalesce(cast(json_extract(value, '$.created_at') AS text), datetime('now', 'subsec')),
     cast(json_extract(value, '$.kind') AS text),
     cast(json_extract(value, '$.max_attempts') AS integer),
@@ -1025,7 +1030,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) VALUES (
-    jsonb(?1),
+    jsonb(cast(?1 AS text)),
     coalesce(cast(?2 AS text), datetime('now', 'subsec')),
     ?3,
     ?4,
@@ -1056,7 +1061,7 @@ DO NOTHING
 `
 
 type JobInsertFastNoReturningParams struct {
-	Args         interface{}
+	Args         string
 	CreatedAt    *string
 	Kind         string
 	MaxAttempts  int64
@@ -1111,7 +1116,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) VALUES (
-    jsonb(?1),
+    jsonb(cast(?1 AS text)),
     ?2,
     cast(?3 as text),
     CASE WHEN length(cast(?4 AS blob)) = 0 THEN NULL ELSE jsonb(?4) END,
@@ -1132,7 +1137,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
 `
 
 type JobInsertFullParams struct {
-	Args         interface{}
+	Args         string
 	Attempt      int64
 	AttemptedAt  *string
 	AttemptedBy  []byte
@@ -1151,6 +1156,10 @@ type JobInsertFullParams struct {
 	UniqueStates *int64
 }
 
+// Notes on JobInsertFull:
+//
+// Args are cast to text because SQLite may otherwise take args sent as bytes for
+// its binary JSONB format. For example, the number `3333` would be stored as `333`.
 func (q *Queries) JobInsertFull(ctx context.Context, db DBTX, arg *JobInsertFullParams) (*RiverJob, error) {
 	row := db.QueryRowContext(ctx, jobInsertFull,
 		arg.Args,
@@ -1216,7 +1225,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_states
 )
 SELECT
-    jsonb(json_extract(value, '$.args')),
+    jsonb(value -> '$.args'),
     cast(json_extract(value, '$.attempt') AS integer),
     cast(json_extract(value, '$.attempted_at') AS text),
     CASE WHEN json_type(value, '$.attempted_by') IS NULL THEN NULL ELSE jsonb(json_extract(value, '$.attempted_by')) END,

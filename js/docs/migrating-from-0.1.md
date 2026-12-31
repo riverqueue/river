@@ -85,7 +85,7 @@ class SortArgs implements JobArgs {
 await client.insert(new SortArgs(["b", "a"]));
 ```
 
-Now a job is a definition value, and arguments are a plain JSON object:
+Now a job is a definition value, and arguments are plain JSON:
 
 <!-- ts-setup
 import { Client, defineJob } from "riverqueue";
@@ -105,7 +105,7 @@ await client.insert(sort, { strings: ["b", "a"] });
 ```
 
 `JobArgsObject("kind", args)` becomes `defineJob({ kind: "kind" })`, which
-accepts any JSON object. Give a definition a schema or a `decode` function
+accepts any JSON value. Give a definition a schema or a `decode` function
 before registering a worker for it: a type annotation alone does not validate
 jobs another producer inserted. See [defining jobs](./README.md#define-jobs).
 

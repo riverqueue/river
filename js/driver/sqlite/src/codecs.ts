@@ -1,9 +1,4 @@
-import {
-  isExactJsonNumber,
-  parseJson,
-  RiverError,
-  stringifyJson,
-} from "riverqueue";
+import { isJsonObject, parseJson, RiverError, stringifyJson } from "riverqueue";
 
 import {
   decodeAttemptErrors,
@@ -139,12 +134,7 @@ export function encodeEncodedJson(text: string, field: string): string {
 
 function decodeJsonObject(value: unknown, field: string): SqliteJsonObject {
   const decoded = decodeJson(value, field);
-  if (
-    decoded === null ||
-    Array.isArray(decoded) ||
-    typeof decoded !== "object" ||
-    isExactJsonNumber(decoded)
-  ) {
+  if (!isJsonObject(decoded)) {
     throw invalidRow(field, "JSON value is not an object");
   }
   return decoded;
@@ -192,7 +182,9 @@ export function decodeJobRowPartial(raw: Record<string, unknown>): {
   let job: SqliteJobRow;
   try {
     job = {
-      args: partial({}, () => decodeJsonObject(raw.encoded_args, "args")),
+      args: partial<SqliteJsonValue>({}, () =>
+        decodeJson(raw.encoded_args, "args")
+      ),
       attempt: count(raw.attempt, "attempt"),
       attemptedAt: nullableTimestamp(raw.attempted_at, "attempted_at"),
       attemptedBy: partial([], () =>

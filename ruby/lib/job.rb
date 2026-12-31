@@ -45,7 +45,9 @@ module River
     # Internal driver/runtime diagnostic, not a persisted column.
     attr_accessor :__decode_error
 
-    # The job's args as a hash decoded from JSON.
+    # The job's args decoded from JSON. This is a hash with string keys for args
+    # that encode to a JSON object, but args can be any JSON value: an array,
+    # string, number, boolean, or `nil` for JSON `null`.
     attr_accessor :args
 
     # The attempt number of the job. Jobs are inserted at 0, the number is

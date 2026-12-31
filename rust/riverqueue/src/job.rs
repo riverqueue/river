@@ -788,8 +788,9 @@ impl UniqueOpts {
     /// Returns the options with encoded arguments included in the unique
     /// key, or not.
     ///
-    /// The arguments must encode to a JSON object. An empty array is treated
-    /// as `{}`, and inserting any other non-object arguments fails.
+    /// The arguments may encode to any JSON value. Only the top-level keys of
+    /// an object are sorted, so an array in a different order is a different
+    /// key. An empty array shares its key with an empty object.
     #[must_use]
     pub const fn with_by_args(mut self, by_args: bool) -> Self {
         self.by_args = by_args;

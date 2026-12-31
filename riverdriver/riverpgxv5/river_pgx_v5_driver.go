@@ -402,7 +402,7 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 
 	insertJobsParams := &dbsqlc.JobInsertFastManyParams{
 		ID:           make([]int64, len(params.Jobs)),
-		Args:         make([][]byte, len(params.Jobs)),
+		Args:         make([]string, len(params.Jobs)),
 		CreatedAt:    make([]time.Time, len(params.Jobs)),
 		Kind:         make([]string, len(params.Jobs)),
 		MaxAttempts:  make([]int16, len(params.Jobs)),
@@ -437,7 +437,7 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 		defaultObject := []byte("{}")
 
 		insertJobsParams.ID[i] = ptrutil.ValOrDefault(params.ID, 0)
-		insertJobsParams.Args[i] = sliceutil.FirstNonEmpty(params.EncodedArgs, defaultObject)
+		insertJobsParams.Args[i] = cmp.Or(string(params.EncodedArgs), "{}")
 		insertJobsParams.CreatedAt[i] = createdAt
 		insertJobsParams.Kind[i] = params.Kind
 		insertJobsParams.MaxAttempts[i] = int16(min(params.MaxAttempts, math.MaxInt16)) //nolint:gosec
@@ -562,7 +562,7 @@ func (e *Executor) JobInsertFull(ctx context.Context, params *riverdriver.JobIns
 
 func (e *Executor) JobInsertFullMany(ctx context.Context, params *riverdriver.JobInsertFullManyParams) ([]*rivertype.JobRow, error) {
 	insertJobsParams := &dbsqlc.JobInsertFullManyParams{
-		Args:         make([][]byte, len(params.Jobs)),
+		Args:         make([]string, len(params.Jobs)),
 		Attempt:      make([]int16, len(params.Jobs)),
 		AttemptedAt:  make([]time.Time, len(params.Jobs)),
 		CreatedAt:    make([]time.Time, len(params.Jobs)),
@@ -583,7 +583,7 @@ func (e *Executor) JobInsertFullMany(ctx context.Context, params *riverdriver.Jo
 	for i := range len(params.Jobs) {
 		jobParams := params.Jobs[i]
 
-		insertJobsParams.Args[i] = sliceutil.FirstNonEmpty(jobParams.EncodedArgs, []byte("{}"))
+		insertJobsParams.Args[i] = cmp.Or(string(jobParams.EncodedArgs), "{}")
 		insertJobsParams.Attempt[i] = int16(min(jobParams.Attempt, math.MaxInt16)) //nolint:gosec
 		insertJobsParams.AttemptedAt[i] = ptrutil.ValOrDefault(jobParams.AttemptedAt, time.Time{})
 		insertJobsParams.CreatedAt[i] = ptrutil.ValOrDefault(jobParams.CreatedAt, now)

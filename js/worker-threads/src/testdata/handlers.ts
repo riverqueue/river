@@ -14,7 +14,7 @@ import {
 
 import type { WorkerThreadWorkHandler } from "../index.js";
 import { describeValue } from "./format.js";
-import type { richJob, testJob } from "./jobs.js";
+import type { anyJob, richJob, testJob } from "./jobs.js";
 
 type TestHandler = WorkerThreadWorkHandler<typeof testJob>;
 
@@ -65,6 +65,9 @@ export const describeRich: WorkerThreadWorkHandler<typeof richJob> = ({
       tags: describeValue(job.args.tags),
     },
   });
+
+export const echoAny: WorkerThreadWorkHandler<typeof anyJob> = ({ job }) =>
+  completeOutcome({ output: { args: job.args, rawArgs: job.rawArgs } });
 
 export const echoArgs: TestHandler = ({ job }) =>
   completeOutcome({ output: { args: { ...job.args }, rawArgs: job.rawArgs } });

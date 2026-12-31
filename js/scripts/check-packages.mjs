@@ -598,6 +598,7 @@ import {
   Client,
   Workers,
   defineJob,
+  isJsonObject,
   exactJsonNumber,
   type ExactJsonNumber,
   type InsertResult,
@@ -636,7 +637,9 @@ import type { Pool, PoolClient } from "pg";
 const emailJob = defineJob({
   kind: "email.send",
   decode(value) {
-    if (typeof value.address !== "string") throw new TypeError("address");
+    if (!isJsonObject(value) || typeof value.address !== "string") {
+      throw new TypeError("address");
+    }
     return { address: value.address };
   },
 });

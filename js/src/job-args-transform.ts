@@ -2,34 +2,19 @@ import type { JobDefinition } from "./job-definition.js";
 import { ValidationError } from "./errors.js";
 import { PluginPayloads } from "./internal/plugin-payloads.js";
 import type { RiverPlugin } from "./extensions.js";
-import type { ExactJsonNumber, JsonObject } from "./json.js";
+import type { JsonValue, ReadonlyJsonValue } from "./json.js";
 import {
   deepFreezeJson,
   jsonValuesEqual,
-  parseJsonObject,
-  toJsonObject,
+  parseJson,
+  toJsonValue,
 } from "./json.js";
 
 declare const jobArgsTransformPluginBrand: unique symbol;
 
-/** A recursively immutable JSON object supplied to an argument transformer. */
-export interface ReadonlyJsonObject {
-  readonly [key: string]: ReadonlyJsonValue;
-}
-
-/** A recursively immutable JSON value supplied to an argument transformer. */
-export type ReadonlyJsonValue =
-  | boolean
-  | ExactJsonNumber
-  | null
-  | number
-  | ReadonlyJsonObject
-  | readonly ReadonlyJsonValue[]
-  | string;
-
 /** Immutable insertion input for an exact-version argument transformer. */
 export interface JobArgsInsertTransformInput {
-  readonly args: ReadonlyJsonObject;
+  readonly args: ReadonlyJsonValue;
   /**
    * The job definition the caller inserted (the same object identity), or
    * undefined for an insertion without one.
@@ -41,18 +26,18 @@ export interface JobArgsInsertTransformInput {
 
 /** Validated insertion output from an exact-version argument transformer. */
 export interface JobArgsInsertTransformOutput {
-  readonly args: ReadonlyJsonObject;
+  readonly args: ReadonlyJsonValue;
   readonly encodedArgs: string;
 }
 
 interface TransformedJobArgs {
-  readonly args: JsonObject;
+  readonly args: JsonValue;
   readonly encodedArgs: string;
 }
 
 /** Immutable persisted input for an exact-version argument transformer. */
 export interface JobArgsReadTransformInput {
-  readonly args: ReadonlyJsonObject;
+  readonly args: ReadonlyJsonValue;
   readonly kind: string;
 }
 
@@ -74,7 +59,7 @@ export interface JobArgsTransformer {
   readonly onInsert?: (
     input: JobArgsInsertTransformInput
   ) => JobArgsInsertTransformOutput;
-  readonly onRead: (input: JobArgsReadTransformInput) => ReadonlyJsonObject;
+  readonly onRead: (input: JobArgsReadTransformInput) => ReadonlyJsonValue;
 }
 
 /** Opaque River plugin produced by {@link createJobArgsTransformPlugin}. */
@@ -128,7 +113,7 @@ export function transformJobArgsForInsert(
   configured: readonly Readonly<JobArgsTransformer>[],
   definition: JobDefinition | undefined,
   kind: string,
-  args: JsonObject,
+  args: JsonValue,
   encodedArgs: string
 ): TransformedJobArgs {
   if (configured.length === 0) {
@@ -140,7 +125,7 @@ export function transformJobArgsForInsert(
   for (const transformer of configured) {
     if (transformer.onInsert === undefined) continue;
     const input = Object.freeze({
-      args: immutableJsonObject(currentArgs),
+      args: immutableJson(currentArgs),
       definition,
       encodedArgs: currentEncodedArgs,
       kind,
@@ -152,15 +137,15 @@ export function transformJobArgsForInsert(
         `job argument transformer ${JSON.stringify(transformer.name)} returned an invalid insertion result`
       );
     }
-    const outputArgs = toJsonObject(output.args);
+    const outputArgs = toJsonValue(output.args);
     if (typeof output.encodedArgs !== "string") {
       throw new ValidationError(
         `job argument transformer ${JSON.stringify(transformer.name)} returned a non-string encodedArgs`
       );
     }
-    let parsed: JsonObject;
+    let parsed: JsonValue;
     try {
-      parsed = parseJsonObject(output.encodedArgs);
+      parsed = parseJson(output.encodedArgs);
     } catch (cause: unknown) {
       throw new ValidationError(
         `job argument transformer ${JSON.stringify(transformer.name)} returned invalid encodedArgs`,
@@ -185,25 +170,25 @@ export function transformJobArgsForInsert(
 export function transformJobArgsForRead(
   configured: readonly Readonly<JobArgsTransformer>[],
   kind: string,
-  args: JsonObject
-): JsonObject {
+  args: JsonValue
+): JsonValue {
   if (configured.length === 0) return args;
 
   let currentArgs = args;
   for (let index = configured.length - 1; index >= 0; index -= 1) {
     const transformer = configured[index];
     if (transformer === undefined) continue;
-    currentArgs = toJsonObject(
+    currentArgs = toJsonValue(
       transformer.onRead(
-        Object.freeze({ args: immutableJsonObject(currentArgs), kind })
+        Object.freeze({ args: immutableJson(currentArgs), kind })
       )
     );
   }
   return currentArgs;
 }
 
-function immutableJsonObject(value: JsonObject): ReadonlyJsonObject {
-  return deepFreezeJson(toJsonObject(value));
+function immutableJson(value: JsonValue): ReadonlyJsonValue {
+  return deepFreezeJson(toJsonValue(value));
 }
 
 function normalizeTransformer(

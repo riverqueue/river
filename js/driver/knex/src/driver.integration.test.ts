@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import knex, { type Knex } from "knex";
 import { Pool } from "pg";
-import { Client, defineJob, type InsertClient } from "riverqueue";
+import { Client, defineJob, type InsertClient, parseJson } from "riverqueue";
 import { createMigrator } from "../../../migrate/src/index.js";
+import { JSON_ARGS } from "../../../src/testdata/json-args.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { KnexDriver } from "./index.js";
 
@@ -58,6 +59,28 @@ describe("KnexDriver transactions", () => {
       { value },
     ]);
     expect(await db.withSchema(schema).table("river_job")).toHaveLength(1);
+  });
+
+  it("inserts args that are any JSON value", async () => {
+    const anyJob = defineJob({ kind: "knex_any_json" });
+    const jobs = [];
+    for (const args of JSON_ARGS) {
+      jobs.push((await client.insert(anyJob, args)).job);
+    }
+    const many = await client.insertMany(
+      JSON_ARGS.map((args) => ({ args, job: anyJob }))
+    );
+    jobs.push(...many.map(({ job }) => job));
+    expect(jobs.map(({ args }) => args)).toEqual([...JSON_ARGS, ...JSON_ARGS]);
+    const stored = await pool.query<{ args: string }>(
+      `SELECT args::text FROM "${schema}".river_job
+       WHERE id = ANY($1::bigint[]) ORDER BY id`,
+      [jobs.map(({ id }) => id.toString())]
+    );
+    expect(stored.rows.map(({ args }) => parseJson(args))).toEqual([
+      ...JSON_ARGS,
+      ...JSON_ARGS,
+    ]);
   });
 
   it("honors caller-owned savepoints", async () => {

@@ -22,7 +22,21 @@ func (a JobArgsStaticKind) Kind() string {
 	return a.kind
 }
 
-func TestAppendSortedObject(t *testing.T) {
+type mapArgs map[string]int
+
+func (mapArgs) Kind() string { return "map" }
+
+type sliceArgs []string
+
+func (sliceArgs) Kind() string { return "slice" }
+
+type structArgsWithUniqueField struct {
+	ID int `json:"id" river:"unique"`
+}
+
+func (*structArgsWithUniqueField) Kind() string { return "struct_with_unique_field" }
+
+func TestAppendAllArgs(t *testing.T) {
 	t.Parallel()
 
 	t.Run("Encodes", func(t *testing.T) {
@@ -31,47 +45,51 @@ func TestAppendSortedObject(t *testing.T) {
 		// Compare exact bytes: equivalent JSON with different key escaping or
 		// whitespace would change the hashes of jobs inserted before upgrading.
 		for _, tt := range []struct {
-			name          string
-			encodedObject string
-			expected      string
+			name        string
+			encodedArgs string
+			expected    string
 		}{
-			{name: "ASCIIHTML", encodedObject: `{"a\u003cb\u0026c\u003e":1}`, expected: `{"a<b&c>":1}`},
-			{name: "Colon", encodedObject: `{"x":2,":x":1}`, expected: `{":x":1,"x":2}`},
-			{name: "ControlCharacters", encodedObject: `{"line\nbreak":1,"\u0000":2}`, expected: `{"\u0000":2,"line\nbreak":1}`},
-			{name: "DEL", encodedObject: `{"\u007f":1}`, expected: "{\"\x7f\":1}"},
-			{name: "DuplicateKeys", encodedObject: `{"a":1,"\u0061":2}`, expected: `{"a":1}`},
-			{name: "EmptyArray", encodedObject: `[]`, expected: `{}`},
-			{name: "EmptyInput", encodedObject: ``, expected: `{}`},
-			{name: "EmptyKey", encodedObject: `{"a":2,"":1}`, expected: `{"":1,"a":2}`},
-			{name: "EmptyObject", encodedObject: `{}`, expected: `{}`},
-			{name: "EscapedKey", encodedObject: `{"quote\"slash\\":1}`, expected: `{"quote\"slash\\":1}`},
-			{name: "LiteralAndNestedKeys", encodedObject: `{"file.name":"a","file":{"name":"b"}}`, expected: `{"file":{"name":"b"},"file.name":"a"}`},
-			{name: "NumericKeys", encodedObject: `{"10":2,"0":1}`, expected: `{"0":1,"10":2}`},
-			{name: "RawValues", encodedObject: `{"b":null,"a":{"y":1, "x":[1, 2]}}`, expected: `{"a":{"y":1, "x":[1, 2]},"b":null}`},
-			{name: "UnicodeHTML", encodedObject: `{"\u00e9\u003c":1}`, expected: `{"é\u003c":1}`},
-			{name: "UnicodeSeparators", encodedObject: `{"\u2029":2,"\u2028":1}`, expected: `{"\u2028":1,"\u2029":2}`},
+			{name: "ASCIIHTML", encodedArgs: `{"a\u003cb\u0026c\u003e":1}`, expected: `{"a<b&c>":1}`},
+			{name: "Colon", encodedArgs: `{"x":2,":x":1}`, expected: `{":x":1,"x":2}`},
+			{name: "ControlCharacters", encodedArgs: `{"line\nbreak":1,"\u0000":2}`, expected: `{"\u0000":2,"line\nbreak":1}`},
+			{name: "DEL", encodedArgs: `{"\u007f":1}`, expected: "{\"\x7f\":1}"},
+			{name: "DuplicateKeys", encodedArgs: `{"a":1,"\u0061":2}`, expected: `{"a":1}`},
+			{name: "EmptyArray", encodedArgs: `[]`, expected: `{}`},
+			{name: "EmptyInput", encodedArgs: ``, expected: `{}`},
+			{name: "EmptyKey", encodedArgs: `{"a":2,"":1}`, expected: `{"":1,"a":2}`},
+			{name: "EmptyObject", encodedArgs: `{}`, expected: `{}`},
+			{name: "EscapedKey", encodedArgs: `{"quote\"slash\\":1}`, expected: `{"quote\"slash\\":1}`},
+			{name: "LiteralAndNestedKeys", encodedArgs: `{"file.name":"a","file":{"name":"b"}}`, expected: `{"file":{"name":"b"},"file.name":"a"}`},
+			{name: "NumericKeys", encodedArgs: `{"10":2,"0":1}`, expected: `{"0":1,"10":2}`},
+			{name: "RawValues", encodedArgs: `{"b":null,"a":{"y":1, "x":[1, 2]}}`, expected: `{"a":{"y":1, "x":[1, 2]},"b":null}`},
+			{name: "UnicodeHTML", encodedArgs: `{"\u00e9\u003c":1}`, expected: `{"é\u003c":1}`},
+			{name: "UnicodeSeparators", encodedArgs: `{"\u2029":2,"\u2028":1}`, expected: `{"\u2028":1,"\u2029":2}`},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				t.Parallel()
 
-				encoded, err := appendSortedObject(nil, []byte(tt.encodedObject))
-				require.NoError(t, err)
-				require.Equal(t, tt.expected, string(encoded))
+				require.Equal(t, tt.expected, string(appendAllArgs(nil, []byte(tt.encodedArgs))))
 			})
 		}
 	})
 
-	t.Run("RejectsNonObjectArgs", func(t *testing.T) {
+	// Values other than objects are used as they're encoded, except that an empty
+	// array is `{}` for compatibility with existing keys.
+	t.Run("EncodesNonObjects", func(t *testing.T) {
 		t.Parallel()
 
-		for _, encodedArgs := range []string{`null`, `[1,2]`, `"str"`, `true`, `123`} {
-			args := JobArgsStaticKind{kind: "kind"}
-			_, err := UniqueKey(&riversharedtest.TimeStub{}, &UniqueOpts{ByArgs: true}, &rivertype.JobInsertParams{
-				Args:        args,
-				EncodedArgs: []byte(encodedArgs),
-				Kind:        args.Kind(),
-			})
-			require.EqualError(t, err, "unique args must encode a JSON object", "encoded args: %s", encodedArgs)
+		for _, encodedArgs := range []string{
+			`[[]]`,
+			`[{"b":1,"a":2},"\u003cx\u003e",null]`,
+			`123`,
+			`18446744073709551616`,
+			`false`,
+			`""`,
+			`"5"`,
+			`"[1]"`,
+			`null`,
+		} {
+			require.Equal(t, encodedArgs, string(appendAllArgs(nil, []byte(encodedArgs))))
 		}
 	})
 }
@@ -458,6 +476,36 @@ func TestUniqueKey(t *testing.T) {
 			},
 			uniqueOpts:   UniqueOpts{ByArgs: true},
 			expectedJSON: `&kind=worker_1&args={"subject":"Another Test Email"}`,
+		},
+		{
+			name:         "ByArgsWithNilPointerToStructWithUniqueFields",
+			argsFunc:     func() rivertype.JobArgs { return (*structArgsWithUniqueField)(nil) },
+			uniqueOpts:   UniqueOpts{ByArgs: true},
+			expectedJSON: `&kind=struct_with_unique_field&args=`,
+		},
+		{
+			name:         "ByArgsWithNonStructMap",
+			argsFunc:     func() rivertype.JobArgs { return mapArgs{"b": 1, "a": 2} },
+			uniqueOpts:   UniqueOpts{ByArgs: true},
+			expectedJSON: `&kind=map&args={"a":2,"b":1}`,
+		},
+		{
+			name:         "ByArgsWithNonStructPointer",
+			argsFunc:     func() rivertype.JobArgs { return &sliceArgs{"<a>", "b"} },
+			uniqueOpts:   UniqueOpts{ByArgs: true},
+			expectedJSON: `&kind=slice&args=["\u003ca\u003e","b"]`,
+		},
+		{
+			name:         "ByArgsWithNonStructSlice",
+			argsFunc:     func() rivertype.JobArgs { return sliceArgs{"b", "a"} },
+			uniqueOpts:   UniqueOpts{ByArgs: true},
+			expectedJSON: `&kind=slice&args=["b","a"]`,
+		},
+		{
+			name:         "ByArgsWithNonStructSliceNil",
+			argsFunc:     func() rivertype.JobArgs { return sliceArgs(nil) },
+			uniqueOpts:   UniqueOpts{ByArgs: true},
+			expectedJSON: `&kind=slice&args=null`,
 		},
 		{
 			name: "ByArgsWithNoUniqueFields",

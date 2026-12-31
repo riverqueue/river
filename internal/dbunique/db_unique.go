@@ -3,7 +3,7 @@ package dbunique
 import (
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -65,10 +65,17 @@ func buildUniqueKeyString(timeGen rivertype.TimeGenerator, uniqueOpts *UniqueOpt
 
 	if uniqueOpts.ByArgs {
 		var encodedArgsForUnique []byte
-		// Get unique JSON keys from the JobArgs struct:
-		uniqueFields, err := structtag.SortedFieldsWithTag(params.Args, "unique")
-		if err != nil {
-			return "", err
+		// Get unique JSON keys from the JobArgs struct. Args of other types have no
+		// fields to tag, so they're always unique by all args.
+		var (
+			err          error
+			uniqueFields []string
+		)
+		if argsAreStruct(params.Args) {
+			uniqueFields, err = structtag.SortedFieldsWithTag(params.Args, "unique")
+			if err != nil {
+				return "", err
+			}
 		}
 
 		if len(uniqueFields) > 0 {
@@ -93,11 +100,7 @@ func buildUniqueKeyString(timeGen rivertype.TimeGenerator, uniqueOpts *UniqueOpt
 			}
 			encodedArgsForUnique = sortedJSONWithOnlyUniqueValues
 		} else {
-			// Use all keys from EncodedArgs sorted alphabetically
-			encodedArgsForUnique, err = appendSortedObject(make([]byte, 0, len(params.EncodedArgs)), params.EncodedArgs)
-			if err != nil {
-				return "", err
-			}
+			encodedArgsForUnique = appendAllArgs(make([]byte, 0, len(params.EncodedArgs)), params.EncodedArgs)
 		}
 
 		sb.WriteString("&args=")
@@ -121,6 +124,26 @@ func buildUniqueKeyString(timeGen rivertype.TimeGenerator, uniqueOpts *UniqueOpt
 	return sb.String(), nil
 }
 
+// appendAllArgs appends to buf the args used for uniqueness by all args. An
+// object has its top-level keys sorted. Any other JSON value is used as it's
+// encoded, like a value nested in an object is.
+//
+// An empty array is `{}` rather than `[]`. River has always encoded it that way
+// even when other arrays weren't allowed, and changing it would change the unique
+// keys of existing jobs.
+func appendAllArgs(buf, encodedArgs []byte) []byte {
+	args := gjson.ParseBytes(encodedArgs)
+
+	switch {
+	case !args.Exists(), args.IsArray() && !args.Get("0").Exists():
+		return append(buf, "{}"...)
+	case args.IsObject():
+		return appendSortedObject(buf, args)
+	}
+
+	return append(buf, encodedArgs...)
+}
+
 // appendJSONKey appends key to buf as a JSON string, encoded the same way sjson
 // encodes object keys: verbatim between quotes, unless the key contains a byte
 // below 0x20 or above 0x7f, `"`, or `\`, in which case it's encoded with
@@ -141,17 +164,15 @@ func appendJSONKey(buf []byte, key string) []byte {
 }
 
 // appendSortedObject appends to buf a compact JSON object containing each
-// top-level key of encodedObject along with its raw value, sorted by key. If
-// a key appears more than once, its first value is used. As in the previous
-// path-based implementation, empty input and an empty array produce `{}`;
-// other non-object input is rejected.
+// top-level key of object along with its raw value, sorted by key. If a key
+// appears more than once, its first value is used.
 //
 // Keys are walked directly rather than addressed as gjson/sjson paths so that
 // keys containing path syntax (like `.`, `@`, or a leading `:`) and empty
 // keys are included literally, and distinct values of such keys produce
 // distinct output. For all other keys, output is byte-identical to that
 // produced by setting each key onto `{}` with sjson.
-func appendSortedObject(buf, encodedObject []byte) ([]byte, error) {
+func appendSortedObject(buf []byte, object gjson.Result) []byte {
 	type keyValue struct {
 		key      string
 		rawValue string
@@ -160,22 +181,14 @@ func appendSortedObject(buf, encodedObject []byte) ([]byte, error) {
 	var (
 		keyValues []keyValue
 		keysSeen  = make(map[string]struct{})
-		err       error
 	)
-	gjson.ParseBytes(encodedObject).ForEach(func(key, value gjson.Result) bool {
-		if key.Type != gjson.String {
-			err = errors.New("unique args must encode a JSON object")
-			return false
-		}
+	object.ForEach(func(key, value gjson.Result) bool {
 		if _, ok := keysSeen[key.Str]; !ok {
 			keysSeen[key.Str] = struct{}{}
 			keyValues = append(keyValues, keyValue{key: key.Str, rawValue: value.Raw})
 		}
 		return true
 	})
-	if err != nil {
-		return nil, err
-	}
 
 	slices.SortFunc(keyValues, func(a, b keyValue) int { return strings.Compare(a.key, b.key) })
 
@@ -188,5 +201,15 @@ func appendSortedObject(buf, encodedObject []byte) ([]byte, error) {
 		buf = append(buf, ':')
 		buf = append(buf, keyValue.rawValue...)
 	}
-	return append(buf, '}'), nil
+	return append(buf, '}')
+}
+
+// argsAreStruct returns true if args are a struct or a pointer to one, and so can
+// have fields tagged with `river:"unique"`.
+func argsAreStruct(args rivertype.JobArgs) bool {
+	typ := reflect.TypeOf(args)
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	return typ.Kind() == reflect.Struct
 }

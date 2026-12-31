@@ -54,13 +54,13 @@ import {
   QUEUE_DEFAULT,
 } from "./job.js";
 import type { JobRow, JobState } from "./job.js";
-import type { JsonObject } from "./json.js";
+import type { JsonObject, JsonValue } from "./json.js";
 import {
-  isExactJsonNumber,
   parseJson,
   stringifyJson,
   stringifySelectedUniqueJson,
   stringifyUniqueJson,
+  isJsonObject,
   toJsonObject,
 } from "./json.js";
 import {
@@ -151,7 +151,7 @@ const DEFAULT_UNIQUE_STATES: readonly JobState[] = Object.freeze([
   JOB_STATE.scheduled,
 ]);
 
-export interface InsertResult<Args extends object = JsonObject> {
+export interface InsertResult<Args = JsonValue> {
   /** Inserted row, or the conflicting row for a duplicate unique job. */
   readonly job: JobRow<Args>;
 
@@ -161,7 +161,7 @@ export interface InsertResult<Args extends object = JsonObject> {
 
 /** One plain-object item in an insertMany call. */
 export interface InsertManyItem<
-  Definition extends JobDefinition = JobDefinition<JsonObject>,
+  Definition extends JobDefinition = JobDefinition<JsonValue>,
 > {
   readonly args: JobDefinitionInput<Definition>;
   readonly job: Definition;
@@ -169,7 +169,9 @@ export interface InsertManyItem<
 }
 
 /** Checks each batch item's args against its own item's definition. */
-export type CheckedInsertManyItems<Items extends readonly InsertManyItem[]> = {
+export type CheckedInsertManyItems<
+  Items extends readonly InsertManyItem<JobDefinition>[],
+> = {
   readonly [Index in keyof Items]: Items[Index] extends {
     readonly job: infer Definition extends JobDefinition;
   }
@@ -180,7 +182,9 @@ export type CheckedInsertManyItems<Items extends readonly InsertManyItem[]> = {
 };
 
 /** Exact result tuple corresponding to a heterogeneous insertion tuple. */
-export type InsertManyResults<Items extends readonly InsertManyItem[]> = {
+export type InsertManyResults<
+  Items extends readonly InsertManyItem<JobDefinition>[],
+> = {
   readonly [Index in keyof Items]: Items[Index] extends {
     readonly job: infer Definition extends JobDefinition;
   }
@@ -224,7 +228,7 @@ export interface InsertClient<Transaction = unknown> {
    * Insert a heterogeneous batch atomically, preserving input order in the
    * result tuple. An empty batch is rejected with a {@link ValidationError}.
    */
-  insertMany<const Items extends readonly InsertManyItem[]>(
+  insertMany<const Items extends readonly InsertManyItem<JobDefinition>[]>(
     items: Items & CheckedInsertManyItems<Items>,
     options?: TransactionOptions<Transaction>
   ): Promise<InsertManyResults<Items>>;
@@ -650,7 +654,9 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
   }
 
   /** Insert a heterogeneous batch atomically while preserving input order. */
-  async insertMany<const Items extends readonly InsertManyItem[]>(
+  async insertMany<
+    const Items extends readonly InsertManyItem<JobDefinition>[],
+  >(
     items: Items & CheckedInsertManyItems<Items>,
     options: TransactionOptions<Transaction> = {}
   ): Promise<InsertManyResults<Items>> {
@@ -1158,16 +1164,10 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
   /**
    * A prepared row as an ordinary insertion of it stores it: the client's
    * insert metadata and argument transforms run on its stored arguments,
-   * without a job definition, and its other fields are kept. Stored
-   * arguments that aren't a JSON object skip the argument transforms, and
-   * everything else sees empty arguments, like River for Go's stand-in
-   * arguments for such rows.
+   * without a job definition, and its other fields are kept.
    */
   #preparedInsertParams(row: PreparedInsertParams): JobInsertParams {
-    const stored = parseJson(row.encodedArgs);
-    const isObject =
-      typeof stored === "object" && stored !== null && !Array.isArray(stored);
-    const args: JsonObject = isObject ? (stored as JsonObject) : {};
+    const args = parseJson(row.encodedArgs);
     const insertMetadata = transformJobInsertMetadata(
       this.#jobInsertMetadataTransformers,
       undefined,
@@ -1179,15 +1179,13 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
     );
     const prepared: JobInsertParams = {
       ...row,
-      ...(isObject
-        ? transformJobArgsForInsert(
-            this.#jobArgsTransformers,
-            undefined,
-            row.kind,
-            args,
-            row.encodedArgs
-          )
-        : { args, encodedArgs: row.encodedArgs }),
+      ...transformJobArgsForInsert(
+        this.#jobArgsTransformers,
+        undefined,
+        row.kind,
+        args,
+        row.encodedArgs
+      ),
       metadata: insertMetadata.metadata,
       state: insertMetadata.pending ? JOB_STATE.pending : row.state,
     };
@@ -1609,120 +1607,99 @@ export function buildUniqueKey(
  * their unescaped field names. Keys are written the way Go's `sjson` writes
  * them, and nested values keep their own order.
  *
- * Arguments must be a JSON object. Like River for Go, `byArgs: true` hashes
- * an empty array as `{}`.
+ * Arguments that aren't a JSON object have no keys to sort, so `byArgs: true`
+ * hashes them as Go encodes them, except that an empty array is hashed as
+ * `{}`. A list of paths selects nothing from them.
  *
  * Extensions that derive other keys from job arguments use this so they
  * hash arguments identically to River's unique keys.
  *
- * @throws {ValidationError} for arguments that aren't a JSON object (other
- * than an empty array with `byArgs: true`), an invalid selected path,
- * including one with a segment River for Go reads as an array index (an
- * unsigned integer or `-1`), or an empty path list.
+ * @throws {ValidationError} for arguments that aren't a JSON value, an
+ * invalid selected path, including one with a segment River for Go reads as
+ * an array index (an unsigned integer or `-1`), or an empty path list.
  */
 export function encodeUniqueArgs(
-  args: JsonObject,
+  args: JsonValue,
   byArgs: true | readonly string[]
 ): string {
-  if (byArgs !== true) {
-    normalizeUniqueOptions({ byArgs });
+  if (["bigint", "function", "symbol", "undefined"].includes(typeof args)) {
+    throw new ValidationError("unique args must be a JSON value");
   }
-  let uniqueArgs = uniqueArgsObject(args, byArgs === true);
+  if (byArgs === true) {
+    // River has always hashed an empty array as an empty object, even when it
+    // rejected other arrays. Hashing it as written would change the unique
+    // keys of existing jobs.
+    return stringifyUniqueJson(
+      Array.isArray(args) && args.length === 0 ? {} : args
+    );
+  }
+  normalizeUniqueOptions({ byArgs });
+  if (!isJsonObject(args)) return "";
   // River's own intermediate objects for selected paths, as opposed to
   // argument values copied into them.
   const assembled = new Set<object>();
-  if (byArgs !== true) {
-    uniqueArgs = Object.create(null) as JsonObject;
-    assembled.add(uniqueArgs);
-    const paths = byArgs
-      .map((path) => {
-        const segments = parseUniquePath(path);
-        return { path, segments, sortKey: segments.join(".") };
-      })
-      .sort(
-        (a, b) =>
-          Buffer.compare(Buffer.from(a.sortKey), Buffer.from(b.sortKey)) ||
-          Buffer.compare(Buffer.from(a.path), Buffer.from(b.path))
-      );
-    const selectedPaths: (readonly string[])[] = [];
-    for (const { segments } of paths) {
-      // Selecting an object already includes its descendants. Avoid writing
-      // through that borrowed object when another path selects a child.
-      if (
-        selectedPaths.some(
-          (selected) =>
-            selected.length < segments.length &&
-            selected.every((part, index) => part === segments[index])
-        )
+  const uniqueArgs = Object.create(null) as JsonObject;
+  assembled.add(uniqueArgs);
+  const paths = byArgs
+    .map((path) => {
+      const segments = parseUniquePath(path);
+      return { path, segments, sortKey: segments.join(".") };
+    })
+    .sort(
+      (a, b) =>
+        Buffer.compare(Buffer.from(a.sortKey), Buffer.from(b.sortKey)) ||
+        Buffer.compare(Buffer.from(a.path), Buffer.from(b.path))
+    );
+  const selectedPaths: (readonly string[])[] = [];
+  for (const { segments } of paths) {
+    // Selecting an object already includes its descendants. Avoid writing
+    // through that borrowed object when another path selects a child.
+    if (
+      selectedPaths.some(
+        (selected) =>
+          selected.length < segments.length &&
+          selected.every((part, index) => part === segments[index])
       )
-        continue;
-      let value: unknown = args;
-      for (const segment of segments) {
-        value =
-          value !== null &&
-          typeof value === "object" &&
-          !Array.isArray(value) &&
-          Object.hasOwn(value, segment)
-            ? (value as JsonObject)[segment]
-            : undefined;
-      }
-      if (value !== undefined) {
-        let target = uniqueArgs;
-        for (const segment of segments.slice(0, -1)) {
-          if (!Object.hasOwn(target, segment)) {
-            const child = Object.create(null) as JsonObject;
-            assembled.add(child);
-            target[segment] = child;
-          }
-          const child = target[segment];
-          if (
-            child === null ||
-            typeof child !== "object" ||
-            Array.isArray(child)
-          ) {
-            throw new ValidationError(
-              "unique.byArgs contains overlapping paths"
-            );
-          }
-          target = child as JsonObject;
+    )
+      continue;
+    let value: unknown = args;
+    for (const segment of segments) {
+      value =
+        value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        Object.hasOwn(value, segment)
+          ? (value as JsonObject)[segment]
+          : undefined;
+    }
+    if (value !== undefined) {
+      let target = uniqueArgs;
+      for (const segment of segments.slice(0, -1)) {
+        if (!Object.hasOwn(target, segment)) {
+          const child = Object.create(null) as JsonObject;
+          assembled.add(child);
+          target[segment] = child;
         }
-        const leaf = segments.at(-1);
-        if (leaf === undefined)
-          throw new ValidationError("unique.byArgs contains an empty path");
-        target[leaf] = value as JsonObject[string];
-        selectedPaths.push(segments);
+        const child = target[segment];
+        if (
+          child === null ||
+          typeof child !== "object" ||
+          Array.isArray(child)
+        ) {
+          throw new ValidationError("unique.byArgs contains overlapping paths");
+        }
+        target = child as JsonObject;
       }
+      const leaf = segments.at(-1);
+      if (leaf === undefined)
+        throw new ValidationError("unique.byArgs contains an empty path");
+      target[leaf] = value as JsonValue;
+      selectedPaths.push(segments);
     }
   }
-  let encodedArgs: string;
-  if (!Array.isArray(byArgs)) {
-    encodedArgs = stringifyUniqueJson(uniqueArgs);
-  } else if (Object.keys(uniqueArgs).length === 0) {
-    encodedArgs = "";
-  } else {
-    encodedArgs = stringifySelectedUniqueJson(uniqueArgs, assembled);
-  }
-  return encodedArgs;
-}
-
-/**
- * Return `args` if it's a JSON object. River for Go rejects any other
- * arguments for argument uniqueness, except that when every argument is
- * hashed, an empty array is treated as an empty object.
- */
-function uniqueArgsObject(args: unknown, allArgs: boolean): JsonObject {
-  if (
-    args !== null &&
-    typeof args === "object" &&
-    !Array.isArray(args) &&
-    !isExactJsonNumber(args)
-  ) {
-    return args as JsonObject;
-  }
-  if (allArgs && Array.isArray(args) && args.length === 0) {
-    return Object.create(null) as JsonObject;
-  }
-  throw new ValidationError("unique args must encode a JSON object");
+  return Object.keys(uniqueArgs).length === 0
+    ? ""
+    : stringifySelectedUniqueJson(uniqueArgs, assembled);
 }
 
 function resolveInsertOptions(

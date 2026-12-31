@@ -15,6 +15,7 @@ import { ManualTimer } from "./internal/manual-timer.js";
 import { createJobArgsTransformPlugin } from "./job-args-transform.js";
 import { defineJob } from "./job-definition.js";
 import type { JobRow } from "./job.js";
+import type { JsonObject } from "./json.js";
 import type { Logger } from "./logger.js";
 import type { QueueConfig } from "./options.js";
 import type {
@@ -2192,8 +2193,9 @@ describe("pilot peer attempts", () => {
             createJobArgsTransformPlugin({
               name: "envelope",
               onRead: ({ args }) => {
-                if (args.malformed === true) throw new Error("malformed");
-                return { ...args, read: true };
+                const fields = args as JsonObject;
+                if (fields.malformed === true) throw new Error("malformed");
+                return { ...fields, read: true };
               },
             }),
           ],

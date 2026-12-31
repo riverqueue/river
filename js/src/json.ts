@@ -23,6 +23,21 @@ export interface JsonObject {
   [key: string]: JsonValue;
 }
 
+/** A recursively immutable JSON object supplied to an argument transformer. */
+export interface ReadonlyJsonObject {
+  readonly [key: string]: ReadonlyJsonValue;
+}
+
+/** A recursively immutable JSON value supplied to an argument transformer. */
+export type ReadonlyJsonValue =
+  | boolean
+  | ExactJsonNumber
+  | null
+  | number
+  | ReadonlyJsonObject
+  | readonly ReadonlyJsonValue[]
+  | string;
+
 /** An error raised when a value cannot safely cross River's JSON boundary. */
 export class JsonValueError extends ValidationError {
   /** JSONPath-like location of the rejected value, such as `$.user.id`. */
@@ -58,8 +73,8 @@ function nonFiniteError(path: string, value: number): JsonValueError {
   return new JsonValueError(path, `unsupported value: ${text}`);
 }
 
-/** @internal Freeze a JSON object and every nested object and array in place. */
-export function deepFreezeJson<T extends JsonObject>(value: T): T {
+/** @internal Freeze a JSON value and every nested object and array in place. */
+export function deepFreezeJson<T extends JsonValue>(value: T): T {
   freezeJson(value);
   return value;
 }
@@ -77,6 +92,35 @@ export function isExactJsonNumber(value: unknown): value is ExactJsonNumber {
     jsonRaw.isRawJSON(value) &&
     typeof value.rawJSON === "string" &&
     JSON_NUMBER_PATTERN.test(value.rawJSON)
+  );
+}
+
+/** Whether an immutable JSON value is an object. */
+export function isJsonObject(
+  value: ReadonlyJsonValue | undefined
+): value is ReadonlyJsonObject;
+// Last because TypeScript infers from the last overload in `args.filter(isJsonObject)`.
+/**
+ * Whether a JSON value is an object, as opposed to an array, `null`, a string,
+ * a boolean, or a number (including an {@link ExactJsonNumber}, whose
+ * `typeof` is also `"object"`).
+ *
+ * Job args can be any JSON value. Use this to read fields from args that no
+ * schema has checked:
+ *
+ * @example
+ * ```ts
+ * if (!isJsonObject(job.args)) throw new TypeError("expected an object");
+ * console.log(job.args.url);
+ * ```
+ */
+export function isJsonObject(value: JsonValue | undefined): value is JsonObject;
+export function isJsonObject(value: ReadonlyJsonValue | undefined): boolean {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !isExactJsonNumber(value)
   );
 }
 
@@ -177,12 +221,7 @@ export function parseJson(text: string): JsonValue {
 
 export function parseJsonObject(text: string): JsonObject {
   const value = parseJson(text);
-  if (
-    value === null ||
-    Array.isArray(value) ||
-    typeof value !== "object" ||
-    isExactJsonNumber(value)
-  ) {
+  if (!isJsonObject(value)) {
     throw new JsonValueError("$", "JSON value must be an object");
   }
   return value;
@@ -207,13 +246,8 @@ export function toJsonValue(value: unknown): JsonValue {
 /** Validate and copy an unknown value as a JSON object. */
 export function toJsonObject(value: unknown): JsonObject {
   const result = copyJsonValue(value, "$", new Set());
-  if (
-    result === null ||
-    Array.isArray(result) ||
-    typeof result !== "object" ||
-    isExactJsonNumber(result)
-  ) {
-    throw new JsonValueError("$", "job arguments must be a JSON object");
+  if (!isJsonObject(result)) {
+    throw new JsonValueError("$", "JSON value must be an object");
   }
   return result;
 }
@@ -264,9 +298,11 @@ export function stringifyGoJsonString(value: string): string {
 /**
  * Encode arguments for a by-arguments unique key the way River Go assembles
  * them with `sjson`: top-level keys sorted bytewise and written as
- * {@link sjsonKey} does, nested values in their own wire order.
+ * {@link sjsonKey} does, nested values in their own wire order. Arguments
+ * other than an object have no keys to sort, and are written like a nested
+ * value.
  */
-export function stringifyUniqueJson(value: JsonObject): string {
+export function stringifyUniqueJson(value: JsonValue): string {
   return encodeCanonicalJson(value, "$", new Set(), true);
 }
 

@@ -169,9 +169,8 @@ export type {
   JobArgsReadTransformInput,
   JobArgsTransformer,
   JobArgsTransformPlugin,
-  ReadonlyJsonObject,
-  ReadonlyJsonValue,
 } from "./job-args-transform.js";
+export type { ReadonlyJsonObject, ReadonlyJsonValue } from "./json.js";
 
 export { PostgresInserter } from "./internal/postgres-inserter.js";
 export type { PostgresInserterOptions } from "./internal/postgres-inserter.js";
