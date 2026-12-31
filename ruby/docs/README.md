@@ -430,7 +430,9 @@ client.queue_resume "*"
 Use `queue_get`, `queue_list`, and `queue_update` to inspect queues and attach metadata.
 Pause and resume events contain a snapshot of each affected queue. Wildcard
 operations publish events for every affected queue; size subscription buffers
-to accommodate the number of events you expect to receive.
+to accommodate the number of events you expect to receive. A client that works a
+queue publishes the changes that it sees when it reads the queue, so it can miss
+a pause that's followed right away by a resume.
 
 ### Rails and Active Job
 

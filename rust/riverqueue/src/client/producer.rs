@@ -733,6 +733,8 @@ pub(super) async fn run_queue(
     // cooldown from now instead would panic for a cooldown longer than the
     // monotonic clock's age, as on a freshly booted macOS host.
     let mut last_fetch: Option<tokio::time::Instant> = None;
+    // Set while a fetch waits for the cooldown to end.
+    let mut fetch_pending = false;
     // The first poll fires at once, so a producer claims as soon as it
     // starts; later ones are jittered.
     let poll = tokio::time::sleep(Duration::ZERO);
@@ -742,6 +744,13 @@ pub(super) async fn run_queue(
     let mut last_queue_poll = tokio::time::Instant::now();
 
     let outcome = loop {
+        let cooldown = last_fetch
+            .and_then(|last_fetch| {
+                config
+                    .resolved_fetch_cooldown(inner.fetch_cooldown)
+                    .checked_sub(last_fetch.elapsed())
+            })
+            .unwrap_or_default();
         let (mut should_fetch, refresh_queue_state) = tokio::select! {
             () = fetch_cancel.cancelled() => break Ok(()),
             changed = config_changes.changed() => {
@@ -804,6 +813,9 @@ pub(super) async fn run_queue(
                 Err(broadcast::error::RecvError::Closed) => (false, false),
                 Err(broadcast::error::RecvError::Lagged(_)) => (true, true),
             },
+            // Wait out the cooldown here, like River Go, so that a queue
+            // paused in the meantime isn't fetched from.
+            () = tokio::time::sleep(cooldown), if fetch_pending => (true, false),
         };
 
         if refresh_queue_state {
@@ -850,19 +862,16 @@ pub(super) async fn run_queue(
             }
         }
 
-        if !should_fetch || paused {
+        fetch_pending = !paused && (fetch_pending || should_fetch);
+        if !fetch_pending {
             continue;
         }
-        if let Some(remaining) = last_fetch.and_then(|last_fetch| {
-            config
-                .resolved_fetch_cooldown(inner.fetch_cooldown)
-                .checked_sub(last_fetch.elapsed())
+        if last_fetch.is_some_and(|last_fetch| {
+            last_fetch.elapsed() < config.resolved_fetch_cooldown(inner.fetch_cooldown)
         }) {
-            tokio::select! {
-                () = fetch_cancel.cancelled() => break Ok(()),
-                () = tokio::time::sleep(remaining) => {}
-            }
+            continue;
         }
+        fetch_pending = false;
         // Count slots freed during the cooldown in this fetch. Leave jobs
         // that finish during the fetch for the select above so they trigger
         // another fetch.
@@ -1173,12 +1182,10 @@ pub(crate) async fn standard_claim(
 #[cfg(feature = "postgres")]
 fn standard_claim_sql(inner: &ClientInner) -> String {
     let table = inner.schema.qualify("river_job");
-    let queue_table = inner.schema.qualify("river_queue");
     format!(
         "WITH locked AS (\
             SELECT id FROM {table} WHERE state = 'available' AND queue = $1 AND scheduled_at <= now() \
                 AND ($5::text[] IS NULL OR kind = any($5::text[])) \
-                AND NOT EXISTS (SELECT 1 FROM {queue_table} WHERE name = $1 AND paused_at IS NOT NULL) \
             ORDER BY priority, scheduled_at, id LIMIT $2 FOR UPDATE SKIP LOCKED\
          ) UPDATE {table} AS job \
             SET state = 'running', attempt = job.attempt + 1, attempted_at = now(), \

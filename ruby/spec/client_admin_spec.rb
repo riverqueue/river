@@ -210,6 +210,8 @@ RSpec.describe "River client queue administration" do
   end
 
   it "pauses and resumes a named queue and publishes events" do
+    # Events wait for a commit, and the transaction around this example rolls back.
+    driver.define_singleton_method(:after_commit) { |&block| block.call }
     driver.queue_upsert("one")
     subscription = client.subscribe(River::EVENT_QUEUE_PAUSED, River::EVENT_QUEUE_RESUMED)
 

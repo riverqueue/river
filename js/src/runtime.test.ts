@@ -5164,10 +5164,14 @@ describe("Client runtime database faults", () => {
         return row;
       },
     });
-    driver.queuePause = (name) => ({
-      ...driver.queues.get(name)!,
-      pausedAt: Temporal.Now.instant(),
-    });
+    driver.queuePause = (name) => {
+      const queue = {
+        ...driver.queues.get(name)!,
+        pausedAt: Temporal.Now.instant(),
+      };
+      driver.queues.set(name, queue);
+      return queue;
+    };
     const { client } = faultClient(driver, [], {
       pollOnly: true,
       queueControlPollInterval: { minutes: 1 },
@@ -5180,6 +5184,31 @@ describe("Client runtime database faults", () => {
       expect(run.diagnostics.queues.default?.paused).toBe(true);
     } finally {
       release.resolve(undefined);
+      await run.stop();
+    }
+  });
+
+  it("finds another client's pause after a delayed local resume", async () => {
+    const driver = new FakeRuntimeDriver();
+    // The other client paused the queue after this resume committed.
+    driver.queueResume = (name) => ({
+      ...driver.queues.get(name)!,
+      pausedAt: null,
+    });
+    const { client } = faultClient(driver, [], {
+      pollOnly: true,
+      queueControlPollInterval: { minutes: 1 },
+    });
+    const run = await client.start();
+    try {
+      await waitUntil(() => driver.queueGetCalls > 0);
+      driver.queues.set("default", {
+        ...driver.queues.get("default")!,
+        pausedAt: Temporal.Now.instant(),
+      });
+      await client.queues.resume("default");
+      await waitUntil(() => run.diagnostics.queues.default?.paused === true);
+    } finally {
       await run.stop();
     }
   });
@@ -5592,6 +5621,173 @@ describe("Client runtime database faults", () => {
       releaseOther.resolve(undefined);
       release.resolve(undefined);
       await run.stop({ mode: "cancel" });
+    }
+  });
+
+  it("doesn't bring back a pause that ended while a configuration update waited", async () => {
+    const driver = new FakeRuntimeDriver();
+    const observed: string[] = [];
+    const { client } = faultClient(driver, [], {
+      hooks: {
+        onEvent: ({ kind }) => {
+          if (kind === "queue_paused" || kind === "queue_resumed") {
+            observed.push(kind);
+          }
+        },
+      },
+      queueControlPollInterval: { milliseconds: 5 },
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 1,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+    });
+    const release = Promise.withResolvers<undefined>();
+    const run = await client.start();
+    try {
+      driver.claimGate = release.promise;
+      driver.claim = [fakeJob()];
+      await waitUntil(() => driver.claimed.length === 1);
+      // Only the update reads the row while the queue is paused.
+      const upsert = driver.runtimeQueueUpsert.bind(driver);
+      Object.assign(driver, {
+        runtimeQueueUpsert: (name: string, now: Temporal.Instant | null) => ({
+          ...upsert(name, now),
+          pausedAt: Temporal.Now.instant(),
+        }),
+      });
+      const updated = run.updateQueue("default", { maxWorkers: 2 });
+      const reads = driver.queueGetCalls;
+      await waitUntil(() => driver.queueGetCalls >= reads + 2);
+      release.resolve(undefined);
+      await updated;
+      expect(run.diagnostics.queues.default?.paused).toBe(false);
+      await run.stop();
+      // The control loop would have corrected it with another event.
+      expect(observed).toEqual([]);
+    } finally {
+      release.resolve(undefined);
+      await run.stop();
+    }
+  });
+
+  it("publishes a pause that a configuration update reads first", async () => {
+    const driver = new FakeRuntimeDriver();
+    const { client } = faultClient(driver, [], {
+      queueControlPollInterval: { minutes: 1 },
+    });
+    const events = client.subscribe({ kinds: ["queue_paused"] });
+    const run = await client.start();
+    try {
+      await waitUntil(() => driver.queueGetCalls > 0);
+      driver.queues.set("default", {
+        ...driver.queues.get("default")!,
+        pausedAt: Temporal.Now.instant(),
+      });
+      await run.updateQueue("default", { maxWorkers: 2 });
+      await waitUntil(() => run.diagnostics.queues.default?.paused === true);
+      for await (const event of events) {
+        expect(event.kind).toBe("queue_paused");
+        break;
+      }
+    } finally {
+      await run.stop();
+    }
+  });
+
+  it("reads a queue again if a configuration update finishes first", async () => {
+    const driver = new FakeRuntimeDriver();
+    const updateRead = Promise.withResolvers<undefined>();
+    const releaseControl = Promise.withResolvers<undefined>();
+    const releaseUpdate = Promise.withResolvers<undefined>();
+    const get = driver.queueGet.bind(driver);
+    const upsert = driver.runtimeQueueUpsert.bind(driver);
+    Object.assign(driver, {
+      queueGet: async (name: string) => {
+        const queue = get(name);
+        await releaseControl.promise;
+        return queue;
+      },
+    });
+    const { client } = faultClient(driver, [], {
+      queueControlPollInterval: { minutes: 1 },
+    });
+    const run = await client.start();
+    try {
+      await waitUntil(() => driver.queueGetCalls === 1);
+      Object.assign(driver, {
+        runtimeQueueUpsert: async (name: string, now: Temporal.Instant) => {
+          const queue = upsert(name, now);
+          updateRead.resolve(undefined);
+          await releaseUpdate.promise;
+          return queue;
+        },
+      });
+      const updated = run.updateQueue("default", { maxWorkers: 2 });
+      await updateRead.promise;
+      driver.queues.set("default", {
+        ...driver.queues.get("default")!,
+        pausedAt: Temporal.Now.instant(),
+      });
+      releaseUpdate.resolve(undefined);
+      await updated;
+      releaseControl.resolve(undefined);
+      await waitUntil(() => run.diagnostics.queues.default?.paused === true);
+    } finally {
+      releaseControl.resolve(undefined);
+      releaseUpdate.resolve(undefined);
+      await run.stop();
+    }
+  });
+
+  it("keeps a pause found while a queue's configuration is updated", async () => {
+    const driver = new FakeRuntimeDriver();
+    const observed: string[] = [];
+    const { client } = faultClient(driver, [], {
+      hooks: {
+        onEvent: ({ kind }) => {
+          if (kind === "queue_paused" || kind === "queue_resumed") {
+            observed.push(kind);
+          }
+        },
+      },
+      queueControlPollInterval: { milliseconds: 1 },
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 1,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+    });
+    const run = await client.start();
+    const release = Promise.withResolvers<undefined>();
+    try {
+      // The update reads the queue, and then waits for this claim.
+      driver.claimGate = release.promise;
+      driver.claim = [fakeJob()];
+      await waitUntil(() => driver.claimed.length === 1);
+      const updated = run.updateQueue("default", { maxWorkers: 2 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      driver.queues.set("default", {
+        ...driver.queues.get("default")!,
+        pausedAt: Temporal.Now.instant(),
+      });
+      await waitUntil(() => run.diagnostics.queues.default?.paused === true);
+      release.resolve(undefined);
+      await updated;
+      expect(run.diagnostics.queues.default).toMatchObject({
+        maxWorkers: 2,
+        paused: true,
+      });
+      await run.stop();
+      // The control loop would have corrected it with another event.
+      expect(observed).toEqual(["queue_paused"]);
+    } finally {
+      release.resolve(undefined);
+      await run.stop();
     }
   });
 

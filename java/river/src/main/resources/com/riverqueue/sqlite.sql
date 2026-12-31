@@ -376,10 +376,6 @@ SET
 WHERE name = @name
 RETURNING name,created_at,CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata,paused_at,updated_at
 
--- Notes on JobGetAvailable:
---
--- Java also checks that the job's queue isn't paused, so that it doesn't start jobs
--- of a paused queue.
 -- name: JobGetAvailable
 UPDATE {schema}river_job
 SET
@@ -415,11 +411,6 @@ WHERE id IN (
         AND (NOT cast(@kind_filter AS boolean) OR kind IN (SELECT value FROM json_each(cast(@kind AS blob))))
         AND scheduled_at <= coalesce(cast(@now AS text), datetime('now', 'subsec'))
         AND state = 'available'
-        AND NOT EXISTS (
-            SELECT 1
-            FROM {schema}river_queue
-            WHERE name = @queue AND paused_at IS NOT NULL
-        )
     ORDER BY
         priority ASC,
         scheduled_at ASC,

@@ -1471,6 +1471,16 @@ describe("PgDriver", () => {
     ];
     await expect(driver.queueResumeWithOptions({ name: "*" })).resolves.toBe(0);
 
+    // Go accepts any JSON as a queue's metadata.
+    for (const metadata of [[], 1, null, "text"]) {
+      pgClient.state.rows = [{ ...queueRow, metadata, paused_at: pauseAt }];
+      await expect(driver.queueGet("email")).resolves.toMatchObject({
+        metadata: {},
+        pausedAt: pauseAt,
+      });
+      pgClient.state.configs.pop();
+    }
+
     pgClient.state.rows = [queueRow];
     pgClient.state.rowCount = 1;
     await expect(

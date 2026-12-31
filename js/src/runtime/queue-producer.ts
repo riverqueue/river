@@ -62,6 +62,12 @@ export interface QueueProducerOptions {
   };
 }
 
+/** A queue's metadata and its stored text. */
+interface OfferedMetadata {
+  readonly metadata: QueueRow["metadata"];
+  readonly text: string | undefined;
+}
+
 /** One generation of a configured queue. */
 interface QueueRuntime {
   /** Aborts once the generation stops claiming. */
@@ -78,11 +84,12 @@ interface QueueRuntime {
   paused: boolean;
   /**
    * The metadata last offered to the session, accepted or not, so a
-   * rejected value is offered and logged once, like River for Go.
+   * rejected value is offered and logged once, like River for Go. It doesn't
+   * include that of a rejected configuration update, which may be fine.
    */
-  offered: QueueRow["metadata"] | undefined;
-  /** The stored text of {@link offered}. */
-  offeredText: string | undefined;
+  offered: OfferedMetadata | undefined;
+  /** The last metadata waiting to be offered, if any. */
+  pendingOffer: OfferedMetadata | undefined;
   /**
    * The queue's settings parsed by the client's pilot, replaced
    * together with `config`.
@@ -151,8 +158,10 @@ export class QueueProducer {
     const runtime = this.#queues.get(queue.name);
     if (runtime === undefined) return;
     runtime.paused = queue.pausedAt !== null;
-    // Discard a read that started before this local commit.
+    // Discard a read that started before this local commit, and read again in
+    // case another client changed the queue since.
     runtime.controlRevision++;
+    runtime.controlWake.abort();
     runtime.wake?.();
   }
 
@@ -258,7 +267,7 @@ export class QueueProducer {
       gate: Promise.resolve(),
       lastClaimStartedAtMs: Number.NEGATIVE_INFINITY,
       offered: undefined,
-      offeredText: undefined,
+      pendingOffer: undefined,
       paused: false,
       pilotSettings: resolved.pilotSettings,
       removal: undefined,
@@ -273,8 +282,10 @@ export class QueueProducer {
     let queue: QueueRow;
     try {
       queue = await this.#upsert(name);
-      runtime.offered = queue.metadata;
-      runtime.offeredText = queueMetadataText(queue);
+      runtime.offered = {
+        metadata: queue.metadata,
+        text: queueMetadataText(queue),
+      };
       runtime.paused = queue.pausedAt !== null;
       runtime.session = await this.#startSession(name, runtime, queue);
     } catch (error: unknown) {
@@ -335,25 +346,35 @@ export class QueueProducer {
       throw new ValidationError(`queue ${validatedName} is not configured`);
     }
     const queue = await this.#upsert(validatedName);
-    await this.#withGate(runtime, () => {
+    // A control read that started earlier may have older metadata, and would
+    // apply it after this.
+    runtime.controlRevision++;
+    const offer = { metadata: queue.metadata, text: queueMetadataText(queue) };
+    await this.#offer(runtime, offer, () => {
       if (runtime.state !== "running") {
         throw new LifecycleError(`queue ${validatedName} is stopping`);
       }
       // The session validates the whole configuration before River
       // applies any of it.
-      runtime.session?.configurationChanged({
-        maxWorkers: resolved.config.maxWorkers,
-        metadataText: queueMetadataText(queue),
-        queue: frozenQueueRow(queue),
-        settings: resolved.pilotSettings,
-      });
+      try {
+        runtime.session?.configurationChanged({
+          maxWorkers: resolved.config.maxWorkers,
+          metadataText: offer.text,
+          queue: frozenQueueRow(queue),
+          settings: resolved.pilotSettings,
+        });
+      } catch (error: unknown) {
+        // The metadata may be fine, so let the control loop offer it if it's new.
+        runtime.controlWake.abort();
+        throw error;
+      }
+      runtime.offered = offer;
       runtime.config = resolved.config;
       runtime.pilotSettings = resolved.pilotSettings;
-      runtime.offered = queue.metadata;
-      runtime.offeredText = queueMetadataText(queue);
-      runtime.controlRevision++;
-      runtime.paused = queue.pausedAt !== null;
     });
+    // The queue may have changed since it was read, so leave applying and
+    // reporting a pause or resume to the control loop.
+    runtime.controlWake.abort();
     runtime.wake?.();
     await this.#context.emit({
       at: this.#context.now(),
@@ -446,17 +467,17 @@ export class QueueProducer {
   }
 
   async #readControl(name: string, runtime: QueueRuntime): Promise<void> {
-    const revision = runtime.controlRevision;
-    const queue = await raceWithAbort(
-      this.#context.driver.queueGet(name),
-      runtime.signal
-    );
-    if (
-      queue === null ||
-      runtime.state !== "running" ||
-      revision !== runtime.controlRevision
-    )
-      return;
+    let queue: QueueRow | null;
+    let revision: number;
+    do {
+      revision = runtime.controlRevision;
+      queue = await raceWithAbort(
+        this.#context.driver.queueGet(name),
+        runtime.signal
+      );
+      if (queue === null || runtime.state !== "running") return;
+      // This client may have changed the queue in the meantime.
+    } while (revision !== runtime.controlRevision);
     this.#offerPersistedQueue(runtime, queue);
     const paused = queue.pausedAt !== null;
     if (paused === runtime.paused) return;
@@ -492,9 +513,10 @@ export class QueueProducer {
           await this.#waitForFetchCooldown(runtime, signal);
           // Slots that freed during the cooldown join this claim, as Go
           // sizes a fetch when it starts.
-          const limit = runtime.config.maxWorkers - active.size;
-          // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the queue can pause during the cooldown
-          if (limit <= 0 || runtime.paused) continue;
+          const claimLimit = () =>
+            runtime.paused ? 0 : runtime.config.maxWorkers - active.size;
+          let limit = claimLimit();
+          if (limit <= 0) continue;
           runtime.lastClaimStartedAtMs = performance.now();
           const claimStartedAtMs = runtime.lastClaimStartedAtMs;
           // Cancellations of jobs not yet worked here that arrive while
@@ -502,22 +524,26 @@ export class QueueProducer {
           const cancellations = this.#runner.watchCancellations();
           let claimedCount = 0;
           try {
-            let claim: JobClaimResult;
+            let claim: JobClaimResult | undefined;
             try {
-              const params = {
-                attemptedBy: this.#context.clientId,
-                // Without `fetchOnlyKnownKinds`, River claims every kind in a
-                // configured queue. Unknown kinds consume an attempt and
-                // persist a compatible execution error instead of remaining
-                // stranded indefinitely.
-                kinds: this.#fetchKinds,
-                queues: [{ limit, name: queue }],
-              };
               const session = runtime.session;
               claim = await this.#withGate(runtime, () => {
                 // A claim queued behind a configuration change doesn't start
                 // once the queue stopped claiming.
                 signal.throwIfAborted();
+                // The change may also have lowered the limit, or the queue may
+                // have been paused.
+                limit = claimLimit();
+                if (limit <= 0) return undefined;
+                const params = {
+                  attemptedBy: this.#context.clientId,
+                  // Without `fetchOnlyKnownKinds`, River claims every kind in a
+                  // configured queue. Unknown kinds consume an attempt and
+                  // persist a compatible execution error instead of remaining
+                  // stranded indefinitely.
+                  kinds: this.#fetchKinds,
+                  queues: [{ limit, name: queue }],
+                };
                 return session === undefined
                   ? // A stop ends a wait for a connection, never a started
                     // claim.
@@ -550,6 +576,7 @@ export class QueueProducer {
               );
               continue;
             }
+            if (claim === undefined) continue;
             claimFailures = 0;
             this.#context.emitMetric({
               duration: measuredDuration(performance.now() - claimStartedAtMs),
@@ -560,8 +587,9 @@ export class QueueProducer {
             // is now running and needs an attempt, started in claim order
             // like River for Go. An undecodable job isn't worked; its attempt
             // fails with the decode error.
-            const claimed = claim.jobs.map((job) => ({
-              decodeError: claim.decodeErrors?.get(job.id),
+            const { decodeErrors, jobs } = claim;
+            const claimed = jobs.map((job) => ({
+              decodeError: decodeErrors?.get(job.id),
               job,
             }));
             this.#context.emitMetric({
@@ -670,26 +698,23 @@ export class QueueProducer {
   #offerPersistedQueue(runtime: QueueRuntime, queue: QueueRow): void {
     const session = runtime.session;
     if (session === undefined) return;
-    const text = queueMetadataText(queue);
+    const offer = { metadata: queue.metadata, text: queueMetadataText(queue) };
     // A rejected value is offered, and logged, once.
+    const last = runtime.pendingOffer ?? runtime.offered;
     if (
-      runtime.offered !== undefined &&
-      jsonValuesEqual(runtime.offered, queue.metadata) &&
-      runtime.offeredText === text
+      last !== undefined &&
+      jsonValuesEqual(last.metadata, offer.metadata) &&
+      last.text === offer.text
     ) {
       return;
     }
-    runtime.offered = queue.metadata;
-    runtime.offeredText = text;
-    void this.#withGate(runtime, () => {
+    void this.#offer(runtime, offer, () => {
       if (runtime.state !== "running") return;
-      // An update that ran while this waited replaced the value.
-      runtime.offered = queue.metadata;
-      runtime.offeredText = text;
+      runtime.offered = offer;
       try {
         session.configurationChanged({
           maxWorkers: runtime.config.maxWorkers,
-          metadataText: text,
+          metadataText: offer.text,
           queue: frozenQueueRow(queue),
           settings: runtime.pilotSettings,
         });
@@ -698,6 +723,23 @@ export class QueueProducer {
           "River producer rejected the queue's persisted configuration",
           { error: describeError(error), queue: queue.name }
         );
+      }
+    });
+  }
+
+  /** Run `operation`, which offers the session metadata, between claims. */
+  #offer(
+    runtime: QueueRuntime,
+    offer: OfferedMetadata,
+    operation: () => void
+  ): Promise<void> {
+    runtime.pendingOffer = offer;
+    return this.#withGate(runtime, () => {
+      try {
+        operation();
+      } finally {
+        // Later ones may be waiting already.
+        if (runtime.pendingOffer === offer) runtime.pendingOffer = undefined;
       }
     });
   }

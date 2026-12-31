@@ -10,7 +10,8 @@ use serde_json::{Map, Value};
 pub struct Queue {
     /// Time at which this active queue record was created.
     pub created_at: Timestamp,
-    /// Reserved queue metadata.
+    /// Reserved queue metadata. Empty if another client stored a value that
+    /// isn't an object.
     pub metadata: Map<String, Value>,
     /// The metadata's text as the database renders it, keeping the key
     /// order, duplicate keys, and number literals the parsed map loses.

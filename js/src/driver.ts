@@ -108,6 +108,7 @@ export interface JobUpdateParams {
 /** Persisted dynamic queue row. */
 export interface QueueRow {
   readonly createdAt: Temporal.Instant;
+  /** Empty if another client stored a value that isn't an object. */
   readonly metadata: JsonObject;
   readonly name: string;
   readonly pausedAt: Temporal.Instant | null;

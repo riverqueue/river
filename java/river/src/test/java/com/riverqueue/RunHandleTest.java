@@ -13,6 +13,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -557,43 +558,212 @@ class RunHandleTest {
     }
   }
 
+  /** Stopping while a producer reads its queue's controls keeps it from starting another job. */
+  @Test
+  @Tag("postgres") // On SQLite, reads never wait.
+  void doesNotClaimIfStoppedDuringControlPoll() throws Exception {
+    var client = client();
+    var inserted = new AtomicLong();
+    try (var workers =
+        workers(client)
+            .leadership(false)
+            .pollOnly(true)
+            .pollInterval(Duration.ofMillis(10))
+            .serviceInterval(Duration.ofMinutes(1)) // Keep heartbeats from blocking first.
+            .stopTimeout(Duration.ofSeconds(10))
+            .worker(TYPE, context -> {})
+            .build()
+            .start()) {
+      client.transaction(
+          connection -> {
+            try (var statement = connection.createStatement()) {
+              statement.execute(
+                  "LOCK TABLE "
+                      + client.database().prefix()
+                      + "river_queue IN ACCESS EXCLUSIVE MODE");
+            }
+            awaitBlockedControlPoll(client);
+            inserted.set(client.insert(TYPE, "waiting").job().id());
+            var stopping = Thread.startVirtualThread(workers::stop);
+            // It has stopped fetching once it waits for the producer.
+            while (stopping.getState() != Thread.State.TIMED_WAITING) {
+              assertTrue(stopping.isAlive());
+              Thread.sleep(5);
+            }
+            return null;
+          });
+    }
+    assertEquals(Job.State.AVAILABLE, client.jobs().get(inserted.get()).state());
+  }
+
+  private static void awaitBlockedControlPoll(Client client) throws Exception {
+    var deadline = Instant.now().plusSeconds(10);
+    try (var connection = client.database().connection();
+        var statement = connection.createStatement()) {
+      while (Instant.now().isBefore(deadline)) {
+        try (var rows =
+            statement.executeQuery(
+                "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%"
+                    + client.database().schema()
+                    + "%river_queue%'")) {
+          if (rows.next()) return;
+        }
+        Thread.sleep(5);
+      }
+    }
+    fail("Reading the queue's controls wasn't blocked");
+  }
+
+  /** Changes a queue's row without a notification, as if the listener had missed it. */
+  private static void setPausedSilently(Client client, boolean paused) {
+    client.transaction(
+        connection -> {
+          try (var statement =
+              Sql.prepareNamed(
+                  connection,
+                  Sql.query(client.database(), paused ? "QueuePause" : "QueueResume"),
+                  Sql.param("name", "default"),
+                  Sql.param("now", null))) {
+            assertEquals(1, statement.executeUpdate());
+          }
+          return null;
+        });
+  }
+
+  /** Whether missed controls are found by polling or once the listener recovers. */
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   @SuppressWarnings("try") // Resources intentionally scope background activity.
-  void fetchesRespectLostQueueControlNotifications(boolean pollOnly) throws Exception {
+  void findsLostQueueControls(boolean pollOnly) throws Exception {
     var client = client();
+    var errors = new LinkedBlockingQueue<Throwable>();
+    var events = new LinkedBlockingQueue<Client.EventKind>();
+    var listening = new LinkedBlockingQueue<String>();
     var worked = new LinkedBlockingQueue<Job<String>>();
-    java.util.function.Consumer<Boolean> setPaused =
-        paused ->
-            client.transaction(
-                connection -> {
-                  // Persist the control without NOTIFY or a SQLite outbox entry,
-                  // as if the listener were disconnected for both operations.
-                  try (var statement =
-                      Sql.prepareNamed(
-                          connection,
-                          Sql.query(client.database(), paused ? "QueuePause" : "QueueResume"),
-                          Sql.param("name", "default"),
-                          Sql.param("now", null))) {
-                    assertEquals(1, statement.executeUpdate());
-                  }
-                  return null;
-                });
-    try (var run =
-        workers(client)
-            .pollOnly(pollOnly)
-            .pollInterval(Duration.ofMillis(10))
-            .worker(TYPE, context -> worked.add(context.job()))
-            .build()
-            .start()) {
-      setPaused.accept(true);
+    try (var workers =
+            workers(client)
+                .leadership(false)
+                .pollOnly(pollOnly)
+                .pollInterval(Duration.ofMillis(10))
+                .stopTimeout(Duration.ofSeconds(5))
+                .errorHandler(errors::add)
+                .observe(
+                    event -> {
+                      if (event.equals("listen_ready")) listening.add(event);
+                    })
+                .worker(TYPE, context -> worked.add(context.job()))
+                .build()
+                .start();
+        var subscription =
+            workers
+                .client()
+                .subscribe(
+                    event -> events.add(event.kind()),
+                    Client.EventKind.QUEUE_PAUSED,
+                    Client.EventKind.QUEUE_RESUMED)) {
+      if (!pollOnly) assertNotNull(listening.poll(5, TimeUnit.SECONDS));
+
+      interruptListener(client, pollOnly, errors, () -> setPausedSilently(client, true));
+      assertEquals(Client.EventKind.QUEUE_PAUSED, events.poll(10, TimeUnit.SECONDS));
       var inserted = client.insert(TYPE, "lost controls").job();
-      assertNull(worked.poll(100, TimeUnit.MILLISECONDS));
+      assertNull(worked.poll(200, TimeUnit.MILLISECONDS));
       assertEquals(Job.State.AVAILABLE, client.jobs().get(inserted.id()).state());
-      setPaused.accept(false);
+
+      interruptListener(client, pollOnly, errors, () -> setPausedSilently(client, false));
+      assertEquals(Client.EventKind.QUEUE_RESUMED, events.poll(10, TimeUnit.SECONDS));
       var completed = worked.poll(5, TimeUnit.SECONDS);
       assertNotNull(completed);
       assertEquals(inserted.id(), completed.id());
+      assertTrue(events.isEmpty());
+      // Only losing the listener is reported.
+      if (pollOnly) assertTrue(errors.isEmpty(), errors::toString);
+    }
+  }
+
+  // Changes something while the listener can't receive notifications, unless there's none.
+  private static void interruptListener(
+      Client client, boolean pollOnly, LinkedBlockingQueue<Throwable> errors, Runnable change)
+      throws Exception {
+    boolean postgres = client.database().dialect() == Database.Dialect.POSTGRES;
+    if (pollOnly || postgres) change.run();
+    if (pollOnly) return;
+    if (postgres) CancellationPollTest.disconnectListener(client);
+    else {
+      errors.clear();
+      renameTable(client, "river_notification", "hidden_notification");
+      try {
+        // The listener fails to read.
+        assertNotNull(errors.poll(10, TimeUnit.SECONDS));
+        change.run();
+      } finally {
+        renameTable(client, "hidden_notification", "river_notification");
+      }
+    }
+  }
+
+  private static void renameTable(Client client, String from, String to) {
+    client.transaction(
+        connection -> {
+          try (var statement = connection.createStatement()) {
+            return statement.execute("ALTER TABLE " + from + " RENAME TO " + to);
+          }
+        });
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @SuppressWarnings("try") // Resources intentionally scope background activity.
+  void aQueuePausedBeforeStartingIsNotFetched(boolean addedLater) throws Exception {
+    var client = client();
+    client.transaction(
+        connection -> {
+          try (var statement =
+              Sql.prepareNamed(
+                  connection,
+                  Sql.query(client.database(), "QueueCreateOrSetUpdatedAt"),
+                  Sql.param("metadata", "{}"),
+                  Sql.param("name", "default"),
+                  Sql.param("now", null),
+                  Sql.param("paused_at", null),
+                  Sql.param("updated_at", null))) {
+            statement.execute();
+          }
+          return null;
+        });
+    client.queues().pause("default");
+    var inserted = client.insert(TYPE, "paused").job();
+    var events = new LinkedBlockingQueue<Client.EventKind>();
+    var listening = new CountDownLatch(1);
+    var worked = new LinkedBlockingQueue<Job<String>>();
+    try (var workers =
+            client.toBuilder()
+                .queue(addedLater ? "other" : "default", 1)
+                .leadership(false)
+                .pollInterval(Duration.ofHours(1)) // Only resuming fetches again.
+                .observe(
+                    event -> {
+                      if (event.equals("listen_ready")) listening.countDown();
+                    })
+                .worker(TYPE, context -> worked.add(context.job()))
+                .build()
+                .start();
+        var subscription =
+            workers
+                .client()
+                .subscribe(
+                    event -> events.add(event.kind()),
+                    Client.EventKind.QUEUE_PAUSED,
+                    Client.EventKind.QUEUE_RESUMED)) {
+      assertTrue(listening.await(5, TimeUnit.SECONDS));
+      if (addedLater) workers.addQueue("default", 1);
+      assertNull(worked.poll(200, TimeUnit.MILLISECONDS));
+
+      client.queues().resume("default");
+      var completed = worked.poll(5, TimeUnit.SECONDS);
+      assertNotNull(completed);
+      assertEquals(inserted.id(), completed.id());
+      assertEquals(Client.EventKind.QUEUE_RESUMED, events.poll(5, TimeUnit.SECONDS));
+      assertTrue(events.isEmpty(), "Starting with a paused queue isn't an event");
     }
   }
 
@@ -848,8 +1018,8 @@ class RunHandleTest {
   @ParameterizedTest
   @CsvSource({"false,1,5000", "true,1,5000", "false,3600,1", "true,3600,1"})
   @SuppressWarnings("try") // Resources intentionally scope background activity.
-  void shortDelaysWakeFetchingBeforeThePollInterval(
-      boolean snooze, long serviceSeconds, long maintenanceMillis) throws Exception {
+  void shortDelaysSkipTheScheduler(boolean snooze, long serviceSeconds, long maintenanceMillis)
+      throws Exception {
     var client = client();
     var attempts = new AtomicInteger();
     var deferred = new CompletableFuture<Client.Event>();
@@ -858,7 +1028,7 @@ class RunHandleTest {
     var delay = Duration.ofSeconds(1);
     var runningClient =
         workers(client)
-            .pollInterval(Duration.ofMinutes(1))
+            .pollInterval(Duration.ofMillis(100))
             .maintenanceInterval(Duration.ofMillis(maintenanceMillis))
             .serviceInterval(Duration.ofSeconds(serviceSeconds))
             .retryPolicy(job -> delay)

@@ -67,6 +67,10 @@ module River
       @queue_configs = config.queues.dup
       @queue_generations = Hash.new(0)
       @queue_paused = {}
+      # When each producer last read its queue's row. Without an entry, it reads
+      # the row again before its next fetch.
+      @queue_refreshed_at = {}
+      # When each producer last updated its queue's row to show that it's in use.
       @queue_reported_at = {}
       @removed_queues = {}
       # Every attempt being worked, by its thread. A job can start again while an
@@ -133,16 +137,18 @@ module River
       end
     end
 
+    # Applies and publishes a queue's state. Returns whether it changed.
     def publish_queue(kind, queue)
       event = Event.new(kind, nil, queue, nil)
       subscriptions = @mutex.synchronize do
         paused = kind == EVENT_QUEUE_PAUSED
-        return if @queue_paused[queue.name] == paused
+        return false if @queue_paused[queue.name] == paused
 
         @queue_paused[queue.name] = paused
         @subscriptions.dup
       end
       subscriptions.each { |subscription| subscription.publish(event) }
+      true
     end
 
     def healthy?
@@ -223,6 +229,7 @@ module River
       @mutex.synchronize do
         raise ClientAlreadyStartedError, "client is already started" if @started || @performing
 
+        @queue_paused.clear
         @started = true
         @stop_requested = false
         @stopped = false
@@ -240,6 +247,17 @@ module River
         stop(cancel: true)
         raise
       end
+    end
+
+    # Whether a producer reads this queue's row, and publishes its changes.
+    def producing?(queue)
+      @mutex.synchronize { @producer_threads.key?(queue) }
+    end
+
+    # Makes producers read a queue's row again, or every queue's with +"*"+.
+    def refresh_queues(queue = "*")
+      @mutex.synchronize { @queue_refreshed_at.delete_if { |name, _| queue == "*" || queue == name } }
+      wake_queue(queue)
     end
 
     def started?
@@ -731,7 +749,7 @@ module River
               listening_started
               # Poll durable state after reconnecting: Postgres messages sent
               # while disconnected cannot be replayed.
-              wake
+              refresh_queues
               @maintenance.leadership_vacated
             end
             listener.poll(0.1).each { |topic, payload| receive_notification(topic, payload) }
@@ -780,7 +798,7 @@ module River
       # Capture registrations (including aliases) at startup, not construction.
       fetch_options = {} #: Hash[Symbol, Array[String]]
       fetch_options[:kinds] = @config.workers.kinds if @config.fetch_only_known_kinds
-      last_fetch = 0.0
+      last_fetch ||= -Float::INFINITY # Kept if an error restarts the loop.
       poll_interval = queue_config.resolved_fetch_poll_interval(@config)
       loop do
         generation = @mutex.synchronize { @queue_generations[queue] }
@@ -798,7 +816,9 @@ module River
           # the minimum interval between database fetches.
           waited = false
           while (sleep_for = cooldown - (monotonic_now - last_fetch)).positive? && !queue_stopping?(queue)
-            wait(sleep_for)
+            refresh_in = @mutex.synchronize { queue_refresh_at(queue) } - monotonic_now
+            wait(refresh_in.clamp(0, sleep_for))
+            refresh_queue(queue)
             waited = true
           end
           next if queue_stopping?(queue)
@@ -808,18 +828,9 @@ module River
         end
 
         # Refresh controls even when every worker slot is occupied. A pause
-        # can also arrive during cooldown, so read immediately before fetching.
-        queue_state = @driver.queue_get(queue)
-        now = monotonic_now
-        if @mutex.synchronize { now - @queue_reported_at.fetch(queue, now) >= QUEUE_REPORT_INTERVAL }
-          # Leaders delete the rows of queues that haven't been used for a while.
-          # Don't wait for a transaction that's changing the row, since it might
-          # also remove the queue and wait for this producer.
-          reported = queue_state ? @driver.queue_touch(queue) : (queue_state = @driver.queue_upsert(queue))
-          @mutex.synchronize { @queue_reported_at[queue] = now } if reported
-        end
-        publish_queue(queue_state.paused_at ? EVENT_QUEUE_PAUSED : EVENT_QUEUE_RESUMED, queue_state) if queue_state
-        if capacity.positive? && !queue_state&.paused_at
+        # can also arrive during cooldown, so check immediately before fetching.
+        refresh_queue(queue)
+        if capacity.positive? && !@mutex.synchronize { @queue_paused[queue] }
           listening_session = @mutex.synchronize do
             @fetching_queues[queue] = []
             @listening_session
@@ -838,10 +849,11 @@ module River
       end
     rescue => error
       @config.logger.error("River producer for #{queue.inspect} stopped: #{error.full_message}")
+      retry_interval = poll_interval || @config.fetch_poll_interval
       if queue_stopping?(queue)
-        wait_for_running_jobs(queue, poll_interval || @config.fetch_poll_interval)
+        wait_for_running_jobs(queue, retry_interval)
       else
-        wait(poll_interval || @config.fetch_poll_interval)
+        wait([retry_interval, @mutex.synchronize { queue_refresh_interval }].min)
       end
       retry unless queue_stopping?(queue) && running_count(queue).zero?
     end
@@ -891,7 +903,7 @@ module River
             @fetching_queues[queue]&.push(message["job_id"])
           end
         when "metadata_changed", "pause", "resume"
-          wake_queue(queue)
+          refresh_queues(queue)
         end
       when "river_leadership"
         case message["action"]
@@ -903,6 +915,51 @@ module River
       end
     rescue JSON::ParserError, TypeError => error
       @config.logger.warn("River ignored invalid notification: #{error.message}")
+    end
+
+    # How often to check whether a queue was paused or resumed, in seconds, like
+    # River for Go: often if there are no notifications to report it, and
+    # otherwise only in case one was lost. Call with `@mutex` held.
+    private def queue_refresh_interval
+      (@notification_thread && !@notifications_disabled) ? 60 : 2
+    end
+
+    # When to check again whether a queue was paused or resumed. Call with
+    # `@mutex` held.
+    private def queue_refresh_at(queue)
+      @queue_refreshed_at.fetch(queue, -Float::INFINITY) + queue_refresh_interval
+    end
+
+    # Reads whether a queue is paused if a notification reported a change, or if
+    # it's time to check again. Fetches rely on the result until then. Returns
+    # whether the queue was paused or resumed.
+    private def refresh_queue(queue)
+      now = monotonic_now
+      report = false
+      @mutex.synchronize do
+        return false if now < queue_refresh_at(queue)
+
+        # A change that arrives while reading the row makes it due again.
+        @queue_refreshed_at[queue] = now
+        report = now - @queue_reported_at.fetch(queue, now) >= QUEUE_REPORT_INTERVAL
+      end
+
+      begin
+        state = @driver.queue_get(queue)
+        if report
+          # Leaders delete the rows of queues that haven't been used for a while.
+          # Don't wait for a transaction that's changing the row, since it might
+          # also remove the queue and wait for this producer.
+          reported = state ? @driver.queue_touch(queue) : (state = @driver.queue_upsert(queue))
+          @mutex.synchronize { @queue_reported_at[queue] = now } if reported
+        end
+      rescue
+        @mutex.synchronize { @queue_refreshed_at.delete(queue) }
+        raise
+      end
+      return false unless state
+
+      publish_queue(state.paused_at ? EVENT_QUEUE_PAUSED : EVENT_QUEUE_RESUMED, state)
     end
 
     private def remove_subscription(subscription)
@@ -997,7 +1054,10 @@ module River
       @mutex.synchronize do
         return if @stop_requested || @removed_queues[name] || @producer_threads.key?(name)
 
-        @queue_paused[name] = !queue.paused_at.nil? if queue
+        # The caller's transaction may have changed the row and roll back. Prefer
+        # what a previous producer found, and have this one read the row itself.
+        @queue_paused[name] = !queue.paused_at.nil? if queue && !@queue_paused.key?(name)
+        @queue_refreshed_at.delete(name)
         @queue_reported_at[name] = monotonic_now
 
         # Shutdown must see every launched thread, including a producer whose
@@ -1053,13 +1113,23 @@ module River
       text.scrub
     end
 
+    # Waits until the producer is woken, the next fetch is due, or the queue is
+    # paused or resumed. Checks for the latter in time even if fetches are rare.
     private def wait_for_queue(queue, duration, generation)
-      # Wake in time to show that the queue is in use, even if it's rarely polled.
-      deadline = monotonic_now + [duration, QUEUE_REPORT_INTERVAL].min
-      @mutex.synchronize do
-        while !@stop_requested && !@removed_queues[queue] && @queue_generations[queue] == generation && (remaining = deadline - monotonic_now).positive?
-          @condition.wait(@mutex, remaining)
+      deadline = monotonic_now + duration
+      loop do
+        @mutex.synchronize do
+          loop do
+            return if @stop_requested || @removed_queues[queue] || @queue_generations[queue] != generation
+
+            now = monotonic_now
+            return if now >= deadline
+            break if now >= queue_refresh_at(queue)
+
+            @condition.wait(@mutex, [deadline, queue_refresh_at(queue)].min - now)
+          end
         end
+        return if refresh_queue(queue)
       end
     end
 

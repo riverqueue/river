@@ -987,10 +987,6 @@ module River::Driver
       value ? runtime_time(value) : "NULL"
     end
 
-    private def runtime_parse_json(value)
-      value.is_a?(String) ? JSON.parse(value) : value.to_h
-    end
-
     private def runtime_parse_time(value)
       return nil unless value
 
@@ -1018,7 +1014,7 @@ module River::Driver
     end
 
     private def runtime_queue_columns
-      runtime_postgres? ? "name, created_at, metadata, paused_at, updated_at" : "name, CAST(created_at AS text) AS created_at, json(metadata) AS metadata, CAST(paused_at AS text) AS paused_at, CAST(updated_at AS text) AS updated_at"
+      runtime_postgres? ? "name, created_at, metadata, paused_at, updated_at" : "name, CAST(created_at AS text) AS created_at, CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata, CAST(paused_at AS text) AS paused_at, CAST(updated_at AS text) AS updated_at"
     end
 
     private def runtime_queue_from_row(row)
@@ -1027,10 +1023,19 @@ module River::Driver
       River::Queue.new(
         runtime_value(row, :name),
         runtime_parse_time(runtime_value(row, :created_at)),
-        runtime_parse_json(runtime_value(row, :metadata)),
+        runtime_queue_metadata(runtime_value(row, :metadata)),
         runtime_parse_time(runtime_value(row, :paused_at)),
         runtime_parse_time(runtime_value(row, :updated_at))
       )
+    end
+
+    # Other clients can store metadata that isn't an object. Read it as empty, so
+    # that it doesn't keep a producer from working the queue.
+    private def runtime_queue_metadata(value)
+      value = JSON.parse(value) if value.is_a?(String)
+      value.respond_to?(:to_hash) ? value.to_hash : {}
+    rescue JSON::ParserError
+      {}
     end
 
     private def runtime_rescue_postgres(rescues, horizon, now)

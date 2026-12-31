@@ -37,11 +37,10 @@ public final class RunHandle implements AutoCloseable {
   private static final int CANCEL_POLL_BATCH_SIZE = 1000;
   private static final Duration PENDING_CANCELLATION_RETENTION = Duration.ofMinutes(1);
   // Like Go's queue and notification poll intervals.
-  private static final Duration CANCEL_POLL_INTERVAL = Duration.ofSeconds(2);
-  private static final Duration CANCEL_POLL_INTERVAL_LISTENING = Duration.ofMinutes(1);
+  private static final Duration CONTROL_POLL_INTERVAL = Duration.ofSeconds(2);
+  private static final Duration CONTROL_POLL_INTERVAL_LISTENING = Duration.ofMinutes(1);
   private static final Duration LISTENER_STALLED_AFTER = Duration.ofSeconds(1);
   private static final int QUEUE_EVENT_LIMIT = 1000;
-  private static final Protocol.QueueNotice NO_QUEUE_EVENT = new Protocol.QueueNotice("", "");
   private static final Duration LISTENER_CHECK_INTERVAL = Duration.ofSeconds(5);
   private static final Duration LISTENER_CHECK_TIMEOUT = Duration.ofSeconds(10);
   private static final int COMPLETE_BATCH_SIZE = 5000;
@@ -107,7 +106,6 @@ public final class RunHandle implements AutoCloseable {
   private final Map<String, QueueProducer> producers = new ConcurrentHashMap<>();
   private final PeriodicJobBundle periodic;
   private final AtomicBoolean periodicChanged = new AtomicBoolean();
-  private final java.util.Set<String> pausedQueues = ConcurrentHashMap.newKeySet();
   private final Semaphore leadershipWake = new Semaphore(0);
   private final Client river;
   private Runnable unsubscribeInsert = () -> {};
@@ -192,24 +190,23 @@ public final class RunHandle implements AutoCloseable {
     // Validate all registrations before any queue can claim work.
     config.queues.forEach(
         (name, workers) -> {
-          heartbeat(name, workers, false);
           var producer = new QueueProducer(name);
+          producer.paused = heartbeat(name, workers, false);
           producer.maxWorkers = workers;
           producers.put(name, producer);
         });
     unsubscribeInsert = river.onInsertCommit(this::wakeQueue);
-    if (!config.pollOnly) {
+    if (config.pollOnly) listenerEnded = true;
+    else
       executor.submit(
           () -> {
             try {
               listen();
             } finally {
               listenerEnded = true;
-              queueEvents.offer(NO_QUEUE_EVENT); // Wakes the publisher. If it's full, it's awake.
             }
           });
-      executor.submit(this::publishQueueEvents);
-    }
+    executor.submit(this::publishQueueEvents);
     executor.submit(this::completeBatches);
     executor.submit(this::supervise);
     executor.submit(this::pollCancellations);
@@ -316,6 +313,12 @@ public final class RunHandle implements AutoCloseable {
     private final Semaphore wake = new Semaphore(0);
     private boolean draining;
     private int maxWorkers;
+    // Read again whether the queue is paused, because a notification may have been lost.
+    private volatile boolean controlPollDue;
+    // Guards the fields below, without waiting for a claim.
+    private final ReentrantLock pauseLock = new ReentrantLock();
+    private boolean paused;
+    private long pauseRevision;
 
     QueueProducer(String name) {
       this.name = name;
@@ -333,8 +336,10 @@ public final class RunHandle implements AutoCloseable {
         if (!running.get()) throw new IllegalStateException("Run is stopping");
         if (draining) throw new IllegalStateException("Queue is draining: " + name);
         boolean starting = maxWorkers == 0;
+        long revision = pauseRevision();
         try {
-          heartbeat(name, workers, false);
+          boolean stored = heartbeat(name, workers, false);
+          if (starting) initializePaused(stored, revision);
         } catch (RuntimeException | Error error) {
           if (starting) producers.remove(name, this);
           throw error;
@@ -346,6 +351,26 @@ public final class RunHandle implements AutoCloseable {
         return true;
       } finally {
         lock.unlock();
+      }
+    }
+
+    // Starting with a paused queue isn't an event. A notification that arrived meanwhile is newer.
+    private void initializePaused(boolean value, long revision) {
+      pauseLock.lock();
+      try {
+        if (pauseRevision == revision) paused = value;
+        else controlPollDue = true;
+      } finally {
+        pauseLock.unlock();
+      }
+    }
+
+    private boolean isPaused() {
+      pauseLock.lock();
+      try {
+        return paused;
+      } finally {
+        pauseLock.unlock();
       }
     }
 
@@ -367,6 +392,54 @@ public final class RunHandle implements AutoCloseable {
         throw new RiverException(
             RiverException.Code.REJECTED, "Interrupted pausing queue: " + name, error);
       }
+    }
+
+    private long pauseRevision() {
+      pauseLock.lock();
+      try {
+        return pauseRevision;
+      } finally {
+        pauseLock.unlock();
+      }
+    }
+
+    // Read again if a notification arrived meanwhile, since either may be newer.
+    private void pollPaused() {
+      long revision = pauseRevision();
+      boolean stored = readPaused(name);
+      if (!setPaused(stored, revision)) controlPollDue = true;
+    }
+
+    /** Applies a pause or resume that the queue's row or a notification reports. */
+    void setPaused(boolean value) {
+      setPaused(value, null);
+    }
+
+    private boolean setPaused(boolean value, Long expectedRevision) {
+      boolean dropped;
+      pauseLock.lock();
+      try {
+        if (expectedRevision != null && pauseRevision != expectedRevision) return false;
+        pauseRevision++;
+        if (paused == value) return true;
+        paused = value;
+        // Like Go, don't wait if too many events are left. The queue is paused or resumed anyway.
+        dropped = !queueEvents.offer(new Protocol.QueueNotice(name, value ? "pause" : "resume"));
+      } finally {
+        pauseLock.unlock();
+      }
+      // Jobs may have been waiting for the queue to resume.
+      if (!value) wake();
+      if (dropped)
+        report(
+            new RiverException(
+                RiverException.Code.REJECTED,
+                "Dropped the "
+                    + (value ? "pause" : "resume")
+                    + " event of queue "
+                    + name
+                    + ": too many are waiting"));
+      return true;
     }
 
     boolean remove() {
@@ -411,21 +484,45 @@ public final class RunHandle implements AutoCloseable {
     public void run() {
       long nextPoll = System.nanoTime();
       long nextReport = nextPoll + config.serviceInterval.toNanos();
+      long lastControlPoll = nextPoll;
+      boolean controlPollFailed = false;
       boolean notified = false;
       while (running.get()) {
         RuntimeException claimFailure = null;
+        RuntimeException controlFailure = null;
         RuntimeException reportFailure = null;
         lock.lock();
         try {
           if (!running.get() || producers.get(name) != this) return;
           long now = System.nanoTime();
+          // Without notifications, polling is the only way to learn that the queue was paused or
+          // resumed. With them, it's a slower fallback for those lost while not listening.
+          long controlInterval =
+              (listening(now) && !controlPollFailed
+                      ? CONTROL_POLL_INTERVAL_LISTENING
+                      : CONTROL_POLL_INTERVAL)
+                  .toNanos();
+          if (controlPollDue || now - lastControlPoll >= controlInterval) {
+            controlPollDue = false;
+            lastControlPoll = now;
+            try {
+              pollPaused();
+              controlPollFailed = false;
+            } catch (Throwable error) {
+              controlPollFailed = true;
+              controlFailure =
+                  new IllegalStateException(
+                      "Polling whether queue " + name + " is paused failed", error);
+            }
+          }
           if (draining) {
             nextPoll = nextReport;
           } else if (notified || now - nextPoll >= 0) {
             nextPoll = now + config.pollInterval.toNanos();
             try {
               int available = river.pilot().workerLimit(name, maxWorkers) - (int) activeCount();
-              if (available > 0) claim(name, available);
+              // Reading the queue's controls can take a while.
+              if (available > 0 && running.get() && !isPaused()) claim(name, available);
             } catch (Throwable error) {
               nextPoll = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100);
               claimFailure =
@@ -446,9 +543,12 @@ public final class RunHandle implements AutoCloseable {
           lock.unlock();
         }
         if (claimFailure != null) report(claimFailure);
+        if (controlFailure != null) report(controlFailure);
         if (reportFailure != null) report(reportFailure);
         long now = System.nanoTime();
-        long wait = Math.min(nextPoll - now, nextReport - now);
+        // Wake up often enough to notice when the listener stops hearing about pauses.
+        long wait =
+            Math.min(CONTROL_POLL_INTERVAL.toNanos(), Math.min(nextPoll - now, nextReport - now));
         try {
           notified =
               wake.tryAcquire(
@@ -464,6 +564,11 @@ public final class RunHandle implements AutoCloseable {
     void wake() {
       wake.release();
     }
+  }
+
+  // Listening stops as soon as the runtime does.
+  private boolean listening(long now) {
+    return running.get() && now - listenedAt < LISTENER_STALLED_AFTER.toNanos();
   }
 
   // Without notifications, polling is the only way to learn about cancellations. With them, it's a
@@ -485,12 +590,11 @@ public final class RunHandle implements AutoCloseable {
           .entrySet()
           .removeIf(entry -> now - entry.getValue() > PENDING_CANCELLATION_RETENTION.toNanos());
       // The fallback keeps its own time, so that other polls that fail can't postpone it.
-      boolean fallback = now - lastFallback >= CANCEL_POLL_INTERVAL_LISTENING.toNanos();
-      // Listening stops as soon as the runtime does. A failed poll may have been the one that
-      // catches up after listening began, so it's repeated.
+      boolean fallback = now - lastFallback >= CONTROL_POLL_INTERVAL_LISTENING.toNanos();
+      // A failed poll may have been the one that catches up after listening began, so it's
+      // repeated.
       boolean frequent =
-          (failed || !(running.get() && now - listenedAt < LISTENER_STALLED_AFTER.toNanos()))
-              && now - lastPoll >= CANCEL_POLL_INTERVAL.toNanos();
+          (failed || !listening(now)) && now - lastPoll >= CONTROL_POLL_INTERVAL.toNanos();
       if (!cancelPollDue.getAndSet(false) && !fallback && !frequent) continue;
       if (fallback) lastFallback = now;
       if (frequent) lastPoll = now;
@@ -1286,19 +1390,23 @@ public final class RunHandle implements AutoCloseable {
     return false;
   }
 
-  private void heartbeat(String queue, int maxWorkers, boolean removed) {
-    river.transaction(
+  /** Keeps the queue's row and producer current, and returns whether the queue is paused. */
+  private boolean heartbeat(String queue, int maxWorkers, boolean removed) {
+    return river.transaction(
         c -> {
+          boolean paused;
           try (var statement =
-              Sql.prepareNamed(
-                  c,
-                  Sql.query(river.database(), "QueueCreateOrSetUpdatedAt"),
-                  Sql.param("metadata", "{}"),
-                  Sql.param("name", queue),
-                  Sql.param("now", null),
-                  Sql.param("paused_at", null),
-                  Sql.param("updated_at", null))) {
-            statement.execute();
+                  Sql.prepareNamed(
+                      c,
+                      Sql.query(river.database(), "QueueCreateOrSetUpdatedAt"),
+                      Sql.param("metadata", "{}"),
+                      Sql.param("name", queue),
+                      Sql.param("now", null),
+                      Sql.param("paused_at", null),
+                      Sql.param("updated_at", null));
+              var rows = statement.executeQuery()) {
+            rows.next();
+            paused = rows.getObject("paused_at") != null;
           }
           river
               .pilot()
@@ -1312,7 +1420,23 @@ public final class RunHandle implements AutoCloseable {
                       latest.values().stream().<Job<?>>map(WorkContext::job).toList(),
                       !running.get() || removed,
                       Instant.now()));
-          return null;
+          return paused;
+        });
+  }
+
+  private boolean readPaused(String queue) {
+    return river.transaction(
+        c -> {
+          try (var statement = Sql.prepare(c, Sql.query(river.database(), "queue_get"), queue)) {
+            if (river.database().dialect() == Database.Dialect.POSTGRES)
+              statement.setQueryTimeout(10);
+            try (var rows = statement.executeQuery()) {
+              if (!rows.next())
+                throw new RiverException(
+                    RiverException.Code.NOT_FOUND, "Queue not found: " + queue);
+              return rows.getObject("paused_at") != null;
+            }
+          }
         });
   }
 
@@ -1383,7 +1507,7 @@ public final class RunHandle implements AutoCloseable {
     listeningSince = System.nanoTime();
     listenedAt = listeningSince;
     // Notifications sent before listening started, or while reconnecting, are lost.
-    cancelPollDue.set(true);
+    pollControls();
     wakeAll();
     observe("listen_ready");
   }
@@ -1438,7 +1562,10 @@ public final class RunHandle implements AutoCloseable {
                 });
         listenedAt = System.nanoTime();
         // Notifications may have expired while they couldn't be read.
-        if (failed) cancelPollDue.set(true);
+        if (failed) {
+          pollControls();
+          wakeAll();
+        }
         failed = false;
         // Release the read snapshot before a control message starts a write transaction.
         for (var message : messages) {
@@ -1468,38 +1595,38 @@ public final class RunHandle implements AutoCloseable {
     leadershipWake.release();
   }
 
+  // Asks again for what notifications may have reported while they couldn't be received.
+  private void pollControls() {
+    cancelPollDue.set(true);
+    producers.values().forEach(producer -> producer.controlPollDue = true);
+  }
+
   private void queueNotification(Protocol.QueueNotice notice) {
-    wakeQueue(notice.queue());
     String action = notice.action();
-    if (action.equals("pause") || action.equals("resume")) {
-      String queue = notice.queue();
-      for (String name : producers.keySet())
-        if (queue.equals("*") || queue.equals(name)) {
-          boolean changed =
-              action.equals("pause") ? pausedQueues.add(name) : pausedQueues.remove(name);
-          // The queue is paused or resumed in any case. Like Go, don't wait if too much is left.
-          if (changed && !queueEvents.offer(new Protocol.QueueNotice(name, action)))
-            report(
-                new RiverException(
-                    RiverException.Code.REJECTED,
-                    "Dropped the "
-                        + action
-                        + " event of queue "
-                        + name
-                        + ": too many are waiting"));
-        }
+    if (!action.equals("pause") && !action.equals("resume")) {
+      wakeQueue(notice.queue());
+      return;
     }
+    producers.forEach(
+        (name, producer) -> {
+          if (notice.queue().equals("*") || notice.queue().equals(name))
+            producer.setPaused(action.equals("pause"));
+        });
   }
 
   /** Publishes the listener's queue events in order, and the remaining ones once it has ended. */
   private void publishQueueEvents() {
     while (true) {
       try {
-        // A subscriber may leave its interruption behind. The listener's end wakes this task.
+        // A subscriber may leave its interruption behind.
         Thread.interrupted();
-        var notice = listenerEnded ? queueEvents.poll() : queueEvents.take();
-        if (notice == null) return;
-        if (notice == NO_QUEUE_EVENT) continue;
+        // Check for the last event only after everything that can add one ended.
+        boolean ended = listenerEnded && producerExecutor.isTerminated();
+        var notice = queueEvents.poll(ended ? 0 : 50, TimeUnit.MILLISECONDS);
+        if (notice == null) {
+          if (ended) return;
+          continue;
+        }
         publish(
             new Event(
                 notice.action().equals("pause") ? EventKind.QUEUE_PAUSED : EventKind.QUEUE_RESUMED,

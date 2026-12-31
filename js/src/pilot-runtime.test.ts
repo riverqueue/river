@@ -862,6 +862,9 @@ describe("pilot producer sessions", () => {
       run.updateQueue("default", { maxWorkers: 13 })
     ).rejects.toThrow("13 workers are unlucky");
     expect(run.diagnostics.queues.default?.maxWorkers).toBe(3);
+    // The metadata didn't change, so later polls don't offer it again.
+    const unchanged = driver.queueGets;
+    await waitUntil(() => driver.queueGets >= unchanged + 3);
 
     // A persisted metadata change reaches the session too, and one it
     // rejects is logged and ignored.
@@ -967,6 +970,167 @@ describe("pilot producer sessions", () => {
       [3, { retries: 4 }],
       "claim 2",
     ]);
+  });
+
+  it.each([
+    { claiming: false, when: "applied" },
+    { claiming: true, when: "waits to apply" },
+  ])(
+    "ignores metadata read before an update that $when newer metadata",
+    async ({ claiming }) => {
+      const claimGate = deferred();
+      const offered: unknown[] = [];
+      let claims = 0;
+      const { client, driver } = setup(
+        () => ({
+          async claim() {
+            claims++;
+            if (claiming) await claimGate.promise;
+            return { jobs: [] };
+          },
+          configurationChanged: ({ queue }) => {
+            offered.push(queue.metadata);
+          },
+        }),
+        { queueControlPollInterval: { milliseconds: 1 } }
+      );
+
+      const run = await client.start();
+      await waitUntil(() => claims === 1);
+      const row = driver.queues.get("default") as QueueRow;
+      const release = deferred();
+      const queueGet = driver.queueGet.bind(driver);
+      let reads = 0;
+      driver.queues.set("default", { ...row, metadata: { retries: 1 } });
+      Object.assign(driver, {
+        queueGet: async (name: string) => {
+          const read = queueGet(name);
+          if (++reads === 1) await release.promise;
+          return read;
+        },
+      });
+      await waitUntil(() => reads === 1);
+      driver.queues.set("default", { ...row, metadata: { retries: 2 } });
+      const updated = run.updateQueue("default", { maxWorkers: 3 });
+      if (claiming) await new Promise((resolve) => setImmediate(resolve));
+      else await updated;
+      release.resolve(undefined);
+      await waitUntil(() => reads >= 3);
+      claimGate.resolve(undefined);
+      await updated;
+      await run.stop();
+
+      expect(offered).toEqual([{ retries: 2 }]);
+    }
+  );
+
+  it("offers metadata that only rejected updates have read", async () => {
+    const claimGate = deferred();
+    const offered: unknown[] = [];
+    let claims = 0;
+    const { client, driver } = setup(
+      () => ({
+        async claim() {
+          claims++;
+          await claimGate.promise;
+          return { jobs: [] };
+        },
+        configurationChanged: ({ maxWorkers, queue }) => {
+          if (maxWorkers === 13) throw new ValidationError("unlucky");
+          offered.push(queue.metadata);
+        },
+      }),
+      { queueControlPollInterval: { milliseconds: 1 } }
+    );
+
+    const run = await client.start();
+    await waitUntil(() => claims === 1);
+    const row = driver.queues.get("default") as QueueRow;
+    // The control loop can't read the change before the updates do.
+    const release = deferred();
+    const queueGet = driver.queueGet.bind(driver);
+    const upsert = driver.runtimeQueueUpsert.bind(driver);
+    Object.assign(driver, {
+      queueGet: async (name: string) => {
+        await release.promise;
+        return queueGet(name);
+      },
+      // Each update reads its own copy, like from a database.
+      runtimeQueueUpsert: (...args: Parameters<typeof upsert>) => ({
+        ...upsert(...args),
+        metadata: { retries: 2 },
+      }),
+    });
+    driver.queues.set("default", { ...row, metadata: { retries: 2 } });
+    const updates = Promise.allSettled([
+      run.updateQueue("default", { maxWorkers: 13 }),
+      run.updateQueue("default", { maxWorkers: 13 }),
+    ]);
+    await new Promise((resolve) => setImmediate(resolve));
+    release.resolve(undefined);
+    await new Promise((resolve) => setImmediate(resolve));
+    claimGate.resolve(undefined);
+    expect((await updates).map(({ status }) => status)).toEqual([
+      "rejected",
+      "rejected",
+    ]);
+    await waitUntil(() => offered.length > 0);
+    const reads = driver.queueGets;
+    await waitUntil(() => driver.queueGets >= reads + 3);
+    await run.stop();
+
+    expect(offered).toEqual([{ retries: 2 }]);
+  });
+
+  it("applies metadata that changes back while an update waits to apply", async () => {
+    const claimGate = deferred();
+    const log: unknown[] = [];
+    let claims = 0;
+    const { client, driver } = setup(
+      () => ({
+        async claim() {
+          log.push(`claim ${++claims}`);
+          await claimGate.promise;
+          return { jobs: [] };
+        },
+        configurationChanged: ({ queue }) => {
+          log.push(queue.metadata);
+        },
+      }),
+      { queueControlPollInterval: { milliseconds: 1 } }
+    );
+
+    const run = await client.start();
+    await waitUntil(() => claims === 1);
+    const row = driver.queues.get("default") as QueueRow;
+    // Only the update reads the changed metadata.
+    const upsert = driver.runtimeQueueUpsert.bind(driver);
+    Object.assign(driver, {
+      runtimeQueueUpsert: (...args: Parameters<typeof upsert>) => ({
+        ...upsert(...args),
+        metadata: { retries: 2 },
+      }),
+    });
+    const updated = run.updateQueue("default", { maxWorkers: 3 });
+    await new Promise((resolve) => setImmediate(resolve));
+    const reads = driver.queueGets;
+    await waitUntil(() => driver.queueGets >= reads + 2);
+    // The next claim must not depend on another read.
+    const release = deferred();
+    const queueGet = driver.queueGet.bind(driver);
+    Object.assign(driver, {
+      queueGet: async (name: string) => {
+        await release.promise;
+        return queueGet(name);
+      },
+    });
+    claimGate.resolve(undefined);
+    await updated;
+    await waitUntil(() => claims === 2);
+    release.resolve(undefined);
+    await run.stop();
+
+    expect(log).toEqual(["claim 1", { retries: 2 }, row.metadata, "claim 2"]);
   });
 
   it("keeps reporting through a long drain, then stops reports before shutdown", async () => {

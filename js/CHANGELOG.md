@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ```
 
   Before any client, in any language, stores arguments that aren't an object, upgrade every JavaScript client that uses that database. Older versions fail those jobs. See [upgrading to 0.4.0](docs/README.md#upgrading-to-040).
+- Fetching jobs no longer checks in the database whether the queue is paused, which made fetches from queues with many available jobs slower on Postgres. Like River for Go, producers remember it, and learn of a pause or resume from its notification or by polling. A queue that's paused may therefore still start a few jobs at first. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - Calling `completeTx` again after the same attempt has already completed its job now returns the job instead of rejecting, like in River for Go. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
 - ⚠️ **Breaking:** For clients with a plugin that transforms job arguments, `@riverqueue/test` assertions like `requireInserted` now match and return the arguments the producer passed, not the stored form. [PR #1670](https://github.com/riverqueue/river/pull/1670).

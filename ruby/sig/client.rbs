@@ -66,6 +66,7 @@ module River
     private def make_insert_params: (jobArgs, InsertOpts, ?Time?) -> Driver::JobInsertParams
     private def time_now_utc: () -> Time
     private def make_unique_key_and_bitmask: (Driver::JobInsertParams, UniqueOpts) -> [String, String]
+    private def publish_queues: (Symbol, String, Array[Queue]) -> untyped
     private def run_insert_plugins: (Array[Driver::JobInsertParams]) { () -> Array[JobInsertResult] } -> Array[JobInsertResult]
     private def truncate_time: (Time, Integer | Rational) -> Time
     private def uint64_to_int64: (Integer) -> Integer

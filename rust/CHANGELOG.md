@@ -18,6 +18,7 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ### Changed
 
+- Fetching jobs no longer checks in the database whether the queue is paused. Like River for Go, producers remember it, and learn of a pause or resume from its notification or by polling. A queue that's paused may therefore still start a few jobs at first. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - `Client::insert_many` and `Client::insert_batch` now insert all of their jobs with one statement instead of one for each job, like River for Go. Large batches are inserted faster, especially when the database isn't nearby. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Renamed `PostgresReindexConfig` to `ReindexConfig` and `PostgresReindexSchedule` to `ReindexSchedule`, as they're now used for SQLite too. The former names still work, but are deprecated. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 

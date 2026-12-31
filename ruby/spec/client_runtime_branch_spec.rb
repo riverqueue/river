@@ -419,6 +419,7 @@ RSpec.describe River::ClientRuntime do
   it "can poll a queue before its persisted queue row is visible" do
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_queue| nil }
+    driver.define_singleton_method(:queue_upsert) { |_queue| nil }
     fetched = false
     driver.define_singleton_method(:job_get_available) do |**|
       fetched = true
@@ -457,6 +458,7 @@ RSpec.describe River::ClientRuntime do
     job = row
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_| nil }
+    driver.define_singleton_method(:queue_upsert) { |_| nil }
     driver.define_singleton_method(:job_get_available) do |max:, **|
       limits << max
       fetched_at << now
@@ -497,6 +499,7 @@ RSpec.describe River::ClientRuntime do
       end
       nil
     end
+    driver.define_singleton_method(:queue_upsert) { |_| nil }
     driver.define_singleton_method(:job_get_available) do |**|
       fetched_at << now
       [job]
@@ -506,6 +509,7 @@ RSpec.describe River::ClientRuntime do
     value.define_singleton_method(:launch) do |launched, _session|
       if fetched_at.length == 1
         @running[launched.id] = {queue: "branch"}
+        refresh_queues("branch") # As a pause's notification does.
       else
         @stop_requested = true
       end
@@ -522,6 +526,7 @@ RSpec.describe River::ClientRuntime do
     job = row
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_| nil }
+    driver.define_singleton_method(:queue_upsert) { |_| nil }
     driver.define_singleton_method(:job_get_available) do |**|
       fetched_at << now
       [job]
@@ -541,6 +546,7 @@ RSpec.describe River::ClientRuntime do
     job = row
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_| nil }
+    driver.define_singleton_method(:queue_upsert) { |_| nil }
     driver.define_singleton_method(:job_get_available) { |**|
       fetched += 1
       [job]
@@ -600,6 +606,7 @@ RSpec.describe River::ClientRuntime do
     value.define_singleton_method(:wait) do |duration|
       @stop_requested = true if paused_at
       paused_at = Time.now.utc
+      refresh_queues("branch") # As a pause's notification does.
       now += duration
     end
 

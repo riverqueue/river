@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Fetching jobs no longer checks in the database whether the queue is paused. Like River for Go, workers remember it, and learn of a pause or resume from its notification, or by checking every two seconds without notifications. A queue that's paused may therefore still start a few jobs at first. Clients with `pollOnly` now also publish `QUEUE_PAUSED` and `QUEUE_RESUMED` events. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - A job's timeout now starts when its handler does, like River for Go. Time spent in worker middleware and work-begin hooks no longer counts toward it. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - On Postgres, `jobs().deleteMany` now skips jobs that another transaction is changing instead of waiting for it, and skipped jobs no longer reduce the size of the deleted batch. On SQLite, it now returns the deleted jobs ordered by ID. This matches River for Go. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - `insertMany` now inserts the whole batch with one statement, like River for Go, and sends one notification per queue that received an available job. Insert hooks for all jobs of a batch now run before any of them is inserted. Arguments are encoded before middleware and hooks run, so changing a mutable argument object there no longer affects the inserted job. [PR #1657](https://github.com/riverqueue/river/pull/1657).

@@ -534,6 +534,7 @@ module River
     @queue_configs: Hash[String, QueueConfig]
     @queue_generations: Hash[String, Integer]
     @queue_paused: Hash[String, bool]
+    @queue_refreshed_at: Hash[String, Float]
     @queue_reported_at: Hash[String, Float]
     @removed_queues: Hash[String, bool]
     @running: Hash[Thread, untyped]
@@ -549,9 +550,11 @@ module River
     def healthy?: () -> bool
     def interrupt_workers: () -> untyped
     def perform_job: (Integer, ?allow_scheduled: bool) -> untyped
-    def publish_queue: (Symbol, Queue) -> untyped
+    def producing?: (String) -> bool
+    def publish_queue: (Symbol, Queue) -> bool
     def queue_add: (String, QueueConfig | Integer) -> QueueConfig
     def queue_remove: (String) -> bool
+    def refresh_queues: (?String) -> untyped
     def start: () -> self
     def started?: () -> bool
     def stop: (?cancel: bool, ?wait: bool) -> self
@@ -591,8 +594,11 @@ module River
     def periodic_jobs_changed: () -> untyped
     def producer_loop: (String, QueueConfig) -> untyped
     def publish: (Symbol, JobRow, JobTiming) -> untyped
+    def queue_refresh_at: (String) -> Float
+    def queue_refresh_interval: () -> Integer
     def queue_stopping?: (String) -> bool
     def receive_notification: (untyped, untyped) -> untyped
+    def refresh_queue: (String) -> bool
     def remove_subscription: (Subscription) -> Subscription?
     def resolve_worker: (String) -> untyped
     def running_count: (String) -> Integer

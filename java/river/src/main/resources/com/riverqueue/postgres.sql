@@ -444,9 +444,6 @@ RETURNING name,created_at,metadata,paused_at,updated_at
 --
 -- The slice of `attempted_by` uses +2 instead of +1 because Postgres array
 -- indexing starts at 1, not 0.
---
--- Java also checks that the job's queue isn't paused, so that it doesn't start jobs
--- of a paused queue.
 -- name: JobGetAvailable
 WITH locked_jobs AS (
     SELECT
@@ -458,11 +455,6 @@ WITH locked_jobs AS (
         AND queue = @queue::text
         AND (@kind::text[] IS NULL OR kind = ANY(@kind::text[]))
         AND scheduled_at <= coalesce(@now::timestamptz, now())
-        AND NOT EXISTS (
-            SELECT 1
-            FROM {schema}river_queue
-            WHERE name = @queue::text AND paused_at IS NOT NULL
-        )
     ORDER BY
         priority ASC,
         scheduled_at ASC,

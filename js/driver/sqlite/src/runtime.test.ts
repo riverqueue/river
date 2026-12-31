@@ -175,6 +175,36 @@ describe("SqliteDriver runtime", () => {
     expect(sorted(worked)).toEqual(sorted([...everyJob, ...everyJob]));
   });
 
+  test("works a paused queue's jobs only after it resumes", async () => {
+    const { driver } = await setup();
+    const definition = defineJob({ kind: "sqlite_runtime_paused" });
+    const client = new Client(driver, {
+      leaderElectionDisabled: true,
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 1,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      workers: new Workers().add(definition, () => undefined),
+    });
+    await driver.queueUpsert("default");
+    await client.queues.pause("default");
+    const { job } = await client.insert(definition, {});
+    const run = await client.start();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect((await client.jobs.get(job.id))?.state).toBe("available");
+      await client.queues.resume("default");
+      await expect
+        .poll(async () => (await client.jobs.get(job.id))?.state)
+        .toBe("completed");
+    } finally {
+      await run.stop();
+    }
+  });
+
   test("completes an exact attempt in a caller transaction", async () => {
     const { database, driver } = await setup();
     const definition = defineJob({ kind: "sqlite_runtime_complete_tx" });

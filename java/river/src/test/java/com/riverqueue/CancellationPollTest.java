@@ -628,7 +628,7 @@ class CancellationPollTest {
     assertEquals(1, errors.size(), errors::toString);
   }
 
-  private static void disconnectListener(Client client) {
+  static void disconnectListener(Client client) {
     int terminated =
         client.transaction(
             connection -> {

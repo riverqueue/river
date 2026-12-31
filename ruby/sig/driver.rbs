@@ -263,13 +263,13 @@ module River
       def notification_query: (String) -> untyped
       def runtime_notification_connection: () -> untyped
       def sqlite_insert_nonces: (Array[JobInsertParams]) -> Array[String]
-      def runtime_parse_json: (untyped) -> untyped
       def runtime_parse_time: (untyped) -> untyped
       def runtime_postgres?: () -> bool
       def runtime_query_jobs: (String, ?tolerate_decode_errors: bool) -> Array[JobRow]
       def runtime_query_rows: (String) -> untyped
       def runtime_queue_columns: () -> untyped
       def runtime_queue_from_row: (untyped) -> untyped
+      def runtime_queue_metadata: (untyped) -> untyped
       def runtime_quote: (untyped) -> String
       def runtime_raw_connection: () -> untyped
       def runtime_rescue_postgres: (untyped, untyped, untyped) -> untyped

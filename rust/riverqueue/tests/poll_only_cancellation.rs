@@ -92,6 +92,35 @@ impl Backend {
             }
         }
     }
+
+    /// Stores queue metadata that River for Go accepts, but `serde_json` may not.
+    async fn set_metadata(&self, metadata: &str) {
+        match self {
+            #[cfg(all(feature = "postgres", river_postgres_tests))]
+            Self::Postgres(schema) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE {} SET metadata = $1::text::jsonb WHERE name = 'default'",
+                    schema.table("river_queue")
+                )))
+                .bind(metadata)
+                .execute(&schema.pool)
+                .await
+                .unwrap();
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(pool, _) => {
+                sqlx::query(
+                    "UPDATE river_queue SET metadata = CASE WHEN json_valid($1) THEN jsonb($1) ELSE $1 END
+                    WHERE name = 'default'",
+                )
+                .bind(metadata)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
     /// Changes queue state without notifying, as if the listener were down.
     async fn set_paused_without_notification(&self, paused: bool) {
         match self {
@@ -327,6 +356,106 @@ async fn polls_for_lost_queue_controls(backend: Backend, poll_only: bool) {
     backend.cleanup().await;
 }
 
+/// A queue can be paused and resumed whatever metadata another client stored.
+async fn pauses_queue_with_unusual_metadata(backend: Backend) {
+    let client = Client::builder(backend.database())
+        .queue(riverqueue::QUEUE_DEFAULT, QueueConfig::new(1))
+        .without_leader_election()
+        .workers(waiting_workers(&Arc::new(Semaphore::new(0))))
+        .build()
+        .unwrap();
+    let mut events = client
+        .subscribe(&[EventKind::QueuePaused, EventKind::QueueResumed])
+        .unwrap();
+    let mut run = client.start().unwrap();
+    run.wait_ready().await.unwrap();
+
+    // `serde_json` can't represent the number.
+    let mut changes = vec![
+        (EventKind::QueuePaused, "[]"),
+        (EventKind::QueueResumed, r#"{"n":1e400}"#),
+    ];
+    // SQLite can also store text that isn't JSON.
+    #[cfg(feature = "sqlite")]
+    if matches!(backend, Backend::Sqlite(..)) {
+        changes.push((EventKind::QueuePaused, "{"));
+    }
+    for (expected, metadata) in changes {
+        backend.set_metadata(metadata).await;
+        if expected == EventKind::QueuePaused {
+            client.queues().pause("default").await.unwrap();
+        } else {
+            client.queues().resume("default").await.unwrap();
+        }
+        let event = tokio::time::timeout(TIMEOUT, events.recv())
+            .await
+            .expect("the producer should follow the queue")
+            .unwrap();
+        assert_eq!(event.kind(), expected);
+    }
+    tokio::time::timeout(TIMEOUT, run.stop_and_cancel())
+        .await
+        .expect("the client should stop")
+        .unwrap();
+    backend.cleanup().await;
+}
+
+/// A queue paused while a fetch waits for the cooldown isn't fetched from
+/// until it resumes.
+async fn pause_during_cooldown_prevents_fetch(backend: Backend) {
+    const COOLDOWN: Duration = Duration::from_secs(1);
+
+    let started = Arc::new(Semaphore::new(0));
+    let client = Client::builder(backend.database())
+        .fetch_cooldown(COOLDOWN)
+        .queue(
+            riverqueue::QUEUE_DEFAULT,
+            QueueConfig::new(2).with_fetch_poll_interval(Duration::from_mins(1)),
+        )
+        .without_leader_election()
+        .workers(waiting_workers(&started))
+        .build()
+        .unwrap();
+    client.insert(WaitArgs {}).await.unwrap();
+    let mut events = client
+        .subscribe(&[EventKind::QueuePaused, EventKind::QueueResumed])
+        .unwrap();
+    let mut run = client.start().unwrap();
+    run.wait_ready().await.unwrap();
+    tokio::time::timeout(TIMEOUT, started.acquire())
+        .await
+        .expect("the first job should start")
+        .unwrap()
+        .forget();
+
+    // This job's fetch has to wait for the cooldown.
+    client.insert(WaitArgs {}).await.unwrap();
+    client.queues().pause("default").await.unwrap();
+    let paused = tokio::time::timeout(TIMEOUT, events.recv())
+        .await
+        .expect("the queue should pause")
+        .unwrap();
+    assert_eq!(paused.kind(), EventKind::QueuePaused);
+    assert!(
+        tokio::time::timeout(COOLDOWN + Duration::from_millis(500), started.acquire())
+            .await
+            .is_err(),
+        "the paused queue's job shouldn't start"
+    );
+
+    client.queues().resume("default").await.unwrap();
+    tokio::time::timeout(TIMEOUT, started.acquire())
+        .await
+        .expect("the job should start once the queue resumes")
+        .unwrap()
+        .forget();
+    tokio::time::timeout(TIMEOUT, run.stop_and_cancel())
+        .await
+        .expect("the client should stop")
+        .unwrap();
+    backend.cleanup().await;
+}
+
 /// A client without notifications cancels its running job once it polls the
 /// cancellation another client requested, including while it's stopping and
 /// waiting for that job. So does a stopping client with notifications, which
@@ -438,9 +567,25 @@ mod postgres {
     }
 
     #[tokio::test]
+    async fn pause_during_cooldown_prevents_fetch() {
+        super::pause_during_cooldown_prevents_fetch(Backend::Postgres(
+            support::PostgresSchema::new("river_pause_cooldown").await,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
     async fn checks_for_lost_cancellations_only_after_interval() {
         super::checks_for_lost_cancellations_only_after_interval(Backend::Postgres(
             support::PostgresSchema::new("river_poll_cancel_interval").await,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pauses_queue_with_unusual_metadata() {
+        super::pauses_queue_with_unusual_metadata(Backend::Postgres(
+            support::PostgresSchema::new("river_poll_unusual_metadata").await,
         ))
         .await;
     }
@@ -478,9 +623,21 @@ mod sqlite {
     use super::*;
 
     #[tokio::test]
+    async fn pause_during_cooldown_prevents_fetch() {
+        let (pool, path) = support::sqlite_file_pool(4).await;
+        super::pause_during_cooldown_prevents_fetch(Backend::Sqlite(pool, path)).await;
+    }
+
+    #[tokio::test]
     async fn checks_for_lost_cancellations_only_after_interval() {
         let (pool, path) = support::sqlite_file_pool(4).await;
         super::checks_for_lost_cancellations_only_after_interval(Backend::Sqlite(pool, path)).await;
+    }
+
+    #[tokio::test]
+    async fn pauses_queue_with_unusual_metadata() {
+        let (pool, path) = support::sqlite_file_pool(4).await;
+        super::pauses_queue_with_unusual_metadata(Backend::Sqlite(pool, path)).await;
     }
 
     #[tokio::test]
