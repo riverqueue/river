@@ -162,4 +162,90 @@ func TestJobCompleteTx(t *testing.T) {
 			require.NoError(t, err)
 		})
 	})
+
+	// #1599 case 2: a stale attempt's JobCompleteTx must not clobber a newer
+	// running attempt, and must not panic when the fence rejects the write.
+	t.Run("StaleAttemptedAtDoesNotOverwriteNewerRunningAttempt", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, bundle := setup(ctx, t)
+
+		ctx = context.WithValue(ctx, jobexecutor.ContextKeyMetadataUpdates, map[string]any{
+			"output": map[string]any{"checkpoint": "step1", "token": "stale", "worker": "worker_0"},
+		})
+
+		job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			Metadata: []byte(`{"keep":true,"output":{"token":"tok-v1","worker":"worker_0"}}`),
+			State:    new(rivertype.JobStateRunning),
+		})
+		require.NotNil(t, job.AttemptedAt)
+
+		newerAttemptedAt := job.AttemptedAt.Add(time.Minute)
+		_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+			ID:                  job.ID,
+			AttemptedAt:         &newerAttemptedAt,
+			AttemptedAtDoUpdate: true,
+			Metadata:            []byte(`{"keep":true,"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`),
+			MetadataDoUpdate:    true,
+		})
+		require.NoError(t, err)
+
+		// The in-memory job still carries the attempt that fetched it.
+		completedJob, err := JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: job})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateRunning, completedJob.State)
+		require.JSONEq(t, `{"keep":true,"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`, string(completedJob.Metadata))
+
+		updatedJob, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateRunning, updatedJob.State)
+		require.JSONEq(t, `{"keep":true,"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`, string(updatedJob.Metadata))
+		require.WithinDuration(t, newerAttemptedAt, *updatedJob.AttemptedAt, time.Millisecond)
+	})
+
+	// A stale attempt must also leave a newer finalized row untouched and
+	// return that row. SQLite and database/sql return the same unchanged row
+	// from JobSetStateIfRunningMany; this covers the JobCompleteTx contract.
+	t.Run("StaleAttemptedAtDoesNotOverwriteNewerCompletedJob", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, bundle := setup(ctx, t)
+
+		ctx = context.WithValue(ctx, jobexecutor.ContextKeyMetadataUpdates, map[string]any{
+			"output": map[string]any{"checkpoint": "step1", "token": "stale", "worker": "worker_0"},
+		})
+
+		job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			Metadata: []byte(`{"keep":true,"output":{"token":"tok-v1","worker":"worker_0"}}`),
+			State:    new(rivertype.JobStateRunning),
+		})
+		require.NotNil(t, job.AttemptedAt)
+
+		newerAttemptedAt := job.AttemptedAt.Add(time.Minute)
+		finalizedAt := time.Now().UTC()
+		_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+			ID:                  job.ID,
+			AttemptedAt:         &newerAttemptedAt,
+			AttemptedAtDoUpdate: true,
+			FinalizedAt:         &finalizedAt,
+			FinalizedAtDoUpdate: true,
+			Metadata:            []byte(`{"keep":true,"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`),
+			MetadataDoUpdate:    true,
+			State:               rivertype.JobStateCompleted,
+			StateDoUpdate:       true,
+		})
+		require.NoError(t, err)
+
+		completedJob, err := JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: job})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateCompleted, completedJob.State)
+		require.JSONEq(t, `{"keep":true,"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`, string(completedJob.Metadata))
+		require.WithinDuration(t, newerAttemptedAt, *completedJob.AttemptedAt, time.Millisecond)
+
+		updatedJob, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateCompleted, updatedJob.State)
+		require.JSONEq(t, `{"keep":true,"output":{"token":"tok-v2","worker":"worker_1"},"river:rescue_count":1}`, string(updatedJob.Metadata))
+		require.WithinDuration(t, newerAttemptedAt, *updatedJob.AttemptedAt, time.Millisecond)
+	})
 }

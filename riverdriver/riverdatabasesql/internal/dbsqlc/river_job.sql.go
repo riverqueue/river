@@ -1484,15 +1484,17 @@ WITH job_input AS (
         unnest($1::bigint[])                     AS id,
         unnest($2::boolean[])      AS attempt_do_update,
         unnest($3::int[])                    AS attempt,
-        unnest($4::boolean[])       AS errors_do_update,
-        unnest($5::jsonb[])                   AS errors,
-        unnest($6::boolean[]) AS finalized_at_do_update,
-        unnest($7::timestamptz[])       AS finalized_at,
-        unnest($8::boolean[])      AS metadata_do_merge,
-        unnest($9::jsonb[])         AS metadata_updates,
-        unnest($10::boolean[]) AS scheduled_at_do_update,
-        unnest($11::timestamptz[])       AS scheduled_at,
-        unnest($12::text[])::/* TEMPLATE: schema */river_job_state AS state
+        unnest($4::boolean[])  AS attempted_at_do_match,
+        unnest($5::timestamptz[])       AS attempted_at,
+        unnest($6::boolean[])       AS errors_do_update,
+        unnest($7::jsonb[])                   AS errors,
+        unnest($8::boolean[]) AS finalized_at_do_update,
+        unnest($9::timestamptz[])       AS finalized_at,
+        unnest($10::boolean[])      AS metadata_do_merge,
+        unnest($11::jsonb[])         AS metadata_updates,
+        unnest($12::boolean[]) AS scheduled_at_do_update,
+        unnest($13::timestamptz[])       AS scheduled_at,
+        unnest($14::text[])::/* TEMPLATE: schema */river_job_state AS state
 ),
 updated AS (
     UPDATE /* TEMPLATE: schema */river_job
@@ -1513,7 +1515,7 @@ updated AS (
         finalized_at = CASE
             WHEN river_job.state = 'running'
                  AND (job_input.state IN ('available','retryable','scheduled') AND river_job.metadata ? 'cancel_attempted_at')
-            THEN coalesce($13::timestamptz, now())
+            THEN coalesce($15::timestamptz, now())
             WHEN river_job.state = 'running'
                  AND job_input.finalized_at_do_update
             THEN job_input.finalized_at
@@ -1542,6 +1544,11 @@ updated AS (
     FROM job_input
     WHERE river_job.id = job_input.id
       AND (river_job.state = 'running' OR job_input.metadata_do_merge)
+      -- Same-attempt metadata merges stay allowed. A stale attempt whose
+      -- attempted_at no longer matches (a newer fetch or a finalized attempt)
+      -- cannot overwrite state or metadata. Rows that miss this predicate are
+      -- still returned unchanged by the SELECT below.
+      AND (NOT job_input.attempted_at_do_match OR river_job.attempted_at = job_input.attempted_at)
     RETURNING river_job.id, river_job.args, river_job.attempt, river_job.attempted_at, river_job.attempted_by, river_job.created_at, river_job.errors, river_job.finalized_at, river_job.kind, river_job.max_attempts, river_job.metadata, river_job.priority, river_job.queue, river_job.state, river_job.scheduled_at, river_job.tags, river_job.unique_key, river_job.unique_states
 )
 SELECT river_job.id, river_job.args, river_job.attempt, river_job.attempted_at, river_job.attempted_by, river_job.created_at, river_job.errors, river_job.finalized_at, river_job.kind, river_job.max_attempts, river_job.metadata, river_job.priority, river_job.queue, river_job.state, river_job.scheduled_at, river_job.tags, river_job.unique_key, river_job.unique_states
@@ -1562,6 +1569,8 @@ type JobSetStateIfRunningManyParams struct {
 	IDs                 []int64
 	AttemptDoUpdate     []bool
 	Attempt             []int32
+	AttemptedAtDoMatch  []bool
+	AttemptedAt         []time.Time
 	ErrorsDoUpdate      []bool
 	Errors              []string
 	FinalizedAtDoUpdate []bool
@@ -1579,6 +1588,8 @@ func (q *Queries) JobSetStateIfRunningMany(ctx context.Context, db DBTX, arg *Jo
 		pq.Array(arg.IDs),
 		pq.Array(arg.AttemptDoUpdate),
 		pq.Array(arg.Attempt),
+		pq.Array(arg.AttemptedAtDoMatch),
+		pq.Array(arg.AttemptedAt),
 		pq.Array(arg.ErrorsDoUpdate),
 		pq.Array(arg.Errors),
 		pq.Array(arg.FinalizedAtDoUpdate),

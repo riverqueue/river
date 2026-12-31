@@ -59,16 +59,20 @@ func JobCompleteTx[TDriver riverdriver.Driver[TTx], TTx any, TArgs JobArgs](ctx 
 
 	execTx := driver.UnwrapExecutor(tx)
 	params := riverdriver.JobSetStateCompleted(job.ID, client.baseService.Time.Now(), nil)
+	// Fence real fetched jobs. Synthetic rows used by unit tests often have a
+	// nil AttemptedAt; leaving the fence off there preserves those tests.
 	rows, err := pilot.JobSetStateIfRunningMany(ctx, execTx, &riverdriver.JobSetStateIfRunningManyParams{
-		ID:              []int64{params.ID},
-		Attempt:         []*int{params.Attempt},
-		ErrData:         [][]byte{params.ErrData},
-		FinalizedAt:     []*time.Time{params.FinalizedAt},
-		MetadataDoMerge: []bool{hasMetadataUpdates},
-		MetadataUpdates: [][]byte{metadataUpdatesBytes},
-		ScheduledAt:     []*time.Time{params.ScheduledAt},
-		Schema:          client.config.Schema,
-		State:           []rivertype.JobState{params.State},
+		ID:                 []int64{params.ID},
+		Attempt:            []*int{params.Attempt},
+		AttemptedAt:        []*time.Time{job.AttemptedAt},
+		AttemptedAtDoMatch: []bool{job.AttemptedAt != nil},
+		ErrData:            [][]byte{params.ErrData},
+		FinalizedAt:        []*time.Time{params.FinalizedAt},
+		MetadataDoMerge:    []bool{hasMetadataUpdates},
+		MetadataUpdates:    [][]byte{metadataUpdatesBytes},
+		ScheduledAt:        []*time.Time{params.ScheduledAt},
+		Schema:             client.config.Schema,
+		State:              []rivertype.JobState{params.State},
 	})
 	if err != nil {
 		return nil, err

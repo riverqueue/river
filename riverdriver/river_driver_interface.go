@@ -615,17 +615,25 @@ type JobScheduleResult struct {
 // JobSetStateIfRunningParams are parameters to update the state of a currently
 // running job. Use one of the constructors below to ensure a correct
 // combination of parameters.
+//
+// AttemptedAtDoMatch fences the write to the attempt that fetched the job.
+// When it is true, the update is applied only if river_job.attempted_at equals
+// AttemptedAt. Callers that hold a fetched job set it when AttemptedAt is
+// non-nil. A false value keeps the historical unfenced update, including
+// synthetic rows whose AttemptedAt is nil.
 type JobSetStateIfRunningParams struct {
-	ID              int64
-	Attempt         *int
-	ErrData         []byte
-	FinalizedAt     *time.Time
-	MetadataDoMerge bool
-	MetadataUpdates []byte
-	Reason          JobSetStateReason
-	ScheduledAt     *time.Time
-	Schema          string // added by completer
-	State           rivertype.JobState
+	ID                 int64
+	Attempt            *int
+	AttemptedAt        *time.Time
+	AttemptedAtDoMatch bool
+	ErrData            []byte
+	FinalizedAt        *time.Time
+	MetadataDoMerge    bool
+	MetadataUpdates    []byte
+	Reason             JobSetStateReason
+	ScheduledAt        *time.Time
+	Schema             string // added by completer
+	State              rivertype.JobState
 }
 
 // JobSetStateReason describes why a running job's state was changed. It lets
@@ -749,17 +757,25 @@ func JobSetStateSnoozedAvailable(id int64, scheduledAt time.Time, attempt int, m
 // JobSetStateIfRunningManyParams are parameters to update the state of
 // currently running jobs. Use one of the constructors below to ensure a correct
 // combination of parameters.
+//
+// AttemptedAt and AttemptedAtDoMatch are parallel to ID. A true
+// AttemptedAtDoMatch entry fences that row to AttemptedAt, so a stale attempt
+// cannot overwrite a newer running attempt or merge metadata into a finalized
+// row whose attempted_at has moved on. A false entry preserves the unfenced
+// update.
 type JobSetStateIfRunningManyParams struct {
-	ID              []int64
-	Attempt         []*int
-	ErrData         [][]byte
-	FinalizedAt     []*time.Time
-	MetadataDoMerge []bool
-	MetadataUpdates [][]byte
-	Now             *time.Time
-	ScheduledAt     []*time.Time
-	Schema          string
-	State           []rivertype.JobState
+	ID                 []int64
+	Attempt            []*int
+	AttemptedAt        []*time.Time
+	AttemptedAtDoMatch []bool
+	ErrData            [][]byte
+	FinalizedAt        []*time.Time
+	MetadataDoMerge    []bool
+	MetadataUpdates    [][]byte
+	Now                *time.Time
+	ScheduledAt        []*time.Time
+	Schema             string
+	State              []rivertype.JobState
 }
 
 type JobUpdateParams struct {
