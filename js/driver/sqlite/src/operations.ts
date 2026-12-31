@@ -139,8 +139,6 @@ export function claimJobs(
 ): JobClaimResult {
   validateName(params.attemptedBy, "attemptedBy");
   for (const kind of params.kinds) validateName(kind, "kinds");
-  const claimedAt = Temporal.Now.instant();
-  const now = sqliteTimestamp(claimedAt);
   const jobs: SqliteJobRow[] = [];
   const decodeErrors = new Map<bigint, Error>();
   const queueNames = new Set<string>();
@@ -153,11 +151,9 @@ export function claimJobs(
     const limit = validateSmallInteger(queue.limit, "queues.limit", 0, 10_000);
     if (limit === 0) continue;
     const values: (number | string)[] = [
-      now,
       MAX_ATTEMPTED_BY - 1,
       params.attemptedBy,
       queue.name,
-      now,
     ];
     let kindFilter = "";
     if (params.kinds.length > 0) {
@@ -171,14 +167,14 @@ export function claimJobs(
       UPDATE river_job
       SET
         attempt = attempt + 1,
-        attempted_at = ?,
+        attempted_at = datetime('now', 'subsec'),
         attempted_by = ${ATTEMPTED_BY_APPEND_SQL},
         state = 'running'
       WHERE id IN (
         SELECT river_job.id
         FROM river_job
         WHERE queue = ?
-          AND scheduled_at <= ?
+          AND scheduled_at <= datetime('now', 'subsec')
           AND state = 'available'
           ${kindFilter}
           AND NOT EXISTS (
@@ -750,17 +746,18 @@ export function scheduleJobs(
 ): readonly SqliteScheduleResult[] {
   const limit = validateSmallInteger(params.limit ?? 1_000, "limit", 0, 10_000);
   if (limit === 0) return [];
-  const now = params.now ?? Temporal.Now.instant();
-  const scheduledAtHorizon = params.scheduledAtHorizon ?? now;
+  const now = sqliteTimestampOrNull(params.now);
+  const scheduledAtHorizon =
+    sqliteTimestampOrNull(params.scheduledAtHorizon) ?? now;
   const candidates = resultStatement(
     database,
     // Only the columns scheduling needs, so a job with a JSON column that
     // isn't valid JSON can't fail the scheduler, as in Go.
     `SELECT id, unique_key FROM river_job
-     WHERE state IN ('retryable', 'scheduled') AND scheduled_at <= ?
+     WHERE state IN ('retryable', 'scheduled') AND scheduled_at <= coalesce(?, datetime('now', 'subsec'))
      ORDER BY priority ASC, scheduled_at ASC, id ASC LIMIT ?`
   )
-    .all(sqliteTimestamp(scheduledAtHorizon), limit)
+    .all(scheduledAtHorizon, limit)
     .map((raw) => ({
       id: validateInt64(raw.id as bigint, "id"),
       uniqueKey: nullableBytes(raw.unique_key, "unique_key"),
@@ -802,11 +799,11 @@ export function scheduleJobs(
                  json('{"unique_key_conflict":"scheduler_discarded"}')
                )
                ELSE metadata END,
-             finalized_at = ?, state = 'discarded',
+             finalized_at = coalesce(?, datetime('now', 'subsec')), state = 'discarded',
              unique_states = unique_states & ~(1 << 3)
            WHERE id = ? AND state IN ('retryable', 'scheduled')
            RETURNING ${JOB_COLUMNS}`
-        ).get(sqliteTimestamp(now), candidate.id)
+        ).get(now, candidate.id)
       : resultStatement(
           database,
           `UPDATE river_job SET state = 'available'
@@ -825,28 +822,34 @@ export function scheduleJobs(
   return results;
 }
 
+/** A number of milliseconds as a SQLite date modifier. */
+function ttlModifier(ttlMs: number): string {
+  return `${(ttlMs / 1_000).toFixed(3)} seconds`;
+}
+
 /** Attempt to acquire the portable singleton leader after expiring old terms. */
 export function leaderAttemptElect(
   database: DatabaseSync,
-  params: { leaderId: string; now?: Temporal.Instant; ttlMs: number }
+  params: { leaderId: string; now?: Temporal.Instant | null; ttlMs: number }
 ): SqliteLeader | null {
   validateName(params.leaderId, "leaderId");
   const ttlMs = validateSmallInteger(params.ttlMs, "ttlMs", 1, 2_147_483_647);
-  const now = params.now ?? Temporal.Now.instant();
+  const now = sqliteTimestampOrNull(params.now);
   resultStatement(
     database,
-    "DELETE FROM river_leader WHERE expires_at < ?"
-  ).run(sqliteTimestamp(now));
+    `DELETE FROM river_leader
+     WHERE expires_at < coalesce(?, datetime('now', 'subsec'))`
+  ).run(now);
   const raw = resultStatement(
     database,
     `INSERT INTO river_leader (leader_id, elected_at, expires_at)
-     VALUES (?, ?, ?) ON CONFLICT (name) DO NOTHING
+     VALUES (
+       ?,
+       coalesce(?, datetime('now', 'subsec')),
+       datetime(coalesce(?, datetime('now', 'subsec')), 'subsec', ?)
+     ) ON CONFLICT (name) DO NOTHING
      RETURNING elected_at, expires_at, leader_id`
-  ).get(
-    params.leaderId,
-    sqliteTimestamp(now),
-    sqliteTimestamp(now.add({ milliseconds: ttlMs }))
-  );
+  ).get(params.leaderId, now, now, ttlModifier(ttlMs));
   return raw === undefined ? null : decodeLeader(raw);
 }
 
@@ -854,23 +857,24 @@ export function leaderAttemptElect(
 export function leaderAttemptReelect(
   database: DatabaseSync,
   leader: SqliteLeader,
-  params: { now?: Temporal.Instant; ttlMs: number }
+  params: { now?: Temporal.Instant | null; ttlMs: number }
 ): SqliteLeader | null {
   validateName(leader.leaderId, "leaderId");
   const ttlMs = validateSmallInteger(params.ttlMs, "ttlMs", 1, 2_147_483_647);
-  const now = params.now ?? Temporal.Now.instant();
+  const now = sqliteTimestampOrNull(params.now);
   const raw = resultStatement(
     database,
     // Compare terms as instants, like Go, so equal times written in another
     // engine's text format (for example without milliseconds) still match.
-    `UPDATE river_leader SET expires_at = ?
+    `UPDATE river_leader SET expires_at = datetime(coalesce(?, datetime('now', 'subsec')), 'subsec', ?)
      WHERE unixepoch(elected_at, 'subsec') = unixepoch(?, 'subsec')
-       AND expires_at >= ? AND leader_id = ?
+       AND expires_at >= coalesce(?, datetime('now', 'subsec')) AND leader_id = ?
      RETURNING elected_at, expires_at, leader_id`
   ).get(
-    sqliteTimestamp(now.add({ milliseconds: ttlMs })),
+    now,
+    ttlModifier(ttlMs),
     sqliteTimestamp(leader.electedAt),
-    sqliteTimestamp(now),
+    now,
     leader.leaderId
   );
   return raw === undefined ? null : decodeLeader(raw);

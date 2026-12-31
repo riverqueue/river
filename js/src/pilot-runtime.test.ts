@@ -69,10 +69,11 @@ class FakeDriver implements RuntimeDriver<Transaction> {
 
   maintenanceLeaderAcquire(
     leaderId: string,
-    now: Temporal.Instant,
+    requestedNow: Temporal.Instant | null,
     ttlMs: number,
     held: { readonly electedAt: Temporal.Instant } | null
   ) {
+    const now = requestedNow ?? Temporal.Now.instant();
     if (this.leader === null) this.leader = { electedAt: now, leaderId };
     if (this.leader.leaderId !== leaderId) return null;
     if (held !== null && !held.electedAt.equals(this.leader.electedAt)) {

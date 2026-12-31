@@ -61,7 +61,7 @@ impl Backend for SqliteBackend<'_> {
     }
 
     async fn job_cancel(&mut self, id: i64) -> Result<Option<JobRow>, Error> {
-        let updated = sqlite::cancel(self.connection, id, Timestamp::now())
+        let updated = sqlite::cancel(self.connection, id, None)
             .await
             .map_err(database_error)?;
         let Some(row) = updated else {
@@ -183,7 +183,7 @@ impl Backend for SqliteBackend<'_> {
                 kinds: None,
                 limit: 1,
                 max_attempted_by,
-                now: Timestamp::now(),
+                now: None,
                 queue: "",
             },
             &[id],
@@ -207,7 +207,7 @@ impl Backend for SqliteBackend<'_> {
     }
 
     async fn job_retry(&mut self, id: i64) -> Result<Option<JobRow>, Error> {
-        let updated = sqlite::retry(self.connection, id, Timestamp::now())
+        let updated = sqlite::retry(self.connection, id, None)
             .await
             .map_err(database_error)?;
         let Some(row) = updated else {
@@ -252,18 +252,17 @@ impl Backend for SqliteBackend<'_> {
     }
 
     async fn queue_set_paused(&mut self, name: &str, paused: bool) -> Result<u64, Error> {
-        let now = Timestamp::now();
         let updated = if paused {
-            sqlite::queue_pause(self.connection, name, now).await
+            sqlite::queue_pause(self.connection, name, None).await
         } else {
-            sqlite::queue_resume(self.connection, name, now).await
+            sqlite::queue_resume(self.connection, name, None).await
         }
         .map_err(database_error)?;
         Ok(u64::try_from(updated.len()).unwrap_or(u64::MAX))
     }
 
     async fn queue_touch(&mut self, name: &str) -> Result<Queue, Error> {
-        sqlite::queue_upsert(self.connection, name, &Map::new(), None, Timestamp::now())
+        sqlite::queue_upsert(self.connection, name, &Map::new(), None, None)
             .await
             .map_err(database_error)
     }
@@ -273,7 +272,7 @@ impl Backend for SqliteBackend<'_> {
         name: &str,
         metadata: Option<&Map<String, Value>>,
     ) -> Result<Option<Queue>, Error> {
-        sqlite::queue_update(self.connection, name, metadata, Timestamp::now())
+        sqlite::queue_update(self.connection, name, metadata, None)
             .await
             .map_err(database_error)
     }

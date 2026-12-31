@@ -172,7 +172,7 @@ module River::Driver
         metadata: ::Sequel.pg_jsonb(metadata),
         priority: insert_params.priority,
         queue: insert_params.queue,
-        scheduled_at: insert_params.scheduled_at,
+        scheduled_at: insert_params.scheduled_at || ::Sequel.function(:now),
         state: insert_params.state,
         tags: ::Sequel.pg_array(insert_params.tags || [], :text),
         unique_key: insert_params.unique_key ? ::Sequel.blob(insert_params.unique_key) : nil,

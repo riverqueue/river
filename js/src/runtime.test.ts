@@ -1730,9 +1730,10 @@ describe("Client runtime", () => {
       },
       maintenanceLeaderAcquire: (
         leaderId: string,
-        now: Temporal.Instant,
+        requestedNow: Temporal.Instant | null,
         ttlMs: number
       ): RuntimeLeader => {
+        const now = requestedNow ?? Temporal.Now.instant();
         electedAt ??= now;
         return {
           electedAt,
@@ -2444,9 +2445,10 @@ describe("Client runtime", () => {
       },
       maintenanceLeaderAcquire: (
         leaderId: string,
-        acquiredAt: Temporal.Instant,
+        now: Temporal.Instant | null,
         ttlMs: number
       ): RuntimeLeader => {
+        const acquiredAt = now ?? Temporal.Now.instant();
         electedAt ??= acquiredAt;
         return {
           electedAt,

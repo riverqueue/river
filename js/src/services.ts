@@ -440,7 +440,7 @@ export class RuntimeServices {
       // abandons an election that has started.
       const leader = await this.#driver.maintenanceLeaderAcquire?.(
         this.#clientId,
-        now,
+        null,
         ttlMs,
         this.#leader,
         { signal }

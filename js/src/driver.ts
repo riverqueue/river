@@ -598,10 +598,13 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
    * persisted row still has its `elected_at`, and an unexpired row is never
    * adopted, even one with this client's `leaderId`: another process using
    * the same client ID must lose its term before a fresh one is elected.
+   *
+   * Lease times come from the database's clock, which every client shares. A
+   * driver may accept `now` in its place for tests; the runtime passes null.
    */
   maintenanceLeaderAcquire?(
     leaderId: string,
-    now: Temporal.Instant,
+    now: Temporal.Instant | null,
     ttlMs: number,
     held: RuntimeLeader | null,
     options?: RuntimeWaitOptions

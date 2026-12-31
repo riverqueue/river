@@ -753,7 +753,7 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
    */
   maintenanceLeaderAcquire(
     leaderId: string,
-    _now: Temporal.Instant,
+    _now: Temporal.Instant | null,
     ttlMs: number,
     held: RuntimeLeader | null,
     options?: RuntimeWaitOptions

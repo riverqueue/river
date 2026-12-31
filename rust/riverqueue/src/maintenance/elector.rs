@@ -448,11 +448,10 @@ impl LeaderStore for DatabaseLeaderStore {
             #[cfg(feature = "sqlite")]
             DatabasePool::Sqlite(pool) => {
                 let mut transaction = crate::database::begin_sqlite_write(pool).await?;
-                let now = Timestamp::now();
-                sqlite::leader_delete_expired(&mut transaction, now)
+                sqlite::leader_delete_expired(&mut transaction, None)
                     .await
                     .map_err(sqlite_error)?;
-                let leader = sqlite::leader_elect(&mut transaction, &self.inner.id, now, ttl)
+                let leader = sqlite::leader_elect(&mut transaction, &self.inner.id, None, ttl)
                     .await
                     .map_err(sqlite_error)?;
                 transaction.commit().await?;
@@ -492,15 +491,10 @@ impl LeaderStore for DatabaseLeaderStore {
             #[cfg(feature = "sqlite")]
             DatabasePool::Sqlite(pool) => {
                 let mut transaction = crate::database::begin_sqlite_write(pool).await?;
-                let leader = sqlite::leader_reelect(
-                    &mut transaction,
-                    &self.inner.id,
-                    elected_at,
-                    Timestamp::now(),
-                    ttl,
-                )
-                .await
-                .map_err(sqlite_error)?;
+                let leader =
+                    sqlite::leader_reelect(&mut transaction, &self.inner.id, elected_at, None, ttl)
+                        .await
+                        .map_err(sqlite_error)?;
                 transaction.commit().await?;
                 Ok(leader.map(|leader| leader.elected_at))
             }

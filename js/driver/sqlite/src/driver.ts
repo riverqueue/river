@@ -599,7 +599,8 @@ export class SqliteRuntime implements RuntimeDriver<
     options: SqliteOperationOptions & { now?: Temporal.Instant } = {}
   ): Promise<SqliteCancelResult> {
     validateInt64(id, "id");
-    const now = options.now ?? Temporal.Now.instant();
+    // Like River for Go, only the metadata has the client's time.
+    const attemptedAt = options.now ?? Temporal.Now.instant();
     return this.#write("cancel", options, (database) => {
       const raw = resultStatement(
         database,
@@ -607,14 +608,17 @@ export class SqliteRuntime implements RuntimeDriver<
         UPDATE river_job
         SET
           state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
-          finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE ? END,
+          finalized_at = CASE
+            WHEN state = 'running' THEN finalized_at
+            ELSE coalesce(?, datetime('now', 'subsec'))
+          END,
           metadata = jsonb_set(metadata, '$.cancel_attempted_at', ?)
         WHERE id = ?
           AND state NOT IN ('cancelled', 'completed', 'discarded')
           AND finalized_at IS NULL
         RETURNING ${JOB_COLUMNS}
         `
-      ).get(sqliteTimestamp(now), now.toString(), id);
+      ).get(sqliteTimestampOrNull(options.now), attemptedAt.toString(), id);
       const updated = raw === undefined ? null : decodeJobRowPartial(raw).job;
       const job = updated ?? getJob(database, id, { partial: true });
       if (job === null) return { status: "not_found" };
@@ -1077,7 +1081,6 @@ export class SqliteRuntime implements RuntimeDriver<
     options: InsertDriverOptions<DatabaseSync | SqliteRiverScope> = {}
   ): Promise<QueueRow | null> {
     validateLookupName(name, "name");
-    const now = Temporal.Now.instant();
     const update = queueMetadataUpdate(name, params);
     return this.#write("queue_update", options, (database) => {
       const raw = resultStatement(
@@ -1085,16 +1088,11 @@ export class SqliteRuntime implements RuntimeDriver<
         `
         UPDATE river_queue
         SET metadata = CASE WHEN ? THEN jsonb(?) ELSE metadata END,
-            updated_at = ?
+            updated_at = datetime('now', 'subsec')
         WHERE name = ?
         RETURNING ${QUEUE_COLUMNS}
         `
-      ).get(
-        update === undefined ? 0 : 1,
-        update?.text ?? "{}",
-        sqliteTimestamp(now),
-        name
-      );
+      ).get(update === undefined ? 0 : 1, update?.text ?? "{}", name);
       if (raw === undefined) return null;
       const queue = decodeQueueRow(raw);
       if (update !== undefined) {
@@ -1255,7 +1253,7 @@ export class SqliteRuntime implements RuntimeDriver<
   /** @internal */
   async maintenanceLeaderAcquire(
     leaderId: string,
-    now: Temporal.Instant,
+    now: Temporal.Instant | null,
     ttlMs: number,
     held: RuntimeLeader | null
   ): Promise<RuntimeLeader | null> {
@@ -1442,9 +1440,8 @@ export class SqliteRuntime implements RuntimeDriver<
     options: SqliteOperationOptions & { now?: Temporal.Instant } = {}
   ): Promise<SqliteRetryResult> {
     validateInt64(id, "id");
-    const now = options.now ?? Temporal.Now.instant();
     return this.#write("retry", options, (database) => {
-      const timestamp = sqliteTimestamp(now);
+      const timestamp = sqliteTimestampOrNull(options.now);
       // Removes cancel_attempted_at because a cancellation requested during an
       // earlier attempt must not cancel the next one.
       const raw = resultStatement(
@@ -1459,10 +1456,10 @@ export class SqliteRuntime implements RuntimeDriver<
           END,
           finalized_at = NULL,
           metadata = jsonb_remove(metadata, '$.cancel_attempted_at'),
-          scheduled_at = ?
+          scheduled_at = coalesce(?, datetime('now', 'subsec'))
         WHERE id = ?
           AND state != 'running'
-          AND (state != 'available' OR scheduled_at > ?)
+          AND (state != 'available' OR scheduled_at > coalesce(?, datetime('now', 'subsec')))
         RETURNING ${JOB_COLUMNS}
         `
       ).get(timestamp, id, timestamp);
@@ -2065,12 +2062,13 @@ export class SqliteRuntime implements RuntimeDriver<
     options: SqliteOperationOptions & { now?: Temporal.Instant }
   ): Promise<readonly SqliteQueueRow[]> {
     validateLookupName(name, "name");
-    const now = options.now ?? Temporal.Now.instant();
     return this.#write(
       paused ? "queue_pause" : "queue_resume",
       options,
       (database) => {
-        const pausedSql = paused ? "coalesce(paused_at, ?)" : "NULL";
+        const pausedSql = paused
+          ? "coalesce(paused_at, ?, datetime('now', 'subsec'))"
+          : "NULL";
         const changedSql = paused
           ? "paused_at IS NULL"
           : "paused_at IS NOT NULL";
@@ -2080,12 +2078,15 @@ export class SqliteRuntime implements RuntimeDriver<
         UPDATE river_queue
         SET
           paused_at = ${pausedSql},
-          updated_at = CASE WHEN ${changedSql} THEN ? ELSE updated_at END
+          updated_at = CASE
+            WHEN ${changedSql} THEN coalesce(?, datetime('now', 'subsec'))
+            ELSE updated_at
+          END
         WHERE (? = '*' OR name = ?) AND ${changedSql}
         RETURNING ${QUEUE_COLUMNS}
         `
         );
-        const timestamp = sqliteTimestamp(now);
+        const timestamp = sqliteTimestampOrNull(options.now);
         const rows = paused
           ? statement.all(timestamp, timestamp, name, name)
           : statement.all(timestamp, name, name);
@@ -2404,12 +2405,15 @@ export class SqliteRuntime implements RuntimeDriver<
 
 /** Whether `leader`'s exact term still holds an unexpired lease. */
 function holdsLeaderTerm(database: DatabaseSync, leader: RuntimeLeader) {
-  const current = leaderGet(database);
   return (
-    current !== null &&
-    current.leaderId === leader.leaderId &&
-    current.electedAt.equals(leader.electedAt) &&
-    Temporal.Instant.compare(current.expiresAt, Temporal.Now.instant()) >= 0
+    resultStatement(
+      database,
+      `SELECT EXISTS (
+        SELECT 1 FROM river_leader
+        WHERE unixepoch(elected_at, 'subsec') = unixepoch(?, 'subsec')
+          AND expires_at >= datetime('now', 'subsec') AND leader_id = ?
+      ) AS held`
+    ).get(sqliteTimestamp(leader.electedAt), leader.leaderId)?.held === 1n
   );
 }
 

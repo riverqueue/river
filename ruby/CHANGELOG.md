@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Client#job_update(id, attempted_at: nil)` now leaves the claim time of a running job in place. Clearing it would keep the job's result from being stored, and the job from being rescued.
 
   If you maintain your own driver and it overrides `job_delete_if_running` or `job_set_state_if_running`, both must now accept an optional `expected_job:` keyword.
+- Fixed clients whose clocks disagree treating each other's leases and jobs as expired, not yet due, or due early. Leader election, fetching, and queue changes now use the database's clock on Postgres and SQLite, like River for Go. [PR #1673](https://github.com/riverqueue/river/pull/1673).
+
+  A client whose clock was about 30 seconds or more ahead could take over from a leader that was still running, so that two clients ran maintenance at once. It also inserted jobs that other clients didn't see as due until their own clocks caught up. Jobs inserted without `scheduled_at` now get the database's time.
 - Fixed `by_args: true` raising `ArgumentError` for arguments that don't encode to a JSON object, such as an array or string. They're now hashed whole, matching River for Go. Unique keys for object arguments are unchanged. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 - Fixed a duplicate unique job blocking the job scheduler, so that scheduled and retryable jobs stopped running. [PR #1654](https://github.com/riverqueue/river/pull/1654).
 

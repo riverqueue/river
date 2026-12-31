@@ -33,10 +33,11 @@ function serviceDriver(shared: SharedLeadership): RuntimeDriver {
     // only when no unexpired term exists, whoever holds it.
     maintenanceLeaderAcquire: (
       candidate: string,
-      now: Temporal.Instant,
+      requestedNow: Temporal.Instant | null,
       ttlMs: number,
       held: RuntimeLeader | null
     ) => {
+      const now = requestedNow ?? Temporal.Now.instant();
       const current = shared.leader;
       const live =
         current !== null &&
