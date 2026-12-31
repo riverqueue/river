@@ -212,9 +212,13 @@ type producer struct {
 	baseservice.BaseService
 	startstop.BaseStartStop
 
-	// Jobs which are currently being worked. The polling goroutine snapshots
-	// them and cancels the snapshotted executors it finds cancellation
-	// requests for; otherwise only the main goroutine accesses executors.
+	// The latest attempt of each job which is currently being worked, for finding
+	// the one that a cancellation is meant for. The polling goroutine snapshots
+	// them and cancels the snapshotted executors it finds cancellation requests
+	// for; otherwise only the main goroutine accesses executors.
+	//
+	// An earlier attempt of the same job may still be running, like one that
+	// ignored its timeout until the job was rescued and started again.
 	activeJobsMu sync.Mutex
 	activeJobs   map[int64]*jobexecutor.JobExecutor
 
@@ -239,14 +243,20 @@ type producer struct {
 	// cancellations may have missed them. Reset by the polling goroutine.
 	cancelPollMissedJobs atomic.Bool
 
+	// Every executor that hasn't finished and its job's ID, including those of
+	// earlier attempts and stuck ones which gave up their slots. The ID is kept
+	// because hooks and workers can change the executor's job row. Only accessed
+	// from the main goroutine.
+	executors map[*jobexecutor.JobExecutor]int64
+
 	// Set to true when the producer thinks it should trigger another fetch as
 	// soon as slots are available. This is written and read by the main
 	// goroutine.
 	fetchWhenSlotsAreAvailable bool
 
-	// Receives completed jobs from workers. Written by completed workers, only
-	// read from main goroutine.
-	jobResultCh chan *rivertype.JobRow
+	// Receives the executors of completed jobs from workers. Written by completed
+	// workers, only read from main goroutine.
+	jobResultCh chan *jobexecutor.JobExecutor
 
 	jobTimeout time.Duration
 
@@ -285,7 +295,8 @@ func newProducer(archetype *baseservice.Archetype, exec riverdriver.Executor, pi
 		config:         config.mustValidate(),
 		exec:           exec,
 		errorHandler:   errorHandler,
-		jobResultCh:    make(chan *rivertype.JobRow, config.MaxWorkers),
+		executors:      make(map[*jobexecutor.JobExecutor]int64),
+		jobResultCh:    make(chan *jobexecutor.JobExecutor, config.MaxWorkers),
 		jobTimeout:     config.JobTimeout,
 		pilot:          pilot,
 		queueControlCh: make(chan *controlEventPayload, 100),
@@ -510,8 +521,34 @@ func (p *producer) TriggerJobFetch() {
 // listeners to wake a producer immediately after a queue control event was
 // known to be performed so the producer doesn't have to wait on polling.
 func (p *producer) TriggerQueueControlEvent(controlEvent *controlEventPayload) {
-	p.queueControlCh <- controlEvent
+	if controlEvent.Action == controlActionCancel {
+		// Like cancellations from a listener, so that they're also handled
+		// during a fetch and while shutting down.
+		p.cancelCh <- controlEvent.JobID
+	} else {
+		p.queueControlCh <- controlEvent
+	}
 	p.testSignals.QueueControlEventTriggered.Signal(controlEvent)
+}
+
+// tryTriggerQueueControlEvent is like TriggerQueueControlEvent, but returns
+// false instead of blocking if the event's buffer is full.
+func (p *producer) tryTriggerQueueControlEvent(controlEvent *controlEventPayload) bool {
+	if controlEvent.Action == controlActionCancel {
+		select {
+		case p.cancelCh <- controlEvent.JobID:
+			return true
+		default:
+			return false
+		}
+	}
+
+	select {
+	case p.queueControlCh <- controlEvent:
+		return true
+	default:
+		return false
+	}
 }
 
 type controlAction string
@@ -588,7 +625,7 @@ func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
 	for {
 		// Apply controls buffered during startup before the first fetch. A
 		// ready limiter could otherwise win the select ahead of a pause.
-		if fetchC == nil && len(p.queueControlCh) == 0 {
+		if fetchC == nil && len(p.cancelCh) == 0 && len(p.queueControlCh) == 0 {
 			fetchC = p.fetchLimiter.C()
 			p.fetchLimiter.Call()
 		}
@@ -599,10 +636,7 @@ func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
 		case msg := <-p.queueControlCh:
 			switch msg.Action {
 			case controlActionCancel:
-				// This path is only expected to take effect in poll-only mode, and
-				// only works for the case of a single process. Multi-process setups
-				// will have to wait for the next poll event for a cancel to take effect.
-				p.maybeCancelJob(workCtx, msg.JobID)
+				// Cancellations are sent to cancelCh instead.
 			case controlActionMetadataChanged:
 				if msg.fromPoll && metadataEqual(p.queueMetadata, msg.Metadata) {
 					continue
@@ -652,8 +686,8 @@ func (p *producer) fetchAndRunLoop(fetchCtx, workCtx context.Context) {
 			if fetchCtx.Err() != nil {
 				return
 			}
-		case result := <-p.jobResultCh:
-			p.removeActiveJob(result)
+		case executor := <-p.jobResultCh:
+			p.removeActiveJob(executor)
 			if p.fetchWhenSlotsAreAvailable {
 				// If we missed a fetch because all worker slots were full, or if we
 				// fetched the maximum number of jobs on the last attempt, get a little
@@ -713,8 +747,8 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 		}
 	}
 
-	// A fetched job may not have an executor yet. Keep unmatched cancellations
-	// only for this fetch so unrelated IDs cannot affect later fetches.
+	// A fetched job may not have an executor yet. Keep cancellations only for
+	// this fetch so unrelated IDs cannot affect later fetches.
 	pendingCancelJobs := make(map[int64]struct{})
 	listeningSession := p.listeningSession()
 	go p.dispatchWork(workCtx, limit, fetchResultCh)
@@ -745,12 +779,13 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 				}
 			}
 			return
-		case result := <-p.jobResultCh:
-			p.removeActiveJob(result)
+		case executor := <-p.jobResultCh:
+			p.removeActiveJob(executor)
 		case jobID := <-p.cancelCh:
-			if !p.maybeCancelJob(workCtx, jobID) {
-				pendingCancelJobs[jobID] = struct{}{}
-			}
+			// Keep it even if it reached an executor. This fetch may already have
+			// claimed the job again, and then it's meant for the new attempt.
+			p.maybeCancelJob(workCtx, jobID)
+			pendingCancelJobs[jobID] = struct{}{}
 			p.testSignals.CancelHandledDuringFetch.Signal(jobID)
 		}
 	}
@@ -761,19 +796,12 @@ func (p *producer) executorShutdownLoop(ctx context.Context) {
 
 	// No more jobs will be fetched or executed. However, we must wait for all
 	// in-progress jobs to complete.
-	for {
-		p.activeJobsMu.Lock()
-		numActiveJobs := len(p.activeJobs)
-		p.activeJobsMu.Unlock()
-		if numActiveJobs == 0 {
-			return
-		}
-
+	for len(p.executors) > 0 {
 		select {
 		case jobID := <-p.cancelCh:
 			p.maybeCancelJob(ctx, jobID)
-		case result := <-p.jobResultCh:
-			p.removeActiveJob(result)
+		case executor := <-p.jobResultCh:
+			p.removeActiveJob(executor)
 		}
 	}
 }
@@ -829,22 +857,26 @@ func (p *producer) finalizeShutdown(ctx context.Context) {
 }
 
 func (p *producer) addActiveJob(id int64, executor *jobexecutor.JobExecutor) {
+	p.executors[executor] = id
 	p.numJobsActive.Add(1)
 	p.activeJobsMu.Lock()
 	p.activeJobs[id] = executor
 	p.activeJobsMu.Unlock()
 }
 
-func (p *producer) removeActiveJob(job *rivertype.JobRow) {
+func (p *producer) removeActiveJob(executor *jobexecutor.JobExecutor) {
+	id := p.executors[executor]
+	delete(p.executors, executor)
 	p.activeJobsMu.Lock()
-	executor := p.activeJobs[job.ID]
-	delete(p.activeJobs, job.ID)
+	if p.activeJobs[id] == executor { // a later attempt may have replaced it
+		delete(p.activeJobs, id)
+	}
 	p.activeJobsMu.Unlock()
-	if executor == nil || executor.TryCloseSlot() {
+	if executor.TryCloseSlot() {
 		p.numJobsActive.Add(-1)
 	}
 	p.numJobsRan.Add(1)
-	p.state.JobFinish(job)
+	p.state.JobFinish(executor.JobRow)
 }
 
 func (p *producer) handleWorkerStuck(ctx context.Context, executor *jobexecutor.JobExecutor, job *rivertype.JobRow) {
@@ -876,15 +908,14 @@ func (p *producer) handleWorkerUnstuck() {
 	p.config.JobStuckCount.Add(-1)
 }
 
-func (p *producer) maybeCancelJob(ctx context.Context, id int64) bool {
+func (p *producer) maybeCancelJob(ctx context.Context, id int64) {
 	p.activeJobsMu.Lock()
 	executor, ok := p.activeJobs[id]
 	p.activeJobsMu.Unlock()
 	if !ok {
-		return false
+		return
 	}
 	executor.Cancel(ctx)
-	return true
 }
 
 func (p *producer) metricEmitHooksFromLookup() []rivertype.HookMetricEmit {
@@ -1046,7 +1077,7 @@ func (p *producer) startNewExecutors(workCtx context.Context, jobs []*rivertype.
 				Stuck   func(ctx context.Context, jobRow *rivertype.JobRow)
 				Unstuck func()
 			}{
-				JobDone: p.handleWorkerDone,
+				JobDone: func(_ *rivertype.JobRow) { p.handleWorkerDone(executor) },
 				Stuck:   func(ctx context.Context, jobRow *rivertype.JobRow) { p.handleWorkerStuck(ctx, executor, jobRow) },
 				Unstuck: p.handleWorkerUnstuck,
 			},
@@ -1081,8 +1112,8 @@ func (p *producer) maxJobsToFetch() int {
 	return p.config.MaxWorkers - int(p.numJobsActive.Load())
 }
 
-func (p *producer) handleWorkerDone(job *rivertype.JobRow) {
-	p.jobResultCh <- job
+func (p *producer) handleWorkerDone(executor *jobexecutor.JobExecutor) {
+	p.jobResultCh <- executor
 }
 
 // Cancellation polling is independent of fetching: saturated and paused producers

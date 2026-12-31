@@ -110,16 +110,23 @@ const CANCEL_POLL_LISTENING_INTERVAL_MS = 60_000;
 /** Bound on each cancellation check query, like River for Go's producer. */
 const CANCEL_POLL_TIMEOUT_MS = 10_000;
 
+interface ClaimInFlight {
+  /** The job IDs of cancellations that arrived since the claim started. */
+  readonly cancelled: Set<bigint>;
+  /** Resolves once the claim registered its attempts, or failed. */
+  readonly ended: PromiseWithResolvers<undefined>;
+}
+
 /** Runs claimed jobs and tracks the attempts in flight. */
 export class AttemptRunner {
   readonly #attemptExecutor = new AttemptExecutor();
-  /** In-flight attempts by `attemptKey`. */
-  readonly #attempts = new Map<string, AbortController>();
   /**
-   * For each claim in flight, the `attemptKey`s of cancellations that
-   * found no attempt running here.
+   * In-flight attempts and their job IDs. Several can be of the same job, such
+   * as when it's rescued and starts again.
    */
-  readonly #claimCancellations = new Set<Set<string>>();
+  readonly #attempts = new Map<AbortController, bigint>();
+  /** Claims in flight, until they registered their attempts. */
+  readonly #claims = new Set<ClaimInFlight>();
   readonly #completions: CompletionPipeline;
   readonly #context: RuntimeContext;
   readonly #errorHandler: RiverErrorHandler | undefined;
@@ -127,6 +134,11 @@ export class AttemptRunner {
   readonly #jobArgsTransformers: readonly Readonly<JobArgsTransformer>[];
   readonly #jobStuckThresholdMs: number;
   readonly #jobTimeoutMs: number | null;
+  /**
+   * The last attempt that started of each job, by job ID, while it runs.
+   * Cancellations are meant for it, and not for earlier ones.
+   */
+  readonly #latestAttempts = new Map<bigint, AbortController>();
   readonly #middleware: readonly WorkMiddleware[];
   readonly #peers: PeerAttempts | undefined;
   readonly #runSignal: AbortSignal;
@@ -159,18 +171,16 @@ export class AttemptRunner {
 
   /** Abort every in-flight attempt with `reason`. */
   abortAttempts(reason: unknown): void {
-    for (const controller of this.#attempts.values()) controller.abort(reason);
+    for (const controller of this.#attempts.keys()) controller.abort(reason);
   }
 
   /** Cancel the attempt of job `id` that `attemptedBy` owns, if it runs here. */
   cancelAttempt(id: bigint, attemptedBy: string): void {
-    const key = attemptKey(id, attemptedBy);
-    const attempt = this.#attempts.get(key);
-    if (attempt !== undefined) {
-      attempt.abort(new JobCancelledError(id));
-      return;
-    }
-    for (const pending of this.#claimCancellations) pending.add(key);
+    if (attemptedBy !== this.#context.clientId) return;
+    this.#latestAttempts.get(id)?.abort(new JobCancelledError(id));
+    // A claim in flight may have started the job again, even if an earlier
+    // attempt of it still runs here.
+    for (const claim of this.#claims) claim.cancelled.add(id);
   }
 
   /**
@@ -181,13 +191,36 @@ export class AttemptRunner {
    * seconds, and stops when `signal` aborts.
    */
   async recoverCancellations(signal: AbortSignal): Promise<void> {
+    const checked = new WeakSet<AbortController>();
+    await Promise.all([
+      this.#recoverCancellations(checked, signal),
+      // These may have claimed jobs that were then cancelled, but whose
+      // attempts weren't registered yet. One queue's claim can take longer than
+      // another's.
+      ...[...this.#claims].map(async ({ ended }) => {
+        await raceWithAbort(ended.promise, signal);
+        await this.#recoverCancellations(checked, signal);
+      }),
+    ]);
+  }
+
+  /** Checks the latest attempts of jobs that aren't in `checked` yet. */
+  async #recoverCancellations(
+    checked: WeakSet<AbortController>,
+    signal: AbortSignal
+  ): Promise<void> {
     const clientId = this.#context.clientId;
     const driver = this.#context.driver;
     const requested = driver.jobGetCancelRequested?.bind(driver);
-    const attempts = this.#ownAttempts();
+    const attempts = new Map<bigint, AbortController>();
+    for (const [id, controller] of this.#latestAttempts) {
+      if (checked.has(controller)) continue;
+      checked.add(controller);
+      attempts.set(id, controller);
+    }
     if (requested === undefined) {
       // A backend without the batched read checks each job's row.
-      for (const [id, attempt] of attempts) {
+      for (const [id, controller] of attempts) {
         signal.throwIfAborted();
         const job = await raceWithAbort(driver.jobGet(id), signal);
         if (
@@ -195,7 +228,7 @@ export class AttemptRunner {
           job.attemptedBy.at(-1) === clientId &&
           job.metadata.cancel_attempted_at !== undefined
         ) {
-          attempt.abort(new JobCancelledError(id));
+          controller.abort(new JobCancelledError(id));
         }
       }
       return;
@@ -243,7 +276,11 @@ export class AttemptRunner {
         continue;
       }
       try {
-        await this.#cancelRequested(requested, this.#ownAttempts(), signal);
+        await this.#cancelRequested(
+          requested,
+          new Map(this.#latestAttempts),
+          signal
+        );
         lastSession = session;
         sinceLastCheckMs = 0;
       } catch (error: unknown) {
@@ -256,19 +293,9 @@ export class AttemptRunner {
     }
   }
 
-  /** Cancel this process's attempts of a job just cancelled through this client. */
+  /** Cancel this process's attempt of a job just cancelled through this client. */
   cancelLocal(job: JobRow): void {
-    const keyPrefix = `${job.id.toString(10)}:`;
-    for (const [key, controller] of this.#attempts) {
-      if (key.startsWith(keyPrefix)) {
-        controller.abort(new JobCancelledError(job.id));
-      }
-    }
-    // The job may be in a claim still in flight here.
-    const key = attemptKey(job.id, this.#context.clientId);
-    if (!this.#attempts.has(key)) {
-      for (const pending of this.#claimCancellations) pending.add(key);
-    }
+    this.cancelAttempt(job.id, this.#context.clientId);
   }
 
   /** Diagnostics reported by each work executor in use. */
@@ -386,8 +413,8 @@ export class AttemptRunner {
     const registration = workerRegistration(this.#workers, row.kind);
     const attemptController = new AbortController();
     const timeoutController = new AbortController();
-    const key = attemptKey(row.id, this.#context.clientId);
-    this.#attempts.set(key, attemptController);
+    this.#attempts.set(attemptController, row.id);
+    this.#latestAttempts.set(row.id, attemptController);
     if (cancelled) attemptController.abort(new JobCancelledError(row.id));
     // Like Go, a remote cancellation or shutdown is tracked apart from the
     // attempt's own timeout: a remote cancellation that arrives after the
@@ -505,7 +532,10 @@ export class AttemptRunner {
       timers.dispose();
       this.#peers?.abandon(metadataState);
       metadataState.active = false;
-      this.#attempts.delete(key);
+      this.#attempts.delete(attemptController);
+      if (this.#latestAttempts.get(row.id) === attemptController) {
+        this.#latestAttempts.delete(row.id);
+      }
     }
   }
 
@@ -516,25 +546,34 @@ export class AttemptRunner {
 
   /** Whether this client is working an attempt of job `id`. */
   isWorking(id: bigint): boolean {
-    return this.#attempts.has(attemptKey(id, this.#context.clientId));
+    if (this.#latestAttempts.has(id)) return true;
+    // An earlier attempt may have outlived the latest one.
+    return (
+      this.#attempts.size > this.#latestAttempts.size &&
+      [...this.#attempts.values()].includes(id)
+    );
   }
 
   /**
-   * Keep cancellations of jobs not worked here that arrive until `end()`,
-   * for one claim, like River for Go's producer does for one fetch: an
-   * attempt the claim starts for such a job starts cancelled. Other
-   * cancellations are discarded when the claim ends.
+   * Keep cancellations that arrive until `end()`, for one claim, like River
+   * for Go's producer does for one fetch: an attempt the claim starts for
+   * such a job starts cancelled. Other cancellations are discarded when the
+   * claim ends.
    */
   watchCancellations(): {
     cancelled(id: bigint): boolean;
     end(): void;
   } {
-    const pending = new Set<string>();
-    this.#claimCancellations.add(pending);
+    const claim: ClaimInFlight = {
+      cancelled: new Set(),
+      ended: Promise.withResolvers<undefined>(),
+    };
+    this.#claims.add(claim);
     return {
-      cancelled: (id) => pending.has(attemptKey(id, this.#context.clientId)),
+      cancelled: (id) => claim.cancelled.has(id),
       end: () => {
-        this.#claimCancellations.delete(pending);
+        this.#claims.delete(claim);
+        claim.ended.resolve(undefined);
       },
     };
   }
@@ -901,11 +940,10 @@ export class AttemptRunner {
   }
 
   /**
-   * Cancel those of `attempts` whose jobs have a cancellation request,
-   * reading them in batches of 1,000 IDs, each bounded by ten seconds.
-   *
-   * By the time a read returns, a job may have finished and been retried,
-   * with a new attempt running under the same ID that must not be cancelled.
+   * Cancel the `attempts`, by job ID, whose jobs have a cancellation request,
+   * reading them in batches of 1,000 IDs, each bounded by ten seconds. An
+   * attempt that starts in the meantime isn't cancelled, because the request
+   * may have been for the one before it.
    */
   async #cancelRequested(
     requested: NonNullable<RuntimeDriver["jobGetCancelRequested"]>,
@@ -934,18 +972,6 @@ export class AttemptRunner {
         timeout.dispose();
       }
     }
-  }
-
-  /** The attempts this client runs itself, by job ID. */
-  #ownAttempts(): Map<bigint, AbortController> {
-    const suffix = `:${this.#context.clientId}`;
-    const attempts = new Map<bigint, AbortController>();
-    for (const [key, attempt] of this.#attempts) {
-      if (key.endsWith(suffix)) {
-        attempts.set(BigInt(key.slice(0, -suffix.length)), attempt);
-      }
-    }
-    return attempts;
   }
 
   async #reportStuck(
@@ -994,11 +1020,6 @@ export class AttemptRunner {
       });
     }
   }
-}
-
-/** The key identifying one attempt: the job ID and its claiming client. */
-function attemptKey(id: bigint, attemptedBy: string): string {
-  return `${id}:${attemptedBy}`;
 }
 
 /** A complete RFC 3339 time, of which `Temporal.Instant` accepts less. */

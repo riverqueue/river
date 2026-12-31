@@ -5331,6 +5331,270 @@ describe("Client runtime database faults", () => {
     expect(driver.completions[0]).toMatchObject({ id: 101n, kind: "cancel" });
   });
 
+  it("cancels an attempt claimed while an earlier attempt of its job still runs", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob()];
+    const cancel = Promise.withResolvers<undefined>();
+    const handled = Promise.withResolvers<undefined>();
+    driver.notificationStream = (_topics, signal, ready) => ({
+      [Symbol.asyncIterator]: () => {
+        ready();
+        let sent = false;
+        return {
+          next: async (): Promise<IteratorResult<RuntimeNotification>> => {
+            if (!sent) {
+              await cancel.promise;
+              sent = true;
+              return {
+                done: false,
+                value: {
+                  payload: '{"action":"cancel","job_id":101,"queue":"default"}',
+                  topic: "control",
+                },
+              };
+            }
+            handled.resolve(undefined);
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true })
+            );
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    });
+    const startedCancelled: boolean[] = [];
+    const finishFirst = Promise.withResolvers<undefined>();
+    const client = new Client(driver, {
+      clientId: "runtime-test",
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 2,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      workers: new Workers().add(
+        defineJob({ kind: "test" }),
+        async ({ signal }) => {
+          startedCancelled.push(signal.aborted);
+          if (startedCancelled.length === 1) await finishFirst.promise;
+        }
+      ),
+    });
+    const run = await client.start();
+    const release = Promise.withResolvers<undefined>();
+    try {
+      await waitUntil(() => startedCancelled.length === 1);
+      // Another client rescued the job, and this one claims it again.
+      driver.claimGate = release.promise;
+      driver.claim = [{ ...fakeJob(), attempt: 2 }];
+      await waitUntil(() => driver.claimed.length === 2);
+      cancel.resolve(undefined);
+      await handled.promise;
+      release.resolve(undefined);
+      await waitUntil(() => startedCancelled.length === 2);
+      expect(startedCancelled).toEqual([false, true]);
+    } finally {
+      release.resolve(undefined);
+      finishFirst.resolve(undefined);
+      await run.stop();
+    }
+  });
+
+  it("cancels a job's latest attempt after an earlier one finishes", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob()];
+    const cancelRequested: bigint[] = [];
+    Object.assign(driver, {
+      jobGetCancelRequested: (ids: readonly bigint[]) =>
+        ids.filter((id) => cancelRequested.includes(id)),
+    });
+    const finishFirst = Promise.withResolvers<undefined>();
+    const signals: AbortSignal[] = [];
+    const { client } = faultClient(driver, [], {
+      pollOnly: true,
+      queueControlPollInterval: { milliseconds: 5 },
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 2,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      workers: new Workers().add(
+        defineJob({ kind: "test" }),
+        async ({ signal }) => {
+          signals.push(signal);
+          if (signals.length === 1) {
+            await finishFirst.promise;
+            return;
+          }
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true })
+          );
+        }
+      ),
+    });
+    overrideRuntimeTiming(client, { random: () => 0.5 });
+    const run = await client.start();
+    try {
+      await waitUntil(() => signals.length === 1);
+      driver.claim = [{ ...fakeJob(), attempt: 2 }];
+      await waitUntil(() => signals.length === 2);
+      expect(run.diagnostics.activeAttempts).toBe(2);
+      finishFirst.resolve(undefined);
+      await waitUntil(() => run.diagnostics.activeAttempts === 1);
+      expect(signals[1]?.aborted).toBe(false);
+      cancelRequested.push(101n);
+      await waitUntil(() => signals[1]?.aborted === true);
+      expect(signals[1]?.reason).toMatchObject({ name: "JobCancelledError" });
+    } finally {
+      finishFirst.resolve(undefined);
+      await run.stop({ mode: "cancel" });
+    }
+  });
+
+  it("doesn't cancel an attempt claimed after a cancellation check started", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob()];
+    const checked = Promise.withResolvers<undefined>();
+    const releaseCheck = Promise.withResolvers<undefined>();
+    const releaseClaim = Promise.withResolvers<undefined>();
+    let checks = 0;
+    Object.assign(driver, {
+      jobGetCancelRequested: async (ids: readonly bigint[]) => {
+        if (++checks > 1) return [];
+        checked.resolve(undefined);
+        await releaseCheck.promise;
+        return ids;
+      },
+    });
+    const finishFirst = Promise.withResolvers<undefined>();
+    const startedCancelled: boolean[] = [];
+    const { client } = faultClient(driver, [], {
+      pollOnly: true,
+      queueControlPollInterval: { milliseconds: 5 },
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 1,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      workers: new Workers().add(
+        defineJob({ kind: "test" }),
+        async ({ signal }) => {
+          startedCancelled.push(signal.aborted);
+          if (startedCancelled.length === 1) await finishFirst.promise;
+        }
+      ),
+    });
+    overrideRuntimeTiming(client, { random: () => 0.5 });
+    const run = await client.start();
+    try {
+      await checked.promise;
+      driver.claimGate = releaseClaim.promise;
+      driver.claim = [{ ...fakeJob(), attempt: 2 }];
+      finishFirst.resolve(undefined);
+      await waitUntil(() => driver.claimed.length === 2);
+      releaseCheck.resolve(undefined);
+      await waitUntil(() => checks > 1 || run.diagnostics.activeAttempts === 0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      releaseClaim.resolve(undefined);
+      await waitUntil(() => startedCancelled.length === 2);
+      expect(startedCancelled).toEqual([false, false]);
+    } finally {
+      releaseCheck.resolve(undefined);
+      releaseClaim.resolve(undefined);
+      finishFirst.resolve(undefined);
+      await run.stop();
+    }
+  });
+
+  it("recovers a cancellation missed by an attempt that was still being claimed", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob()];
+    let cancelRequested = false;
+    let checks = 0;
+    Object.assign(driver, {
+      jobGetCancelRequested: (ids: readonly bigint[]) => {
+        checks++;
+        return cancelRequested ? ids : [];
+      },
+    });
+    const disconnect = Promise.withResolvers<undefined>();
+    let subscriptions = 0;
+    driver.notificationStream = (_topics, signal, ready) => ({
+      [Symbol.asyncIterator]: () => {
+        ready();
+        subscriptions++;
+        return {
+          next: async (): Promise<IteratorResult<RuntimeNotification>> => {
+            if (subscriptions === 1) {
+              await disconnect.promise;
+              throw new Error("listener lost");
+            }
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true })
+            );
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    });
+    const releaseClaim = Promise.withResolvers<undefined>();
+    // A slow claim of another queue doesn't hold up the recovery.
+    const releaseOther = Promise.withResolvers<undefined>();
+    const claim = driver.jobClaim.bind(driver);
+    Object.assign(driver, {
+      jobClaim: async (params: JobClaimParams) => {
+        if (params.queues[0]?.name !== "other") return claim(params);
+        await releaseOther.promise;
+        return { jobs: [] };
+      },
+    });
+    const release = Promise.withResolvers<undefined>();
+    const signals: AbortSignal[] = [];
+    const { client } = faultClient(driver, [], {
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 2,
+          pollInterval: { milliseconds: 5 },
+        },
+        other: { maxWorkers: 1 },
+      },
+      workers: new Workers().add(
+        defineJob({ kind: "test" }),
+        async ({ signal }) => {
+          signals.push(signal);
+          await release.promise;
+        }
+      ),
+    });
+    overrideRuntimeTiming(client, { random: () => 0 });
+    const run = await client.start();
+    try {
+      await waitUntil(() => signals.length === 1);
+      driver.claimGate = releaseClaim.promise;
+      driver.claim = [{ ...fakeJob(), attempt: 2 }];
+      await waitUntil(() => driver.claimed.length === 2);
+      cancelRequested = true;
+      disconnect.resolve(undefined);
+      await waitUntil(() => checks > 0);
+      releaseClaim.resolve(undefined);
+      await waitUntil(() => signals[1]?.aborted === true);
+      expect(signals[1]?.reason).toMatchObject({ name: "JobCancelledError" });
+      expect(checks).toBe(2); // Each attempt is checked once.
+    } finally {
+      disconnect.resolve(undefined);
+      releaseClaim.resolve(undefined);
+      releaseOther.resolve(undefined);
+      release.resolve(undefined);
+      await run.stop({ mode: "cancel" });
+    }
+  });
+
   it("fails to start before claiming when the notification stream can't subscribe", async () => {
     const driver = new FakeRuntimeDriver();
     const failure = new DatabaseOperationError("LISTEN is not supported", {

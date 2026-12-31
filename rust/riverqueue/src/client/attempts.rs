@@ -29,6 +29,7 @@ pub(super) fn register_running_attempt(
     pending_cancellations: &Mutex<HashMap<i64, std::time::Instant>>,
     job_id: i64,
     cancellation: &CancellationToken,
+    fetch_started_at: std::time::Instant,
 ) {
     // Keep the locks in this order here and in `signal_running_attempt` so a
     // cancellation cannot fall between checking the active map and recording
@@ -41,7 +42,9 @@ pub(super) fn register_running_attempt(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&job_id)
-        .is_some();
+        // An earlier cancellation isn't for this attempt. The job may have been
+        // retried since.
+        .is_some_and(|received_at| received_at >= fetch_started_at);
     drop(running);
     if should_cancel {
         cancellation.cancel();
@@ -57,11 +60,11 @@ pub(super) fn signal_running_attempt(
     let running = running
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cancellation) = running.get(&job_id).cloned() {
-        drop(running);
+    if let Some(cancellation) = running.get(&job_id) {
         cancellation.cancel();
-        return;
     }
+    // Keep it even if it reached an attempt. A fetch in progress may already
+    // have claimed the job again, and then it's meant for the new attempt.
     if fetch_registration_windows.load(Ordering::SeqCst) == 0 {
         return;
     }
@@ -86,6 +89,7 @@ pub(super) fn signal_running_attempt(
 
 pub(super) struct FetchRegistrationGuard<'a> {
     pub(super) inner: &'a ClientInner,
+    pub(super) started_at: std::time::Instant,
 }
 
 impl<'a> FetchRegistrationGuard<'a> {
@@ -93,7 +97,10 @@ impl<'a> FetchRegistrationGuard<'a> {
         inner
             .fetch_registration_windows
             .fetch_add(1, Ordering::SeqCst);
-        Self { inner }
+        Self {
+            inner,
+            started_at: std::time::Instant::now(),
+        }
     }
 }
 
@@ -101,7 +108,7 @@ impl Drop for FetchRegistrationGuard<'_> {
     fn drop(&mut self) {
         // Synchronize the last-window transition with
         // `signal_running_attempt`, which holds this lock while deciding
-        // whether to retain an unmatched cancellation.
+        // whether to retain a cancellation.
         let _running = self
             .inner
             .running

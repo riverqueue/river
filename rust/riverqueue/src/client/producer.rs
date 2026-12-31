@@ -932,6 +932,7 @@ pub(super) async fn run_queue(
                 &inner.pending_cancellations,
                 row.id,
                 &cancellation,
+                registration_guard.started_at,
             );
             let task_inner = Arc::clone(&inner);
             let completion_sender = completion_sender.clone();

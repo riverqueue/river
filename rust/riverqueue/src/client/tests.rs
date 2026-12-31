@@ -178,6 +178,7 @@ async fn go_notification_fixtures_dispatch_correctly() {
                     &inner.pending_cancellations,
                     job_id,
                     token,
+                    std::time::Instant::now(),
                 );
             }
 
@@ -235,9 +236,67 @@ async fn go_notification_fixtures_dispatch_correctly() {
     pool.close().await;
 }
 
+/// A job can be fetched again while an earlier attempt of it still runs. Its
+/// cancellation is for the new attempt.
+#[test]
+fn pending_cancellation_reaches_overlapping_attempt() {
+    let job_id = 42;
+    let earlier = CancellationToken::new();
+    let cancellation = CancellationToken::new();
+    let fetch_registration_windows = AtomicU64::new(1);
+    let fetch_started_at = std::time::Instant::now();
+    let pending_cancellations = Mutex::new(HashMap::new());
+    let running = Mutex::new(HashMap::from([(job_id, earlier)]));
+
+    signal_running_attempt(
+        &running,
+        &pending_cancellations,
+        &fetch_registration_windows,
+        job_id,
+    );
+    register_running_attempt(
+        &running,
+        &pending_cancellations,
+        job_id,
+        &cancellation,
+        fetch_started_at,
+    );
+
+    assert!(cancellation.is_cancelled());
+}
+
+/// Fetches of other queues can keep a cancellation for a while. It isn't for an
+/// attempt of a later fetch, such as after the job was retried.
+#[test]
+fn pending_cancellation_does_not_reach_later_fetch() {
+    let job_id = 42;
+    let cancellation = CancellationToken::new();
+    let fetch_registration_windows = AtomicU64::new(1);
+    let pending_cancellations = Mutex::new(HashMap::new());
+    let running = Mutex::new(HashMap::from([(job_id, CancellationToken::new())]));
+
+    signal_running_attempt(
+        &running,
+        &pending_cancellations,
+        &fetch_registration_windows,
+        job_id,
+    );
+    std::thread::sleep(Duration::from_millis(1));
+    register_running_attempt(
+        &running,
+        &pending_cancellations,
+        job_id,
+        &cancellation,
+        std::time::Instant::now(),
+    );
+
+    assert!(!cancellation.is_cancelled());
+}
+
 #[test]
 fn pending_cancellation_reaches_fetched_attempt() {
     let job_id = 42;
+    let fetch_started_at = std::time::Instant::now();
     let cancellation = CancellationToken::new();
     let fetch_registration_windows = AtomicU64::new(1);
     let pending_cancellations = Mutex::new(HashMap::new());
@@ -249,7 +308,13 @@ fn pending_cancellation_reaches_fetched_attempt() {
         &fetch_registration_windows,
         job_id,
     );
-    register_running_attempt(&running, &pending_cancellations, job_id, &cancellation);
+    register_running_attempt(
+        &running,
+        &pending_cancellations,
+        job_id,
+        &cancellation,
+        fetch_started_at,
+    );
 
     assert!(cancellation.is_cancelled());
     assert!(

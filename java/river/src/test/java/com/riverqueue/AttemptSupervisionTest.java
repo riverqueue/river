@@ -110,6 +110,61 @@ class AttemptSupervisionTest {
   }
 
   @Test
+  void aCancellationReachesAnAttemptThatIsStillStarting() throws Exception {
+    var cancelled = new LinkedBlockingQueue<Integer>();
+    var claimed = new CompletableFuture<Void>();
+    var listening = new CompletableFuture<Void>();
+    var release = new CompletableFuture<Void>();
+    var replace = new CompletableFuture<Void>();
+    var client =
+        client()
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public JsonNode decode(Job<JsonNode> job) {
+                    if (job.attempt() == 2 && job.state() == Job.State.RUNNING) {
+                      claimed.complete(null);
+                      release.join();
+                    }
+                    return job.args();
+                  }
+                });
+    var workers =
+        workers(
+                client,
+                context -> {
+                  if (context.job().attempt() == 1) {
+                    replace.join();
+                    replace(context);
+                  }
+                  context.awaitCancellation(Duration.ofSeconds(WAIT));
+                  if (context.isCancelled()) cancelled.add(context.job().attempt());
+                })
+            .pollOnly(false)
+            .observe(
+                event -> {
+                  if (event.equals("listen_ready")) listening.complete(null);
+                })
+            .build()
+            .start();
+    try {
+      listening.get(WAIT, TimeUnit.SECONDS);
+      var job = client.insert(TYPE, "job").job();
+      replace.complete(null);
+      claimed.get(WAIT, TimeUnit.SECONDS);
+      new Client(client.database()).jobs().cancel(job.id());
+      assertEquals(1, cancelled.poll(WAIT, TimeUnit.SECONDS));
+      release.complete(null);
+      assertEquals(2, cancelled.poll(WAIT / 2, TimeUnit.SECONDS));
+    } finally {
+      replace.complete(null);
+      release.complete(null);
+      workers.stopAndCancel();
+    }
+    assertTrue(errors.isEmpty(), errors::toString);
+  }
+
+  @Test
   void anAttemptIsInterruptedAfterAnotherFinishes() throws Exception {
     var finish = new CountDownLatch(1);
     var finished = new CountDownLatch(1);

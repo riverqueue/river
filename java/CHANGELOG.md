@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a cancellation taking up to a minute to reach a job that's retried or rescued and starts again on the client that's still running an earlier attempt of it, if the cancellation arrived while the new attempt was starting. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - When a job is retried or rescued and starts again on a client that's still running an earlier attempt of it, each attempt now keeps its own timeout, is cancelled by `stopAndCancel()`, is interrupted if it's stuck, and counts toward the queue's `maxWorkers`. Previously, the client lost track of the earlier attempt, and could interrupt the wrong one. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - When a worker handles several jobs as a batch, one job whose result can't be stored no longer keeps the worker and its other jobs from completing. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - The leader now schedules jobs with one statement per batch on Postgres, repeats until no due jobs are left, and makes jobs available shortly before they're due, like River for Go. Previously, it ran several statements for each job, so a large number of scheduled or retryable jobs that were due at once could start late. [PR #1660](https://github.com/riverqueue/river/pull/1660).

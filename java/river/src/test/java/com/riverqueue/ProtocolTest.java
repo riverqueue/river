@@ -99,7 +99,10 @@ class ProtocolTest {
                       name.equals("cancel") ? WorkContext.Cancellation.REMOTE : null,
                       target.cancellation());
                   assertNull(unrelated.cancellation(), "Notification must not cancel another job");
-                  assertTrue(pending.isEmpty(), "A registered attempt consumes its cancellation");
+                  assertEquals(
+                      name.equals("cancel") ? java.util.Set.of(42L) : java.util.Set.of(),
+                      pending.keySet(),
+                      "A cancellation is kept for an attempt that isn't registered yet");
                   switch (name) {
                     case "insert", "metadata_changed", "pause", "resume" -> {
                       assertEquals(List.of(new Protocol.QueueNotice("priority", name)), queues);

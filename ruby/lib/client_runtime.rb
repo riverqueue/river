@@ -55,6 +55,9 @@ module River
       @driver = driver
       @fetching_queues = {}
       @last_listening_session = 0
+      # The last attempt that started of each job in `@running`, by job ID.
+      # Cancellations are meant for it, and not for earlier ones.
+      @latest_attempts = {}
       # Identifies the period for which notifications have arrived without
       # interruption. Nil while they don't, such as while reconnecting.
       @listening_session = nil
@@ -66,6 +69,8 @@ module River
       @queue_paused = {}
       @queue_reported_at = {}
       @removed_queues = {}
+      # Every attempt being worked, by its thread. A job can start again while an
+      # earlier attempt of it still runs, such as after a rescue.
       @running = {}
       @started = false
       @stopped = true
@@ -115,7 +120,7 @@ module River
         row = @driver.job_claim(id: id, allow_scheduled: allow_scheduled, attempted_by: @config.id)
         raise ArgumentError, "job #{id} is missing, not runnable, or scheduled in the future" unless row
 
-        @mutex.synchronize { @running[row.id] = {queue: row.queue, thread: Thread.current, working: false} }
+        @mutex.synchronize { track_attempt(Thread.current, row) }
         outcome, error = execute(row)
         final_row = begin
           @driver.job_get_by_id(id)
@@ -190,7 +195,7 @@ module River
       name = name.to_s
       producer = @mutex.synchronize do
         raise NotFoundError, "queue is not configured: #{name}" unless @queue_configs.key?(name)
-        if @producer_threads[name] == Thread.current || @running.any? { |_id, entry| entry[:queue] == name && entry[:thread] == Thread.current }
+        if @producer_threads[name] == Thread.current || @running.any? { |_thread, entry| entry[:queue] == name && entry[:thread] == Thread.current }
           raise ThreadError, "cannot remove a queue from its own worker or producer"
         end
 
@@ -244,7 +249,7 @@ module River
     def stop(cancel: false, wait: true)
       threads = @mutex.synchronize do
         return self if @stopped
-        if wait && (@threads.include?(Thread.current) || @maintenance.running_here? || @running.any? { |_id, entry| entry[:thread] == Thread.current })
+        if wait && (@threads.include?(Thread.current) || @maintenance.running_here? || @running.any? { |_thread, entry| entry[:thread] == Thread.current })
           raise ThreadError, "cannot wait for client stop from its own runtime thread; use wait: false"
         end
 
@@ -292,9 +297,9 @@ module River
       wake_queue("*")
     end
 
-    private def begin_work(id)
+    private def begin_work
       interruption = @mutex.synchronize do
-        entry = @running.fetch(id)
+        entry = @running.fetch(Thread.current)
         if @stop_requested
           Interrupted
         elsif entry[:cancelled]
@@ -365,7 +370,7 @@ module River
     private def check_remote_cancellations
       entries = @mutex.synchronize do
         @cancellation_check_missed_jobs = false
-        @running.select { |_id, entry| entry[:working] }
+        @latest_attempts.select { |_id, entry| entry[:working] }
       end
       entries.keys.each_slice(CANCELLATION_POLL_BATCH_SIZE) do |ids|
         cancelled = @driver.job_get_cancelled_ids(ids)
@@ -412,7 +417,7 @@ module River
           raise row.__decode_error if row.__decode_error
 
           worker = resolve_worker(row.kind)
-          begin_work(row.id)
+          begin_work
           Thread.handle_interrupt(Interrupted => :immediate, JobCancelError => :immediate) do
             invoke_worker(worker, job)
           end
@@ -425,13 +430,14 @@ module River
           error = work_error
         ensure
           timing.finished_monotonic = monotonic_now
-          finish_work(row.id)
+          finish_work
         end
 
         finish(row, job, error, timing, worker)
       ensure
         @mutex.synchronize do
-          @running.delete(row.id)
+          attempt = @running.delete(Thread.current)
+          @latest_attempts.delete(row.id) if attempt.equal?(@latest_attempts[row.id])
           @queue_generations[row.queue] += 1
           @condition.broadcast
         end
@@ -602,9 +608,9 @@ module River
       true
     end
 
-    private def finish_work(id)
+    private def finish_work
       @mutex.synchronize do
-        entry = @running[id]
+        entry = @running[Thread.current]
         entry[:working] = false if entry
       end
     end
@@ -659,13 +665,8 @@ module River
       end
 
       @mutex.synchronize do
-        @running[row.id] = {
-          cancelled: @fetching_queues.fetch(row.queue).include?(row.id),
-          listening_session: listening_session,
-          queue: row.queue,
-          thread: thread,
-          working: false
-        }
+        entry = track_attempt(thread, row, cancelled: @fetching_queues.fetch(row.queue).include?(row.id))
+        entry[:listening_session] = listening_session
       end
       gate.push(true)
     end
@@ -880,14 +881,14 @@ module River
           return unless message["job_id"].is_a?(Integer)
 
           @mutex.synchronize do
-            entry = @running[message["job_id"]]
+            entry = @latest_attempts[message["job_id"]]
             if entry && entry[:queue] == queue
               entry[:cancelled] = true
               entry[:thread].raise(JobCancelError) if entry[:working]
-            elsif (pending = @fetching_queues[queue])
-              # A claim may have committed before its workers are registered.
-              pending << message["job_id"]
             end
+            # A claim may have committed before its workers are registered, even
+            # if an earlier attempt of the job is still running.
+            @fetching_queues[queue]&.push(message["job_id"])
           end
         when "metadata_changed", "pause", "resume"
           wake_queue(queue)
@@ -922,7 +923,7 @@ module River
     end
 
     private def running_count(queue)
-      @mutex.synchronize { @running.count { |_id, entry| entry[:queue] == queue } }
+      @mutex.synchronize { @running.count { |_thread, entry| entry[:queue] == queue } }
     end
 
     # Runs the block, which stores part of an attempt's result, and returns what
@@ -936,7 +937,7 @@ module River
         yield
       rescue => error
         failures += 1
-        raise if @mutex.synchronize { @performing || @running.none? { |_id, entry| entry[:thread] == Thread.current } }
+        raise if @mutex.synchronize { @performing || !@running.key?(Thread.current) }
 
         # A row that can't be decoded won't change either.
         rejected = error.is_a?(JobRowDecodeError) || @driver.rejected?(error)
@@ -1035,6 +1036,12 @@ module River
       [JOB_STATE_RETRYABLE, next_retry(row, error, now, worker: worker)]
     end
 
+    # Call with `@mutex` held.
+    private def track_attempt(thread, row, cancelled: false)
+      @running[thread] = @latest_attempts[row.id] =
+        {cancelled: cancelled, queue: row.queue, thread: thread, working: false}
+    end
+
     private def wait(duration)
       @mutex.synchronize { @condition.wait(@mutex, duration) unless @stop_requested }
     end
@@ -1060,7 +1067,7 @@ module River
       @mutex.synchronize do
         # Check under the same mutex as completion so the last job's wake
         # isn't lost.
-        @condition.wait(@mutex, duration) if @running.any? { |_id, entry| entry[:queue] == queue }
+        @condition.wait(@mutex, duration) if @running.any? { |_thread, entry| entry[:queue] == queue }
       end
     end
 

@@ -3054,9 +3054,7 @@ func (c *Client[TTx]) notifyProducerWithoutListenerQueueControlEvent(queue strin
 	} else if producer := c.startingProducer; producer != nil && producer.config.Queue == queue {
 		// Like listener delivery, never block on a full buffer: startup can
 		// still fail without a goroutine ever reading the channel.
-		select {
-		case producer.queueControlCh <- controlEvent:
-		default:
+		if !producer.tryTriggerQueueControlEvent(controlEvent) {
 			c.baseService.Logger.Warn("Queue control notification dropped due to full buffer", "queue", queue, "action", controlEvent.Action)
 		}
 	}
