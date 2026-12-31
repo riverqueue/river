@@ -1876,6 +1876,13 @@ func migrationFromInternal(internal *dbsqlc.RiverMigration) *riverdriver.Migrati
 // cannot resolve this expression's CTEs, so use the existing template mechanism.
 // The fixed SQL and parameter names keep the template replacer's cache enabled.
 //
+// If a job's metadata is an object, each supplied top-level value is applied to
+// it with `jsonb_set`, preserving JSON nulls. Text that isn't valid JSON is
+// treated as an empty object. For any other JSON value, the updates are added as
+// the last element of an array. The update list is materialized once because
+// reevaluating it per step is costly on Turso. These notes are here because the
+// file's contents are sent to the database.
+//
 //go:embed metadata_merge.sql
 var metadataMergeSQL string
 
