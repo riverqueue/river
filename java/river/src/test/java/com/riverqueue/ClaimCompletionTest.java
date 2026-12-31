@@ -312,7 +312,7 @@ class ClaimCompletionTest {
   @Tag("postgres")
   @ValueSource(longs = {-2, 2})
   @SuppressWarnings("try") // Resources intentionally scope background activity.
-  void shortRetriesWakeTheirQueueByTheDatabasesClock(long offset) throws Exception {
+  void shortRetriesRunOnceDueByTheDatabasesClock(long offset) throws Exception {
     var database = databases.open(directory.resolve("river.db"));
     var client = new Client(TestDatabase.shiftClock(database, Duration.ofSeconds(offset)));
     client.insert(TYPE, "job");
@@ -326,7 +326,7 @@ class ClaimCompletionTest {
         client.toBuilder()
             .queue("default", 1)
             .leadership(false)
-            .pollInterval(Duration.ofMinutes(1))
+            .pollInterval(Duration.ofMillis(100))
             .retryPolicy(job -> Duration.ofSeconds(3))
             .errorHandler(errors::add)
             .worker(
@@ -339,7 +339,7 @@ class ClaimCompletionTest {
             .start()) {
       assertNotNull(attempts.poll(5, TimeUnit.SECONDS));
       var retried = attempts.poll(15, TimeUnit.SECONDS);
-      assertNotNull(retried, "The retry waited for the next poll");
+      assertNotNull(retried, "The retry didn't run");
       assertFalse(retried.attemptedAt().isBefore(retried.scheduledAt()));
       var late = Duration.between(retried.scheduledAt(), retried.attemptedAt());
       assertTrue(late.compareTo(Duration.ofSeconds(1)) < 0, late::toString);

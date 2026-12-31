@@ -18,7 +18,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -49,6 +48,7 @@ public final class RunHandle implements AutoCloseable {
   private static final Duration COMPLETE_TIMEOUT = Duration.ofSeconds(10);
   private static final Duration DATABASE_CLOCK_INTERVAL = Duration.ofSeconds(10);
   private static final int MAX_ATTEMPTED_BY = 100;
+  private static final Duration SCHEDULE_NOTIFY_AHEAD = Duration.ofMillis(5);
   static final Duration QUEUE_RETENTION = Duration.ofDays(1);
 
   // Every attempt being worked, by its identity. Attempts of one job overlap if it's rescued or
@@ -84,7 +84,6 @@ public final class RunHandle implements AutoCloseable {
   private final ReentrantLock stopLock = new ReentrantLock();
   private final ReentrantLock sqliteWriteHint = new ReentrantLock(true);
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-  private final PriorityBlockingQueue<FetchWakeup> fetchWakeups = new PriorityBlockingQueue<>();
   private volatile DatabaseTime databaseTime;
   private final String id;
   private final Protocol.Dispatcher notifications;
@@ -210,7 +209,6 @@ public final class RunHandle implements AutoCloseable {
     executor.submit(this::completeBatches);
     executor.submit(this::supervise);
     executor.submit(this::pollCancellations);
-    executor.submit(this::scheduledWakeups);
     if (config.leadership) executor.submit(this::elect);
     producers.values().forEach(producerExecutor::execute);
   }
@@ -645,39 +643,12 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
-  private void scheduledWakeups() {
-    while (running.get()) {
-      long delay = 10;
-      try {
-        wakeDueFetches();
-      } catch (Throwable error) {
-        report(error);
-        delay = 100;
-      }
-      try {
-        Thread.sleep(delay);
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        return;
-      }
-    }
-  }
-
-  private record FetchWakeup(Instant scheduledAt, String queue, boolean notifyPeers)
-      implements Comparable<FetchWakeup> {
-    @Override
-    public int compareTo(FetchWakeup other) {
-      return scheduledAt.compareTo(other.scheduledAt);
-    }
-  }
-
   /** A time by the database's clock, and when it was read by this process's monotonic clock. */
   private record DatabaseTime(Instant time, long read) {}
 
   /**
-   * The time by the database's clock, which decides whether a job is due. Waking a queue even
-   * slightly before that would leave the job waiting for the next periodic poll. This may be behind
-   * by as long as a query takes, but not ahead unless the database's clock changes.
+   * The time by the database's clock, which decides whether a job is due. This may be behind by as
+   * long as a query takes, but not ahead unless the database's clock changes.
    */
   private Instant databaseNow() {
     if (river.database().dialect() == Database.Dialect.SQLITE) return Instant.now();
@@ -695,41 +666,6 @@ public final class RunHandle implements AutoCloseable {
       databaseTime = known;
     }
     return known.time().plusNanos(System.nanoTime() - known.read());
-  }
-
-  private void wakeDueFetches() {
-    if (fetchWakeups.isEmpty()) return;
-    Instant now = databaseNow();
-    var ready = new ArrayList<FetchWakeup>();
-    FetchWakeup due;
-    while ((due = fetchWakeups.peek()) != null && !due.scheduledAt().isAfter(now))
-      ready.add(fetchWakeups.poll());
-    var notifyQueues = new java.util.HashSet<String>();
-    for (var wakeup : ready) {
-      var producer = producers.get(wakeup.queue());
-      if (producer != null) producer.wake();
-      if (wakeup.notifyPeers()) notifyQueues.add(wakeup.queue());
-    }
-    if (!notifyQueues.isEmpty()) {
-      try {
-        notifyDueQueues(notifyQueues);
-      } catch (RuntimeException error) {
-        for (var queue : notifyQueues) fetchWakeups.add(new FetchWakeup(now, queue, true));
-        throw error;
-      }
-    }
-  }
-
-  /**
-   * Jobs may belong to queues consumed only by peers. Notify them once due so a peer doesn't fetch
-   * too early and then wait for its next periodic poll.
-   */
-  private void notifyDueQueues(java.util.Set<String> queues) {
-    river.transaction(
-        connection -> {
-          river.notifyInsert(connection, queues);
-          return null;
-        });
   }
 
   // SQLite has one writer. Let short claims and completion batches take
@@ -1190,10 +1126,6 @@ public final class RunHandle implements AutoCloseable {
     // An ephemeral job may already have been completed and deleted in the application's
     // transaction, or a later attempt reports the job.
     if (updated == null) return;
-    // Short retries and snoozes bypass the scheduler. The immediate completion wake-up may
-    // precede scheduled_at, so also wake fetching when the persisted timestamp becomes due.
-    if (updated.state() == Job.State.AVAILABLE)
-      fetchWakeups.add(new FetchWakeup(updated.scheduledAt(), updated.queue(), false));
     // Another process may have changed the attempt. Match Go's events to the persisted state.
     var event =
         switch (updated.state()) {
@@ -2153,9 +2085,8 @@ public final class RunHandle implements AutoCloseable {
   private void schedule(Instant term) {
     while (ownsTerm(term)) {
       int limit = scheduleBatch.size();
-      ScheduledBatch scheduled;
-      // Before the transaction, because this may need a connection too. Jobs that become due in the
-      // meantime are treated as early, so that they still wake their queue afterward.
+      int scheduled;
+      // Before the transaction, because this may need a connection too.
       var current = databaseNow();
       long read = System.nanoTime();
       try {
@@ -2168,7 +2099,7 @@ public final class RunHandle implements AutoCloseable {
                       statement.executeUpdate();
                     }
                   // The term may have ended while waiting for the connection or the lock.
-                  if (!ownsTerm(term)) return new ScheduledBatch(0, List.of());
+                  if (!ownsTerm(term)) return 0;
                   var elapsed = Duration.ofNanos(System.nanoTime() - read);
                   var now =
                       river
@@ -2178,43 +2109,33 @@ public final class RunHandle implements AutoCloseable {
                       river.database().dialect() == Database.Dialect.POSTGRES
                           ? schedulePostgres(connection, now, limit)
                           : scheduleSqlite(connection, now, limit);
+                  // Like Go, leave jobs to polling that workers can't claim yet when they receive
+                  // the notification.
                   var due =
-                      jobs.stream()
-                          .collect(
-                              java.util.stream.Collectors.partitioningBy(
-                                  job -> !job.scheduledAt().isAfter(current)));
+                      current
+                          .plus(Duration.ofNanos(System.nanoTime() - read))
+                          .plus(SCHEDULE_NOTIFY_AHEAD);
                   river.notifyInsert(
                       connection,
-                      due.get(true).stream()
-                          .map(FetchWakeup::queue)
+                      jobs.stream()
+                          .filter(job -> !job.scheduledAt().isAfter(due))
+                          .map(Scheduled::queue)
                           .collect(java.util.stream.Collectors.toSet()));
-                  return new ScheduledBatch(jobs.size(), due.get(false));
+                  return jobs.size();
                 });
       } catch (RuntimeException error) {
         scheduleBatch.failed(error, System.nanoTime());
         throw error;
       }
       scheduleBatch.succeeded();
-      // Workers can't claim the other jobs yet, so wake them when the jobs are due. Rounding the
-      // times up keeps a large batch from waking each queue thousands of times.
-      scheduled.early().stream()
-          .map(
-              job ->
-                  new FetchWakeup(
-                      Instant.ofEpochMilli((job.scheduledAt().toEpochMilli() / 100 + 1) * 100),
-                      job.queue(),
-                      true))
-          .distinct()
-          .forEach(fetchWakeups::add);
-      if (scheduled.size() < limit) return;
+      if (scheduled < limit) return;
       pauseBetweenBatches(term);
     }
   }
 
-  /** The number of jobs in a batch, and those that weren't due yet when it was notified. */
-  private record ScheduledBatch(int size, List<FetchWakeup> early) {}
+  private record Scheduled(Instant scheduledAt, String queue) {}
 
-  private List<FetchWakeup> schedulePostgres(Connection connection, Object now, int limit)
+  private List<Scheduled> schedulePostgres(Connection connection, Object now, int limit)
       throws SQLException {
     try (var statement =
         Sql.prepareNamed(
@@ -2228,7 +2149,7 @@ public final class RunHandle implements AutoCloseable {
   }
 
   // SQLite can't update rows in a CTE, so like Go, it needs several smaller queries.
-  private List<FetchWakeup> scheduleSqlite(Connection connection, Object now, int limit)
+  private List<Scheduled> scheduleSqlite(Connection connection, Object now, int limit)
       throws SQLException {
     var database = river.database();
     var available = new ArrayList<Long>();
@@ -2247,7 +2168,7 @@ public final class RunHandle implements AutoCloseable {
         else unique.put(rows.getLong("id"), key);
       }
     }
-    var result = new ArrayList<FetchWakeup>();
+    var result = new ArrayList<Scheduled>();
     for (var job : unique.entrySet()) {
       boolean collision;
       try (var statement =
@@ -2276,8 +2197,7 @@ public final class RunHandle implements AutoCloseable {
     return result;
   }
 
-  private List<FetchWakeup> setAvailable(Connection connection, List<Long> ids)
-      throws SQLException {
+  private List<Scheduled> setAvailable(Connection connection, List<Long> ids) throws SQLException {
     try (var statement =
         Sql.prepareNamed(
             connection,
@@ -2287,14 +2207,13 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
-  private static List<FetchWakeup> scheduled(java.sql.PreparedStatement statement)
+  private static List<Scheduled> scheduled(java.sql.PreparedStatement statement)
       throws SQLException {
-    var result = new ArrayList<FetchWakeup>();
+    var result = new ArrayList<Scheduled>();
     try (var rows = statement.executeQuery()) {
       while (rows.next())
         result.add(
-            new FetchWakeup(
-                scheduledAt(rows.getString("scheduled_at")), rows.getString("queue"), true));
+            new Scheduled(scheduledAt(rows.getString("scheduled_at")), rows.getString("queue")));
     }
     return result;
   }

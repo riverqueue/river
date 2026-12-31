@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Like River for Go, workers no longer keep a timer for each scheduled, snoozed, or retried job that's due soon. The scheduler notifies queues of jobs that are due when it runs, and polling finds the others. With a long `pollInterval`, these jobs may start later than before. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - Rescued jobs that will be retried are now always `retryable` until the scheduler makes them available, like River for Go. Previously, those due soon became `available` right away. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - Fetching jobs no longer checks in the database whether the queue is paused. Like River for Go, workers remember it, and learn of a pause or resume from its notification, or by checking every two seconds without notifications. A queue that's paused may therefore still start a few jobs at first. Clients with `pollOnly` now also publish `QUEUE_PAUSED` and `QUEUE_RESUMED` events. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - A job's timeout now starts when its handler does, like River for Go. Time spent in worker middleware and work-begin hooks no longer counts toward it. [PR #1665](https://github.com/riverqueue/river/pull/1665).
