@@ -308,9 +308,9 @@ LIMIT @max;
 -- Something needs to be updated for a row to be returned on a conflict. Keep the
 -- existing kind, which may differ under `ExcludeKind`.
 --
--- Args may be any JSON value, and are sent as `text[]` instead of `jsonb[]` here
--- and in the other bulk inserts. With `database/sql`, Pgx decodes each element of
--- a `jsonb[]` to a Go value and encodes it again, which rounds large integers and
+-- JSON is sent as `text[]` instead of `jsonb[]` here and in every other query that
+-- takes a list of JSON values. With `database/sql`, Pgx decodes each element of a
+-- `jsonb[]` to a Go value and encodes it again, which rounds large integers and
 -- loses the type of strings (e.g. it'd store the string `"5"` as the number `5`).
 ;
 
@@ -322,7 +322,7 @@ WITH raw_job_data AS (
         unnest(@created_at::timestamptz[]) AS created_at,
         unnest(@kind::text[]) AS kind,
         unnest(@max_attempts::smallint[]) AS max_attempts,
-        unnest(@metadata::jsonb[]) AS metadata,
+        unnest(@metadata::text[])::jsonb AS metadata,
         unnest(@priority::smallint[]) AS priority,
         unnest(@queue::text[]) AS queue,
         unnest(@scheduled_at::timestamptz[]) AS scheduled_at,
@@ -396,7 +396,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unnest(@created_at::timestamptz[]),
     unnest(@kind::text[]),
     unnest(@max_attempts::smallint[]),
-    unnest(@metadata::jsonb[]),
+    unnest(@metadata::text[])::jsonb,
     unnest(@priority::smallint[]),
     unnest(@queue::text[]),
     unnest(@scheduled_at::timestamptz[]),
@@ -444,7 +444,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     @attempted_at,
     @attempted_by,
     coalesce(sqlc.narg('created_at')::timestamptz, now()),
-    @errors,
+    (@errors::text[])::jsonb[],
     @finalized_at,
     @kind,
     @max_attempts::smallint,
@@ -475,7 +475,7 @@ WITH raw_job_data AS (
         unnest(@finalized_at::timestamptz[]) AS finalized_at,
         unnest(@kind::text[]) AS kind,
         unnest(@max_attempts::smallint[]) AS max_attempts,
-        unnest(@metadata::jsonb[]) AS metadata,
+        unnest(@metadata::text[])::jsonb AS metadata,
         unnest(@priority::smallint[]) AS priority,
         unnest(@queue::text[]) AS queue,
         unnest(@scheduled_at::timestamptz[]) AS scheduled_at,
@@ -557,7 +557,7 @@ SET
 FROM (
     SELECT
         unnest(@id::bigint[]) AS id,
-        unnest(@error::jsonb[]) AS error,
+        unnest(@error::text[])::jsonb AS error,
         nullif(unnest(@finalized_at::timestamptz[]), '0001-01-01 00:00:00 +0000') AS finalized_at,
         unnest(@scheduled_at::timestamptz[]) AS scheduled_at,
         unnest(@state::text[])::/* TEMPLATE: schema */river_job_state AS state
@@ -723,11 +723,11 @@ WITH job_input AS (
         unnest(@attempt_do_update::boolean[])      AS attempt_do_update,
         unnest(@attempt::int[])                    AS attempt,
         unnest(@errors_do_update::boolean[])       AS errors_do_update,
-        unnest(@errors::jsonb[])                   AS errors,
+        unnest(@errors::text[])::jsonb             AS errors,
         unnest(@finalized_at_do_update::boolean[]) AS finalized_at_do_update,
         unnest(@finalized_at::timestamptz[])       AS finalized_at,
         unnest(@metadata_do_merge::boolean[])      AS metadata_do_merge,
-        unnest(@metadata_updates::jsonb[])         AS metadata_updates,
+        unnest(@metadata_updates::text[])::jsonb   AS metadata_updates,
         unnest(@scheduled_at_do_update::boolean[]) AS scheduled_at_do_update,
         unnest(@scheduled_at::timestamptz[])       AS scheduled_at,
         unnest(@state::text[])::/* TEMPLATE: schema */river_job_state AS state
@@ -818,7 +818,7 @@ SET
     attempt = CASE WHEN @attempt_do_update::boolean THEN @attempt ELSE attempt END,
     attempted_at = CASE WHEN @attempted_at_do_update::boolean THEN @attempted_at ELSE attempted_at END,
     attempted_by = CASE WHEN @attempted_by_do_update::boolean THEN @attempted_by ELSE attempted_by END,
-    errors = CASE WHEN @errors_do_update::boolean THEN @errors::jsonb[] ELSE errors END,
+    errors = CASE WHEN @errors_do_update::boolean THEN (@errors::text[])::jsonb[] ELSE errors END,
     finalized_at = CASE WHEN @finalized_at_do_update::boolean THEN @finalized_at ELSE finalized_at END,
     max_attempts = CASE WHEN @max_attempts_do_update::boolean THEN @max_attempts ELSE max_attempts END,
     metadata = CASE WHEN @metadata_do_update::boolean THEN @metadata::jsonb ELSE metadata END,

@@ -368,6 +368,31 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 		require.Equal(t, sqliteMalformedValue, sqliteJobColumnText(ctx, t, exec, invalidMetadataJob.ID, "metadata"))
 	})
 
+	t.Run("JobRescueMany_LargeInteger", func(t *testing.T) {
+		t.Parallel()
+
+		exec, bundle := setup(ctx, t)
+
+		now := time.Now().UTC()
+
+		job := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+			AttemptedAt: new(now.Add(-time.Hour)),
+			Metadata:    []byte(`{}`),
+			State:       new(rivertype.JobStateRunning),
+		})
+
+		_, err := exec.JobRescueMany(ctx, &riverdriver.JobRescueManyParams{
+			ID:           []int64{job.ID},
+			Error:        [][]byte{[]byte(jsonLargeInteger)},
+			FinalizedAt:  []*time.Time{nil},
+			ScheduledAt:  []time.Time{now},
+			State:        []string{string(rivertype.JobStateAvailable)},
+			StuckHorizon: now,
+		})
+		require.NoError(t, err)
+		requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job.ID, "errors", "["+jsonLargeInteger+"]")
+	})
+
 	// SQLite can hold a non-array errors value on a stuck job. Rescue must
 	// preserve it and append the rescue error while updating the whole batch.
 	t.Run("JobRescueMany_NonArrayErrorsWrapped", func(t *testing.T) {
@@ -1297,6 +1322,18 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 			require.Equal(t, "unique-key", string(jobUpdated.UniqueKey))
 		})
 
+		t.Run("MetadataUpdatesLargeInteger", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+
+			job := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Metadata: []byte(`{}`), State: new(rivertype.JobStateRunning)})
+
+			_, err := exec.JobSetStateIfRunningMany(ctx, setStateManyParams(riverdriver.JobSetStateCompleted(job.ID, time.Now().UTC(), []byte(jsonLargeInteger))))
+			require.NoError(t, err)
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job.ID, "metadata", jsonLargeInteger)
+		})
+
 		t.Run("StoresMetadataUpdates", func(t *testing.T) {
 			t.Parallel()
 
@@ -1438,6 +1475,32 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 
 			require.Empty(t, jobsAfter[2].Errors)
 			require.Equal(t, sqliteMalformedValue, sqliteJobColumnText(ctx, t, exec, notRunningJob.ID, "metadata"))
+		})
+
+		t.Run("LargeInteger", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+
+			// The second job has neither errors nor metadata updates, and must
+			// keep its own.
+			job1 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Metadata: []byte(`{}`), State: new(rivertype.JobStateRunning)})
+			job2 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Metadata: []byte(jsonLargeInteger), State: new(rivertype.JobStateRunning)})
+
+			now := time.Now().UTC()
+
+			_, err := exec.JobSetStateIfRunningMany(ctx, setStateManyParams(
+				riverdriver.JobSetStateErrorRetryable(job1.ID, now, []byte(jsonLargeInteger), []byte(jsonLargeInteger)),
+				riverdriver.JobSetStateCompleted(job2.ID, now, nil),
+			))
+			require.NoError(t, err)
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job1.ID, "errors", "["+jsonLargeInteger+"]")
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job1.ID, "metadata", jsonLargeInteger)
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job2.ID, "metadata", jsonLargeInteger)
+
+			job2, err = exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job2.ID})
+			require.NoError(t, err)
+			require.Empty(t, job2.Errors)
 		})
 
 		// SQLite only: a non-array `errors` value is wrapped in an array so that
@@ -2009,6 +2072,25 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 			require.Equal(t, 99, updatedJob.MaxAttempts)
 			require.JSONEq(t, `{"foo":"bar"}`, string(updatedJob.Metadata))
 			require.Equal(t, rivertype.JobStateDiscarded, updatedJob.State)
+		})
+
+		t.Run("LargeInteger", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+
+			job := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{})
+
+			_, err := exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+				ID:               job.ID,
+				ErrorsDoUpdate:   true,
+				Errors:           [][]byte{[]byte(jsonLargeInteger)},
+				MetadataDoUpdate: true,
+				Metadata:         []byte(jsonLargeInteger),
+			})
+			require.NoError(t, err)
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job.ID, "errors", "["+jsonLargeInteger+"]")
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job.ID, "metadata", jsonLargeInteger)
 		})
 
 		t.Run("NoArgs", func(t *testing.T) {

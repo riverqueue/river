@@ -9,14 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fixed large numbers in job args being silently changed on Postgres when using `riverdatabasesql` with pgx. [PR #1664](https://github.com/riverqueue/river/pull/1664).
+- Fixed `riverdatabasesql` silently changing large numbers in job metadata, including `RecordOutput` output and resumable job cursors, when its `*sql.DB` was opened with pgx. [PR #1669](https://github.com/riverqueue/river/pull/1669).
 
-  This affects ordinary struct args. For example, a job inserted with an `int64` ID of `1234567890123456789` was stored with `1234567890123456800`, so its worker received the wrong ID. No error was returned. It happened on every insert, single or bulk, because pgx's `database/sql` driver converted each number in the args to a `float64` on the way to the database. That's exact for integers up to 9,007,199,254,740,992 (2^53) in either direction, but many larger ones were changed to a nearby value, and decimals with more digits than a `float64` can hold lost some of them. Numbers encoded as JSON strings weren't affected.
+  **If you use `riverpgxv5`, you aren't affected.** This only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`.
 
-  You're affected if you pass `riverdatabasesql` a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`, and your args contain numbers like these. `riverpgxv5`, `riverdatabasesql` with `lib/pq`, and SQLite stored them correctly. After upgrading, new jobs are stored exactly, with no other change needed. Jobs inserted earlier keep the changed number, which can't be recovered from the job. If any still need to run, cancel them and insert them again with the original args.
-- Fixed job args that aren't a JSON object, such as a string or `null`, being changed or rejected on SQLite, and on Postgres when using `riverdatabasesql` with pgx. [PR #1664](https://github.com/riverqueue/river/pull/1664).
+  The same numbers were at risk as in job args below. For example, a cursor of `1234567890123456789` was stored as `1234567890123456800` without error. Depending on which way the cursor was rounded, a resumable job could skip work or repeat it.
 
-  Strings that look like other JSON were silently stored as that JSON: `"5"` became the number `5`, and `"[1]"` became a list. On SQLite, `true` also became `1`. Other strings and `null` failed to insert. Args are now stored exactly as encoded.
+  After upgrading, new metadata is stored exactly. Original values can't be recovered from the job, so a job waiting to retry still continues from the changed cursor.
+- Fixed `riverdatabasesql` silently changing large numbers in job args when its `*sql.DB` was opened with pgx. [PR #1664](https://github.com/riverqueue/river/pull/1664).
+
+  **If you use `riverpgxv5`, you aren't affected.** This only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`.
+
+  Conversion to `float64` could round integers beyond ±2^53 and decimals with more digits than a `float64` can hold. For example, an `int64` ID of `1234567890123456789` in ordinary struct args was stored as `1234567890123456800` without error.
+
+  After upgrading, new args are stored exactly. Original values can't be recovered from existing jobs. If any affected jobs still need to run, cancel them and insert them again with the original args.
+- Fixed job args that aren't a JSON object, such as a string or `null`, being changed or rejected on SQLite, and by `riverdatabasesql` on Postgres when its `*sql.DB` was opened with pgx. [PR #1664](https://github.com/riverqueue/river/pull/1664).
+
+  **If you use `riverpgxv5`, you aren't affected.** On Postgres, this only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`.
+
+  For example, the string `"5"` was stored as the number `5` without error. On SQLite, `true` also became `1`. Other strings and `null` failed to insert. New args are now stored exactly as encoded, but upgrading can't recover values already changed.
 - Fixed `UniqueOpts.ByArgs` rejecting job args that aren't a struct, such as a slice or string. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 
   Args that don't encode to a JSON object are hashed whole, as encoded. Unique keys for args that encode to an object are unchanged.
