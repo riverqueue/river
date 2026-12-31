@@ -11,26 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed `riverdatabasesql` silently changing large numbers in job metadata, including `RecordOutput` output and resumable job cursors, when its `*sql.DB` was opened with pgx. [PR #1669](https://github.com/riverqueue/river/pull/1669).
 
-  **If you use `riverpgxv5`, you aren't affected.** This only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`.
+  **If you use `riverpgxv5`, you aren't affected.** This only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`. pgx's `exec` and `simple_protocol` query modes weren't affected either.
 
   The same numbers were at risk as in job args below. For example, a cursor of `1234567890123456789` was stored as `1234567890123456800` without error. Depending on which way the cursor was rounded, a resumable job could skip work or repeat it.
 
   After upgrading, new metadata is stored exactly. Original values can't be recovered from the job, so a job waiting to retry still continues from the changed cursor.
 - Fixed `riverdatabasesql` silently changing large numbers in job args when its `*sql.DB` was opened with pgx. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 
-  **If you use `riverpgxv5`, you aren't affected.** This only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`.
+  **If you use `riverpgxv5`, you aren't affected.** This only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`. pgx's `exec` and `simple_protocol` query modes weren't affected either.
 
   Conversion to `float64` could round integers beyond ±2^53 and decimals with more digits than a `float64` can hold. For example, an `int64` ID of `1234567890123456789` in ordinary struct args was stored as `1234567890123456800` without error.
 
   After upgrading, new args are stored exactly. Original values can't be recovered from existing jobs. If any affected jobs still need to run, cancel them and insert them again with the original args.
 - Fixed job args that aren't a JSON object, such as a string or `null`, being changed or rejected on SQLite, and by `riverdatabasesql` on Postgres when its `*sql.DB` was opened with pgx. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 
-  **If you use `riverpgxv5`, you aren't affected.** On Postgres, this only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`.
+  **If you use `riverpgxv5`, you aren't affected.** On Postgres, this only happened when `riverdatabasesql` was given a `*sql.DB` opened with pgx, as in `sql.Open("pgx", ...)`, and not in pgx's `exec` and `simple_protocol` query modes.
 
-  For example, the string `"5"` was stored as the number `5` without error. On SQLite, `true` also became `1`. Other strings and `null` failed to insert. New args are now stored exactly as encoded, but upgrading can't recover values already changed.
+  For example, the string `"5"` was stored as the number `5` without error. On SQLite, `true` also became `1`, and large numbers could be rounded, such as `12345678901234567.89` to `12345678901234568.0`. Other strings and `null` failed to insert. New args are now stored exactly as encoded, but upgrading can't recover values already changed.
 - Fixed `UniqueOpts.ByArgs` rejecting job args that aren't a struct, such as a slice or string. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 
-  Args that don't encode to a JSON object are hashed whole, as encoded. Unique keys for args that encode to an object are unchanged.
+  Args that don't encode to a JSON object are hashed whole, as encoded, except that an empty list is still hashed as `{}`. Unique keys for args that encode to an object are unchanged.
 - Fixed the cleanup of unused queues comparing the database's timestamps with the client's clock. The cutoff is now based on the database's clock, so a leader whose clock is far ahead no longer removes queues that are still in use. [PR #1661](https://github.com/riverqueue/river/pull/1661).
 - Fixed a duplicate unique job blocking the job scheduler, so that scheduled and retryable jobs stopped running. [PR #1654](https://github.com/riverqueue/river/pull/1654).
 

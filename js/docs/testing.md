@@ -55,6 +55,17 @@ match, { tx })` and `requireNotInsertedInDatabase` make the same assertions on
 the jobs a client persisted; pass `tx` to look inside a transaction that hasn't
 committed.
 
+These helpers match and return `args` as the producer passed them, even if one
+of the client's plugins stores them in another form, such as encrypted. To check
+what is stored, read `job.args` from an entry in `insertions` or from
+`client.jobs.get`. The helpers can't find the plugins, and use the stored form,
+if you pass a copy of an entry's `job`, or a wrapper such as
+`{ jobs: client.jobs }` instead of the River client itself.
+
+When `requireInserted` or `requireManyInserted` compares `args` and fails, its
+message includes them as the producer passed them, even if they're stored
+encrypted.
+
 ## Workers
 
 `testJob` builds the job a handler would receive, validating producer input

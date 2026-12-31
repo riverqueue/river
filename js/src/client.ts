@@ -408,6 +408,37 @@ export interface ClientConstructor {
   readonly prototype: Client;
 }
 
+/** Returns a stored row with the args its producer passed. */
+export type StoredJobReader = (job: JobRow) => JobRow;
+
+/**
+ * Key of a client's {@link StoredJobReader}. Every loaded copy of riverqueue
+ * shares it, so that a client from another copy isn't taken for one without
+ * argument transforms.
+ */
+const STORED_JOB_READER = Symbol.for("riverqueue.stored-job-reader");
+
+/**
+ * A function that undoes `client`'s argument transforms on a stored row, as
+ * `insert` does for the row it returns. Undefined if the client has no
+ * transforms, or isn't a River client. It doesn't keep the client alive.
+ */
+export function storedJobReader(client: object): StoredJobReader | undefined {
+  // Not a plain read, which some proxies of a client reject or wrap.
+  return Object.getOwnPropertyDescriptor(client, STORED_JOB_READER)?.value as
+    StoredJobReader | undefined;
+}
+
+/** Apart from the client, so that the reader doesn't keep it alive. */
+function createStoredJobReader(
+  transformers: readonly Readonly<JobArgsTransformer>[]
+): StoredJobReader {
+  return (job) => ({
+    ...job,
+    args: transformJobArgsForRead(transformers, job.kind, job.args),
+  });
+}
+
 /**
  * @internal The client implementation behind {@link Client}, which
  * `PilotClient` extends.
@@ -442,6 +473,8 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
   readonly #pilotQueueParser: PilotQueueParser | undefined;
   /** Each configured queue's settings parsed by the pilot. */
   readonly #pilotQueueSettings: Readonly<Record<string, unknown>>;
+  /** Undoes the argument transforms on a stored row, if there are any. */
+  readonly #readStoredJob: StoredJobReader | undefined;
   readonly #runtimeOptions: Readonly<RuntimeSettings>;
   #runtime: RuntimeController | undefined;
 
@@ -578,6 +611,14 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
     this.#jobArgsTransformers = Object.freeze(
       getJobArgsTransformers(this.#runtimeOptions.plugins)
     );
+    if (this.#jobArgsTransformers.length > 0) {
+      this.#readStoredJob = createStoredJobReader(this.#jobArgsTransformers);
+      // For storedJobReader. A property, unlike a getter that reads a private
+      // field, also works through a proxy of the client.
+      Object.defineProperty(this, STORED_JOB_READER, {
+        value: this.#readStoredJob,
+      });
+    }
     this.#jobInsertMetadataTransformers = Object.freeze(
       getJobInsertMetadataTransformers(this.#runtimeOptions.plugins)
     );
@@ -1052,16 +1093,8 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
     const storageResults = await invoke();
     const results: DriverInsertResult[] = [];
     for (const result of storageResults) {
-      const args = transformJobArgsForRead(
-        this.#jobArgsTransformers,
-        result.job.kind,
-        result.job.args
-      );
-      results.push(
-        args === result.job.args
-          ? result
-          : { ...result, job: { ...result.job, args } }
-      );
+      const job = this.#readStoredJob?.(result.job) ?? result.job;
+      results.push(job === result.job ? result : { ...result, job });
     }
     return results;
   }

@@ -47,8 +47,9 @@ export interface ExpectedInsertion<
 /** Fields an inserted job must match; omitted fields are not compared. */
 export interface InsertedJobMatch<Definition extends JobDefinition> {
   /**
-   * Args that must be equal (compared as JSON): the given top-level fields of
-   * an object, or the whole value of any other args.
+   * Args as a producer passes them, which must be equal (compared as JSON):
+   * the given top-level fields of an object, or the whole value of any other
+   * args.
    */
   readonly args?: JobDefinitionInput<Definition> extends infer Args
     ? Args extends readonly unknown[]
@@ -75,7 +76,11 @@ export interface InsertedJobMatch<Definition extends JobDefinition> {
 ## `InsertionLog`
 
 ```ts
-/** A test client or its insertion log. */
+/**
+ * A test client or its insertion log. An array of its entries, or of copies of
+ * them, works too, but a copy of an entry's `job` is taken as it is: its args
+ * stay as stored.
+ */
 export type InsertionLog =
   Pick<TestClient, "insertions"> | readonly TestInsertion[];
 ```
@@ -94,8 +99,12 @@ export interface JobListingClient<Transaction = unknown> {
 ```ts
 /**
  * Assert that exactly one recorded insertion matches `definition` (and
- * `match`, when given) and return it with its producer args typed. Throws an
- * `AssertionError` describing the recorded jobs otherwise.
+ * `match`, when given) and return it. Throws an `AssertionError` describing
+ * the recorded jobs otherwise.
+ *
+ * The job's `args` are what the producer passed, like those of the job
+ * `client.insert` returns, even if a plugin stores them in another form. The
+ * recorded {@link TestInsertion} has them as stored.
  */
 export declare function requireInserted<Definition extends JobDefinition>(
   log: InsertionLog,
@@ -109,9 +118,16 @@ export declare function requireInserted<Definition extends JobDefinition>(
 ```ts
 /**
  * Assert that exactly one job in the database matches `definition` (and
- * `match`, when given) and return it with its producer args typed. Pass
- * `tx` to look inside a transaction that hasn't committed yet. Throws an
- * `AssertionError` otherwise.
+ * `match`, when given) and return it. Pass `tx` to look inside a transaction
+ * that hasn't committed yet. Throws an `AssertionError` otherwise.
+ *
+ * The job's `args` are what the producer passed, like those of the job
+ * `client.insert` returns, even if one of `client`'s plugins stores them in
+ * another form; `client.jobs` returns them as stored. Pass the River client
+ * itself for this: a wrapper such as `{ jobs: client.jobs }` has no plugins, so
+ * its jobs are matched and returned as stored. The args aren't validated,
+ * so a job stored by a producer with a different definition of the same kind
+ * can have args that don't match their type.
  */
 export declare function requireInsertedInDatabase<
   Definition extends JobDefinition,
@@ -131,7 +147,8 @@ export declare function requireInsertedInDatabase<
 ```ts
 /**
  * Assert that the recorded insertions are exactly `expected`, in order, and
- * return them.
+ * return them, with the args their producers passed like
+ * {@link requireInserted}.
  */
 export declare function requireManyInserted(
   log: InsertionLog,
@@ -158,7 +175,8 @@ export declare function requireNotInserted<Definition extends JobDefinition>(
 ```ts
 /**
  * Assert that no job in the database matches `definition` (and `match`,
- * when given).
+ * when given). Like {@link requireInsertedInDatabase}, it matches the args the
+ * producer passed only if `client` is the River client itself.
  */
 export declare function requireNotInsertedInDatabase<
   Definition extends JobDefinition,
@@ -212,7 +230,10 @@ export interface TestClientOptions<Transaction = unknown> extends Pick<
 ```ts
 /** One job recorded by a test client, with the transaction it was given. */
 export interface TestInsertion<Transaction = unknown> {
-  /** The row River would have persisted, with a deterministic ID. */
+  /**
+   * The row River would have persisted, with a deterministic ID. Its `args`
+   * are as stored, after any plugin that stores them in another form.
+   */
   readonly job: JobRow;
   /** The caller-owned transaction passed as `{ tx }`, if any. */
   readonly transaction: Transaction | undefined;

@@ -1,15 +1,21 @@
 import { AssertionError } from "node:assert";
 
 import {
+  Client,
   defineJob,
+  exactJsonNumber,
+  isJsonObject,
   PayloadValidationError,
   snooze,
   Workers,
   type InsertClient,
 } from "riverqueue";
-import { describe, expect, expectTypeOf, test } from "vitest";
+import { createJobArgsTransformPlugin } from "riverqueue/unstable-driver";
+import { describe, expect, expectTypeOf, test, vi } from "vitest";
 import { z } from "zod";
 
+import { SqliteDriver } from "../../driver/sqlite/src/index.js";
+import { createMigrator } from "../../migrate/src/index.js";
 import {
   createTestClient,
   requireInserted,
@@ -20,7 +26,11 @@ import {
   testJob,
   workOnce,
 } from "./index.js";
-import type { JobListingClient } from "./index.js";
+import type {
+  ExpectedInsertion,
+  JobListingClient,
+  TestInsertion,
+} from "./index.js";
 
 const emailJob = defineJob({
   defaults: { maxAttempts: 7, priority: 3, queue: "testing" },
@@ -29,6 +39,26 @@ const emailJob = defineJob({
     message: z.string().transform((message) => message.trim()),
   }),
 });
+
+const lookupJob = defineJob<{ id: number; note?: string }>()({
+  kind: "lookup",
+});
+
+/** Plugins that store the args `x` as `{ outer: { inner: x } }`. */
+const wrappingPlugins = ["inner", "outer"].map((key) =>
+  createJobArgsTransformPlugin({
+    name: key,
+    onInsert: ({ args, encodedArgs }) => ({
+      args: { [key]: args },
+      encodedArgs: `{"${key}":${encodedArgs}}`,
+    }),
+    onRead: ({ args }) => {
+      const value = isJsonObject(args) ? args[key] : undefined;
+      if (value === undefined) throw new TypeError(`expected ${key}`);
+      return value;
+    },
+  })
+);
 
 describe("testJob", () => {
   test("validates input like the runtime and applies definition defaults", async () => {
@@ -272,6 +302,176 @@ describe("createTestClient", () => {
     requireNotInserted(insertions, plain, { args: "null" });
   });
 
+  test("matches any fields of an object with a rawJSON field", async () => {
+    // It looks like an ExactJsonNumber to TypeScript, but is an ordinary object.
+    const imported = defineJob<{ rawJSON: string; source?: string }>()({
+      kind: "imported",
+    });
+    const { client, insertions } = createTestClient();
+    await client.insert(imported, { rawJSON: "1", source: "a" });
+    requireInserted(insertions, imported, { args: { source: "a" } });
+  });
+
+  test("asserts on producer args when a plugin stores another form", async () => {
+    const plain = defineJob({ kind: "plain" });
+    const { client, insertions } = createTestClient({
+      plugins: wrappingPlugins,
+    });
+    await client.insert(lookupJob, { id: 42, note: "first" });
+    const list = [1, exactJsonNumber("9007199254740993")];
+    await client.insert(plain, list);
+
+    const job = requireInserted(insertions, lookupJob, { args: { id: 42 } });
+    expectTypeOf(job.args).toEqualTypeOf<{ id: number; note?: string }>();
+    expect(job.args).toEqual({ id: 42, note: "first" });
+    expect(job.args.id.toFixed()).toBe("42");
+    requireInserted(insertions, plain, { args: list });
+    requireNotInserted(insertions, lookupJob, { args: { id: 43 } });
+    expect(() =>
+      requireInserted(insertions, lookupJob, { args: { id: 43 } })
+    ).toThrow('inserted: [{"args":{"id":42,"note":"first"}');
+    expect(
+      requireManyInserted(insertions, [
+        { args: { id: 42 }, job: lookupJob },
+        { args: list, job: plain },
+      ]).map(({ args }) => args)
+    ).toEqual([{ id: 42, note: "first" }, list]);
+
+    // The log itself has what would be stored.
+    expect(insertions.map(({ job }) => job.args)).toEqual([
+      { outer: { inner: { id: 42, note: "first" } } },
+      { outer: { inner: list } },
+    ]);
+  });
+
+  test("leaves other kinds as stored when a plugin stores another form", async () => {
+    const read: string[] = [];
+    const secret = defineJob({ kind: "secret" });
+    const unreadable = defineJob({ kind: "unreadable" });
+    const { client, insertions } = createTestClient({
+      plugins: [
+        createJobArgsTransformPlugin({
+          name: "hide",
+          onInsert: () => ({ args: "opaque", encodedArgs: '"opaque"' }),
+          onRead: ({ kind }) => {
+            read.push(kind);
+            if (kind === "unreadable") throw new Error("can't read args");
+            return kind === "lookup" ? { id: 42 } : { password: "hunter2" };
+          },
+        }),
+      ],
+    });
+    await client.insert(lookupJob, { id: 42 });
+    await client.insert(secret, { password: "hunter2" });
+    // The client can't return this job, but it has already been recorded.
+    await expect(client.insert(unreadable, {})).rejects.toThrow(
+      "can't read args"
+    );
+    read.length = 0;
+
+    requireInserted(insertions, lookupJob, { args: { id: 42 } });
+    requireNotInserted(insertions, lookupJob, { args: { id: 43 } });
+    expect(() =>
+      requireInserted(insertions, lookupJob, { args: { id: 43 } })
+    ).toThrow(
+      'inserted: [{"args":{"id":42},"kind":"lookup","queue":"default"},' +
+        '{"args":"opaque","kind":"secret","queue":"default"},' +
+        '{"args":"opaque","kind":"unreadable","queue":"default"}]'
+    );
+    // Once for each assertion, including the one that failed.
+    expect(read).toEqual(["lookup", "lookup", "lookup"]);
+
+    // Args aren't read or printed if another field rules the job out, or if
+    // the assertion doesn't compare them.
+    read.length = 0;
+    requireNotInserted(insertions, unreadable, {
+      args: { id: 1 },
+      queue: "other",
+    });
+    expect(() => {
+      requireNotInserted(insertions, unreadable);
+    }).toThrow(AssertionError);
+    expect(() =>
+      requireInserted(insertions, secret, {
+        args: { password: "hunter2" },
+        queue: "other",
+      })
+    ).toThrow('{"args":"opaque","kind":"secret","queue":"default"}');
+    expect(() =>
+      requireManyInserted(insertions, [
+        { args: { id: 42 }, job: lookupJob },
+        { job: secret, queue: "other" },
+        { job: unreadable },
+      ])
+    ).toThrow('found [{"args":"opaque","kind":"lookup","queue":"default"}');
+    expect(read).toEqual([]);
+    // Different kinds fail before any args are read.
+    expect(() =>
+      requireManyInserted(insertions, [{ job: lookupJob }, { job: secret }])
+    ).toThrow(AssertionError);
+    expect(() =>
+      requireManyInserted(insertions, [
+        { job: lookupJob },
+        { job: unreadable },
+        { job: secret },
+      ])
+    ).toThrow(AssertionError);
+    expect(read).toEqual([]);
+    // Args are read up to the first job that doesn't match.
+    expect(() =>
+      requireManyInserted(insertions, [
+        { args: { id: 43 }, job: lookupJob },
+        { job: secret },
+        { job: unreadable },
+      ])
+    ).toThrow(
+      'found [{"args":{"id":42},"kind":"lookup","queue":"default"},' +
+        '{"args":"opaque","kind":"secret","queue":"default"},'
+    );
+    expect(read).toEqual(["lookup"]);
+  });
+
+  test("rejects a missing expectation before reading args", async () => {
+    const { client, insertions } = createTestClient({
+      plugins: wrappingPlugins,
+    });
+    await client.insert(defineJob({ kind: "secret" }), { password: "hunter2" });
+    await client.insert(lookupJob, { id: 42 });
+
+    const expected = new Array<ExpectedInsertion>(2);
+    expect(() => requireManyInserted(insertions, expected)).toThrow(
+      AssertionError
+    );
+    expected[1] = { job: lookupJob, queue: "other" };
+    expect(() => requireManyInserted(insertions, expected)).toThrow(
+      '{"args":{"outer":{"inner":{"password":"hunter2"}}},"kind":"secret"'
+    );
+  });
+
+  test("rejects a missing insertion", async () => {
+    const { client, insertions } = createTestClient();
+    await client.insert(lookupJob, { id: 42 });
+    const log = new Array<TestInsertion>(2);
+    log[1] = insertions[0] as TestInsertion;
+    expect(() =>
+      requireManyInserted(log, [{ job: lookupJob }, { job: lookupJob }])
+    ).toThrow(AssertionError);
+    expect(requireInserted(log, lookupJob).args).toEqual({ id: 42 });
+  });
+
+  test("asserts on producer args in copied insertions", async () => {
+    const { client, insertions } = createTestClient({
+      plugins: wrappingPlugins,
+    });
+    await client.insert(lookupJob, { id: 42 });
+
+    const copied = insertions.map((insertion) => ({ ...insertion }));
+    expect(requireInserted(copied, lookupJob).args).toEqual({ id: 42 });
+    expect(() => {
+      requireNotInserted(copied, lookupJob, { args: { id: 42 } });
+    }).toThrow(AssertionError);
+  });
+
   test("runs insert options, hooks, middleware, and plugins", async () => {
     const seen: string[] = [];
     const { client, insertions } = createTestClient({
@@ -297,7 +497,118 @@ describe("createTestClient", () => {
   });
 });
 
+test("assertions from another copy of the package use producer args", async () => {
+  const { client: testClient, insertions } = createTestClient({
+    plugins: wrappingPlugins,
+  });
+  await testClient.insert(lookupJob, { id: 42 });
+  using driver = SqliteDriver.memory();
+  await createMigrator(driver).migrateUp();
+  const client = new Client(driver, { plugins: wrappingPlugins });
+  await client.insert(lookupJob, { id: 42 });
+
+  vi.resetModules();
+  const copy = await import("./index.js");
+  expect(copy.requireInserted).not.toBe(requireInserted);
+  const match = { args: { id: 42 } };
+  expect(copy.requireInserted(insertions, lookupJob, match).args).toEqual({
+    id: 42,
+  });
+  expect(
+    (await copy.requireInsertedInDatabase(client, lookupJob, match)).args
+  ).toEqual({ id: 42 });
+});
+
 describe("requireInsertedInDatabase", () => {
+  test("asserts on producer args when a plugin stores another form", async () => {
+    using driver = SqliteDriver.memory();
+    await createMigrator(driver).migrateUp();
+    const client = new Client(driver, { plugins: wrappingPlugins });
+    const { job: inserted } = await client.insert(lookupJob, { id: 42 });
+
+    const job = await requireInsertedInDatabase(client, lookupJob, {
+      args: { id: 42 },
+    });
+    expectTypeOf(job.args).toEqualTypeOf<{ id: number; note?: string }>();
+    expect(job.id).toBe(inserted.id);
+    expect(job.args.id.toFixed()).toBe("42");
+    await requireNotInsertedInDatabase(client, lookupJob, {
+      args: { id: 43 },
+    });
+    await expect(
+      requireNotInsertedInDatabase(client, lookupJob, { args: { id: 42 } })
+    ).rejects.toThrow(AssertionError);
+
+    // A wrapper hides the client's plugins, so its jobs stay as stored.
+    const wrapper = { jobs: client.jobs };
+    await requireNotInsertedInDatabase(wrapper, lookupJob, {
+      args: { id: 42 },
+    });
+    expect((await requireInsertedInDatabase(wrapper, lookupJob)).args).toEqual({
+      outer: { inner: { id: 42 } },
+    });
+
+    // The client still returns what is stored.
+    expect((await client.jobs.get(job.id))?.args).toEqual({
+      outer: { inner: { id: 42 } },
+    });
+  });
+
+  test("reads args only of jobs whose other fields match", async () => {
+    using driver = SqliteDriver.memory();
+    await createMigrator(driver).migrateUp();
+    // Reads what the plugin stores, but inserts args unchanged.
+    const readOnly = createJobArgsTransformPlugin({
+      name: "read-only",
+      onRead: ({ args }) => {
+        if (!isJsonObject(args) || args.value === undefined) {
+          throw new Error("can't read args");
+        }
+        return { id: args.value };
+      },
+    });
+    const writer = new Client(driver);
+    const stored = defineJob({ kind: lookupJob.kind });
+    await writer.insert(stored, { bad: true }, { queue: "old" });
+    await writer.insert(stored, { value: 42 }, { queue: "new" });
+
+    const client = new Client(driver, { plugins: [readOnly] });
+    for (const match of [
+      { queue: "new" },
+      { args: { id: 42 }, queue: "new" },
+    ]) {
+      const job = await requireInsertedInDatabase(client, lookupJob, match);
+      expect(job.args).toEqual({ id: 42 });
+    }
+    await requireNotInsertedInDatabase(client, lookupJob, { queue: "other" });
+    await expect(
+      requireNotInsertedInDatabase(client, lookupJob, { args: { id: 42 } })
+    ).rejects.toThrow("can't read args");
+  });
+
+  test("works through a proxy of the client", async () => {
+    using driver = SqliteDriver.memory();
+    await createMigrator(driver).migrateUp();
+    for (const [id, plugins] of [[], wrappingPlugins].entries()) {
+      const client = new Client(driver, { plugins });
+      await client.insert(lookupJob, { id }, { queue: `queue_${id}` });
+      // One that rejects unknown properties, and binds methods to the client.
+      const proxy = new Proxy(client, {
+        get: (target, key) => {
+          if (!(key in target)) throw new Error(`unknown ${String(key)}`);
+          const value: unknown = Reflect.get(target, key, target);
+          return typeof value === "function"
+            ? (value.bind(target) as unknown)
+            : value;
+        },
+      });
+      const job = await requireInsertedInDatabase(proxy, lookupJob, {
+        queue: `queue_${id}`,
+      });
+      expect(job.args).toEqual({ id });
+    }
+  });
+
   test("pages through persisted jobs, optionally inside a transaction", async () => {
     const tx = { transaction: true };
     const listed: unknown[] = [];

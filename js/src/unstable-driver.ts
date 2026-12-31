@@ -120,7 +120,8 @@ export {
   jobListKeysetSql,
 } from "./query.js";
 export { createResumable, finishResumable } from "./resumable.js";
-export { buildUniqueKey, encodeUniqueArgs } from "./client.js";
+export { buildUniqueKey, encodeUniqueArgs, storedJobReader } from "./client.js";
+export type { StoredJobReader } from "./client.js";
 export {
   uniqueBitmaskFromStates,
   uniqueBitmaskToStates,

@@ -59,6 +59,7 @@ import {
   finishResumable,
   jsonValuesEqual,
   registerDriver,
+  storedJobReader,
   workerRegistration,
 } from "riverqueue/unstable-driver";
 import type {
@@ -66,11 +67,15 @@ import type {
   InsertDriver,
   InsertDriverOptions,
   JobInsertParams,
+  StoredJobReader,
 } from "riverqueue/unstable-driver";
 
 /** One job recorded by a test client, with the transaction it was given. */
 export interface TestInsertion<Transaction = unknown> {
-  /** The row River would have persisted, with a deterministic ID. */
+  /**
+   * The row River would have persisted, with a deterministic ID. Its `args`
+   * are as stored, after any plugin that stores them in another form.
+   */
   readonly job: JobRow;
   /** The caller-owned transaction passed as `{ tx }`, if any. */
   readonly transaction: Transaction | undefined;
@@ -132,22 +137,22 @@ export function createTestClient<Transaction = unknown>(
     ...(now === undefined ? {} : { now }),
     ...(startingId === undefined ? {} : { startingId }),
   });
-  return {
-    client: new Client(driver, {
-      ...(defaultInsertOptions === undefined ? {} : { defaultInsertOptions }),
-      ...(hooks === undefined ? {} : { hooks }),
-      ...(insertMiddleware === undefined ? {} : { insertMiddleware }),
-      ...(plugins === undefined ? {} : { plugins }),
-    }),
-    insertions: driver.insertions,
-  };
+  const client = new Client(driver, {
+    ...(defaultInsertOptions === undefined ? {} : { defaultInsertOptions }),
+    ...(hooks === undefined ? {} : { hooks }),
+    ...(insertMiddleware === undefined ? {} : { insertMiddleware }),
+    ...(plugins === undefined ? {} : { plugins }),
+  });
+  driver.readStoredJob = storedJobReader(client);
+  return { client, insertions: driver.insertions };
 }
 
 /** Fields an inserted job must match; omitted fields are not compared. */
 export interface InsertedJobMatch<Definition extends JobDefinition> {
   /**
-   * Args that must be equal (compared as JSON): the given top-level fields of
-   * an object, or the whole value of any other args.
+   * Args as a producer passes them, which must be equal (compared as JSON):
+   * the given top-level fields of an object, or the whole value of any other
+   * args.
    */
   readonly args?: JobDefinitionInput<Definition> extends infer Args
     ? Args extends readonly unknown[]
@@ -170,27 +175,37 @@ export interface InsertedJobMatch<Definition extends JobDefinition> {
   readonly tags?: readonly string[];
 }
 
-/** A test client or its insertion log. */
+/**
+ * A test client or its insertion log. An array of its entries, or of copies of
+ * them, works too, but a copy of an entry's `job` is taken as it is: its args
+ * stay as stored.
+ */
 export type InsertionLog =
   Pick<TestClient, "insertions"> | readonly TestInsertion[];
 
 /**
  * Assert that exactly one recorded insertion matches `definition` (and
- * `match`, when given) and return it with its producer args typed. Throws an
- * `AssertionError` describing the recorded jobs otherwise.
+ * `match`, when given) and return it. Throws an `AssertionError` describing
+ * the recorded jobs otherwise.
+ *
+ * The job's `args` are what the producer passed, like those of the job
+ * `client.insert` returns, even if a plugin stores them in another form. The
+ * recorded {@link TestInsertion} has them as stored.
  */
 export function requireInserted<Definition extends JobDefinition>(
   log: InsertionLog,
   definition: Definition,
   match: InsertedJobMatch<Definition> = {}
 ): JobRow<JobDefinitionInput<Definition>> {
-  const matches = findInserted(log, definition, match);
+  const { jobs, matches } = findInserted(log, definition, match);
   if (matches.length !== 1) {
     throw new AssertionError({
-      message: `expected exactly one inserted ${JSON.stringify(definition.kind)} job matching ${JSON.stringify(match)}, found ${matches.length}; inserted: ${describeLog(log)}`,
+      message: `expected exactly one inserted ${JSON.stringify(definition.kind)} job matching ${JSON.stringify(match)}, found ${matches.length}; inserted: ${describeJobs(jobs)}`,
     });
   }
-  return matches[0] as JobRow<JobDefinitionInput<Definition>>;
+  return readRecordedJob(matches[0] as JobRow) as JobRow<
+    JobDefinitionInput<Definition>
+  >;
 }
 
 /**
@@ -202,7 +217,7 @@ export function requireNotInserted<Definition extends JobDefinition>(
   definition: Definition,
   match: InsertedJobMatch<Definition> = {}
 ): void {
-  const matches = findInserted(log, definition, match);
+  const { matches } = findInserted(log, definition, match);
   if (matches.length > 0) {
     throw new AssertionError({
       message: `expected no inserted ${JSON.stringify(definition.kind)} job matching ${JSON.stringify(match)}, found ${matches.length}`,
@@ -217,9 +232,16 @@ export interface JobListingClient<Transaction = unknown> {
 
 /**
  * Assert that exactly one job in the database matches `definition` (and
- * `match`, when given) and return it with its producer args typed. Pass
- * `tx` to look inside a transaction that hasn't committed yet. Throws an
- * `AssertionError` otherwise.
+ * `match`, when given) and return it. Pass `tx` to look inside a transaction
+ * that hasn't committed yet. Throws an `AssertionError` otherwise.
+ *
+ * The job's `args` are what the producer passed, like those of the job
+ * `client.insert` returns, even if one of `client`'s plugins stores them in
+ * another form; `client.jobs` returns them as stored. Pass the River client
+ * itself for this: a wrapper such as `{ jobs: client.jobs }` has no plugins, so
+ * its jobs are matched and returned as stored. The args aren't validated,
+ * so a job stored by a producer with a different definition of the same kind
+ * can have args that don't match their type.
  */
 export async function requireInsertedInDatabase<
   Definition extends JobDefinition,
@@ -236,12 +258,16 @@ export async function requireInsertedInDatabase<
       message: `expected exactly one ${JSON.stringify(definition.kind)} job in the database matching ${JSON.stringify(match)}, found ${matches.length}`,
     });
   }
-  return matches[0] as JobRow<JobDefinitionInput<Definition>>;
+  const job = matches[0] as JobRow;
+  // Matching has already read the args if it compared them.
+  const read = match.args === undefined ? storedJobReader(client) : undefined;
+  return (read?.(job) ?? job) as JobRow<JobDefinitionInput<Definition>>;
 }
 
 /**
  * Assert that no job in the database matches `definition` (and `match`,
- * when given).
+ * when given). Like {@link requireInsertedInDatabase}, it matches the args the
+ * producer passed only if `client` is the River client itself.
  */
 export async function requireNotInsertedInDatabase<
   Definition extends JobDefinition,
@@ -270,27 +296,43 @@ export interface ExpectedInsertion<
 
 /**
  * Assert that the recorded insertions are exactly `expected`, in order, and
- * return them.
+ * return them, with the args their producers passed like
+ * {@link requireInserted}.
  */
 export function requireManyInserted(
   log: InsertionLog,
   expected: readonly ExpectedInsertion[]
 ): readonly JobRow[] {
-  const jobs = insertionsOf(log).map(({ job }) => job);
+  const jobs = recordedJobs(log);
+  // Read args, which undoes any transforms, only to compare them, once
+  // everything else matches and up to the first mismatch. An unreadable job
+  // can't hide another failure, and the message prints only args it compared.
   const ok =
     jobs.length === expected.length &&
-    expected.every((item, index) => {
+    // By index, because either array can lack an entry, which `every` skips.
+    [...expected.keys()].every((index) => {
+      const item = expected[index];
       const job = jobs[index];
       return (
-        job !== undefined && job.kind === item.job.kind && jobMatches(job, item)
+        item !== undefined &&
+        job !== undefined &&
+        job.kind === item.job.kind &&
+        fieldsMatch(job, item)
       );
+    }) &&
+    jobs.every((stored, index) => {
+      const item = expected[index];
+      if (item?.args === undefined) return true;
+      const job = readRecordedJob(stored);
+      jobs[index] = job;
+      return argsMatch(job, item);
     });
   if (!ok) {
     throw new AssertionError({
-      message: `expected inserted jobs ${JSON.stringify(expected.map(({ job }) => job.kind))}, found ${describeLog(log)}`,
+      message: `expected inserted jobs ${JSON.stringify(expected.map(({ job }) => job.kind))}, found ${describeJobs(jobs)}`,
     });
   }
-  return jobs;
+  return jobs.map(readRecordedJob);
 }
 
 /** Row fields that {@link testJob} lets a test override. */
@@ -557,12 +599,20 @@ function resolveHandler<Definition extends JobDefinition, Transaction>(
   };
 }
 
+/**
+ * Key of the reader of a job recorded by a client with args transforms. It's a
+ * registered symbol so that every loaded copy of this package finds it.
+ */
+const RECORDED_JOB_READER = Symbol.for("riverqueue.test.recorded-job-reader");
+
 class TestInsertDriver<Transaction> implements InsertDriver<Transaction> {
   declare readonly "~river"?: {
     readonly capability: "insert";
     readonly transaction: Transaction;
   };
   readonly insertions: TestInsertion<Transaction>[] = [];
+  /** Undoes the args transforms of the client using this driver, if any. */
+  readStoredJob: StoredJobReader | undefined;
   readonly #now: () => Temporal.Instant;
   #nextId: bigint;
 
@@ -597,7 +647,7 @@ class TestInsertDriver<Transaction> implements InsertDriver<Transaction> {
     options: InsertDriverOptions<Transaction>
   ): readonly DriverInsertResult[] {
     return params.map((item) => {
-      const job: JobRow = Object.freeze({
+      const job: JobRow = {
         args: item.args,
         attempt: 0,
         attemptedAt: null,
@@ -616,34 +666,69 @@ class TestInsertDriver<Transaction> implements InsertDriver<Transaction> {
         tags: item.tags,
         uniqueKey: item.uniqueKey,
         uniqueStates: item.uniqueStates,
-      });
+      };
+      if (this.readStoredJob !== undefined) {
+        // Not enumerable, so tests that print or compare the job don't see it.
+        Object.defineProperty(job, RECORDED_JOB_READER, {
+          value: this.readStoredJob,
+        });
+      }
+      Object.freeze(job);
       this.insertions.push(Object.freeze({ job, transaction: options.tx }));
       return { job, status: "inserted" };
     });
   }
 }
 
-function insertionsOf(log: InsertionLog): readonly TestInsertion[] {
-  return "insertions" in log ? log.insertions : log;
+/** The recorded jobs as stored, in a new array. */
+function recordedJobs(log: InsertionLog): JobRow[] {
+  const insertions = "insertions" in log ? log.insertions : log;
+  return insertions.map(({ job }) => job);
 }
 
+/**
+ * A recorded job with the args its producer passed. A job that has already been
+ * read has no reader, so it's returned as it is.
+ */
+function readRecordedJob(job: JobRow): JobRow {
+  const read = Object.getOwnPropertyDescriptor(job, RECORDED_JOB_READER)
+    ?.value as StoredJobReader | undefined;
+  return read?.(job) ?? job;
+}
+
+/**
+ * The recorded jobs, and those of them that match. A job's args are read, which
+ * undoes any transforms, only to compare them, once everything else matches.
+ * Other jobs stay as stored, so that an assertion neither fails on nor prints
+ * what a plugin hides in them.
+ */
 function findInserted<Definition extends JobDefinition>(
   log: InsertionLog,
   definition: Definition,
   match: InsertedJobMatch<Definition>
-): readonly JobRow[] {
-  return insertionsOf(log)
-    .map(({ job }) => job)
-    .filter((job) => job.kind === definition.kind && jobMatches(job, match));
+): { readonly jobs: readonly JobRow[]; readonly matches: readonly JobRow[] } {
+  const jobs = recordedJobs(log);
+  const matches: JobRow[] = [];
+  jobs.forEach((stored, index) => {
+    if (stored.kind !== definition.kind || !fieldsMatch(stored, match)) return;
+    const job = match.args === undefined ? stored : readRecordedJob(stored);
+    jobs[index] = job;
+    if (argsMatch(job, match)) matches.push(job);
+  });
+  return { jobs, matches };
 }
 
-/** Every persisted job of `definition`'s kind matching `match`. */
+/**
+ * Every persisted job of `definition`'s kind matching `match`. Their args are
+ * read, which undoes any of the client's transforms, only if `match` has args.
+ */
 async function findPersisted<Transaction>(
   client: JobListingClient<Transaction>,
   definition: JobDefinition,
   match: InsertedJobMatch<JobDefinition>,
   options: { readonly tx?: Transaction }
 ): Promise<JobRow[]> {
+  const read = match.args === undefined ? undefined : storedJobReader(client);
   const matches: JobRow[] = [];
   let after: string | null = null;
   do {
@@ -653,30 +738,38 @@ async function findPersisted<Transaction>(
       limit: 1_000,
       ...(options.tx === undefined ? {} : { tx: options.tx }),
     });
-    matches.push(...page.jobs.filter((job) => jobMatches(job, match)));
+    matches.push(
+      ...page.jobs
+        .filter((job) => fieldsMatch(job, match))
+        .map((job) => read?.(job) ?? job)
+        .filter((job) => argsMatch(job, match))
+    );
     after = page.nextCursor;
   } while (after !== null);
   return matches;
 }
 
-function jobMatches(
+/** Whether a job's args, already read, match. */
+function argsMatch(
   job: JobRow,
   match: InsertedJobMatch<JobDefinition>
 ): boolean {
-  if (match.args !== undefined) {
-    const args = toJsonValue(match.args);
-    if (!isJsonObject(args)) {
-      if (!jsonValuesEqual(job.args, args)) return false;
-    } else {
-      if (!isJsonObject(job.args)) return false;
-      for (const [key, value] of Object.entries(args)) {
-        const actual = job.args[key];
-        if (actual === undefined || !jsonValuesEqual(actual, value)) {
-          return false;
-        }
-      }
-    }
+  if (match.args === undefined) return true;
+  const args = toJsonValue(match.args);
+  if (!isJsonObject(args)) return jsonValuesEqual(job.args, args);
+  if (!isJsonObject(job.args)) return false;
+  for (const [key, value] of Object.entries(args)) {
+    const actual = job.args[key];
+    if (actual === undefined || !jsonValuesEqual(actual, value)) return false;
   }
+  return true;
+}
+
+/** Whether everything but a job's args matches. */
+function fieldsMatch(
+  job: JobRow,
+  match: InsertedJobMatch<JobDefinition>
+): boolean {
   if (match.metadata !== undefined) {
     const metadata = toJsonObject(match.metadata);
     for (const [key, value] of Object.entries(metadata)) {
@@ -698,13 +791,9 @@ function jobMatches(
   );
 }
 
-function describeLog(log: InsertionLog): string {
+function describeJobs(jobs: readonly JobRow[]): string {
   return JSON.stringify(
-    insertionsOf(log).map(({ job }) => ({
-      args: job.args,
-      kind: job.kind,
-      queue: job.queue,
-    }))
+    jobs.map(({ args, kind, queue }) => ({ args, kind, queue }))
   );
 }
 
