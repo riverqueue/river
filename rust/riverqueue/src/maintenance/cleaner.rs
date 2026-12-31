@@ -173,6 +173,10 @@ pub(crate) async fn standard_job_delete_before(
 }
 
 /// Runs the job cleaner's deletion on Postgres.
+///
+/// Rows are locked as they're selected so that a job retried meanwhile isn't
+/// deleted: a `DELETE` that waits for the retry would only recheck the ID.
+/// Jobs locked by another transaction are left for a later run.
 #[cfg(feature = "postgres")]
 pub(crate) async fn postgres_delete_finalized_jobs(
     connection: &mut sqlx::PgConnection,
@@ -189,15 +193,15 @@ pub(crate) async fn postgres_delete_finalized_jobs(
     let table = schema.qualify("river_job");
     let now = Timestamp::now();
     let result = sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM {table} WHERE id IN (\
+        "DELETE FROM {table} WHERE id = ANY(ARRAY(\
             SELECT id FROM {table} WHERE (\
                 (state = 'cancelled' AND $1 AND finalized_at < $2) OR \
                 (state = 'completed' AND $3 AND finalized_at < $4) OR \
                 (state = 'discarded' AND $5 AND finalized_at < $6)\
             ) AND NOT (queue = ANY($7::text[])) \
               AND ($8::text[] IS NULL OR queue = ANY($8::text[])) \
-            ORDER BY id LIMIT $9\
-         )"
+            ORDER BY id LIMIT $9 FOR UPDATE SKIP LOCKED\
+         ))"
     )))
     .bind(params.cancelled_before.is_some())
     .bind(jiff_sqlx::Timestamp::from(
@@ -250,7 +254,9 @@ pub(crate) async fn sqlite_delete_finalized_jobs(
 
 /// Deletes queue records that no client has touched within the retention.
 /// Active producers refresh `updated_at`, so their queues survive. Ages are
-/// measured with the database's clock, like Go.
+/// measured with the database's clock, like Go. Postgres rows are locked as
+/// they're selected, like in the job cleaner, so a queue refreshed meanwhile
+/// survives too.
 pub(super) async fn clean_queues(context: &ServiceContext) -> Result<(), MaintenanceError> {
     loop {
         let limit = batch_size(&context.breakers.queue_cleaner);
@@ -298,10 +304,10 @@ async fn clean_queues_batch(
                 &context.cancel,
                 TIMEOUT_DEFAULT,
                 sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
-                    "DELETE FROM {table} WHERE name IN (\
+                    "DELETE FROM {table} WHERE name = ANY(ARRAY(\
                         SELECT name FROM {table} WHERE updated_at < now() - make_interval(secs => $1) \
-                        ORDER BY name LIMIT $2\
-                     ) RETURNING name"
+                        ORDER BY name LIMIT $2 FOR UPDATE SKIP LOCKED\
+                     )) RETURNING name"
                 )))
                 .bind(retention.as_secs_f64())
                 .bind(limit)

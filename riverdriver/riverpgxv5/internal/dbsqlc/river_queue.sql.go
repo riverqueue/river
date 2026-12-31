@@ -58,13 +58,15 @@ func (q *Queries) QueueCreateOrSetUpdatedAt(ctx context.Context, db DBTX, arg *Q
 
 const queueDeleteExpired = `-- name: QueueDeleteExpired :many
 DELETE FROM /* TEMPLATE: schema */river_queue
-WHERE name IN (
+WHERE river_queue.name = ANY(ARRAY(
     SELECT name
     FROM /* TEMPLATE: schema */river_queue
     WHERE river_queue.updated_at < coalesce($1::timestamptz, now()) - make_interval(secs => $2)
     ORDER BY name ASC
     LIMIT $3::bigint
-)
+    FOR UPDATE
+    SKIP LOCKED
+))
 RETURNING name, created_at, metadata, paused_at, updated_at
 `
 

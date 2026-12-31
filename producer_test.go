@@ -1287,13 +1287,16 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		startProducer(t, ctx, ctx, producer)
 		producer.testSignals.ReportedProducerStatus.WaitOrTimeout()
 
-		// Delete the queue by using a future-dated current time:
-		_, err := bundle.exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{
-			Max:    100,
-			Now:    new(time.Now().Add(time.Minute)),
-			Schema: producer.config.Schema,
-		})
-		require.NoError(t, err)
+		// Delete the queue by using a future-dated current time. The delete skips
+		// the queue while the producer is reporting its status, so retry it.
+		require.Eventually(t, func() bool {
+			deletedQueueNames, err := bundle.exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{
+				Max:    100,
+				Now:    new(time.Now().Add(time.Minute)),
+				Schema: producer.config.Schema,
+			})
+			return err == nil && slices.Contains(deletedQueueNames, producer.config.Queue)
+		}, riversharedtest.WaitTimeout(), 10*time.Millisecond)
 
 		producer.testSignals.ReportedQueueStatus.WaitOrTimeout()
 		if producer.config.Notifier == nil {

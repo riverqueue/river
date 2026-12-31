@@ -170,15 +170,27 @@ UNION
 SELECT *
 FROM deleted_job;
 
+-- Notes on JobDeleteBefore:
+--
+-- The rows are locked as they're selected so that a job which is retried while
+-- it's being cleaned isn't deleted. Without the lock, `DELETE` waits for the
+-- retry to commit, and then only checks that the ID still matches. Jobs locked
+-- by another transaction are left for a later run.
+--
+-- `= ANY(ARRAY(...))` makes sure that the selection runs only once, and favors
+-- looking up its IDs in the primary key. With `IN (...)`, Postgres is more likely
+-- to scan the whole table for a large batch.
+;
+
 -- name: JobDeleteBefore :execresult
 DELETE FROM /* TEMPLATE: schema */river_job
-WHERE id IN (
+WHERE river_job.id = ANY(ARRAY(
     SELECT id
     FROM /* TEMPLATE: schema */river_job
     WHERE (
-            (state = 'cancelled' AND @cancelled_do_delete AND finalized_at < @cancelled_finalized_at_horizon::timestamptz) OR
-            (state = 'completed' AND @completed_do_delete AND finalized_at < @completed_finalized_at_horizon::timestamptz) OR
-            (state = 'discarded' AND @discarded_do_delete AND finalized_at < @discarded_finalized_at_horizon::timestamptz)
+            (state = 'cancelled' AND @cancelled_do_delete::boolean AND finalized_at < @cancelled_finalized_at_horizon::timestamptz) OR
+            (state = 'completed' AND @completed_do_delete::boolean AND finalized_at < @completed_finalized_at_horizon::timestamptz) OR
+            (state = 'discarded' AND @discarded_do_delete::boolean AND finalized_at < @discarded_finalized_at_horizon::timestamptz)
         )
         AND (
             @queues_excluded::text[] IS NULL
@@ -190,7 +202,9 @@ WHERE id IN (
         )
     ORDER BY id
     LIMIT @max::bigint
-);
+    FOR UPDATE
+    SKIP LOCKED
+));
 
 -- Notes on JobDeleteMany:
 --

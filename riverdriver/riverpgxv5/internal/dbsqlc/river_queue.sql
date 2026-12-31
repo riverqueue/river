@@ -24,15 +24,23 @@ SET
     updated_at = EXCLUDED.updated_at
 RETURNING *;
 
+-- Notes on QueueDeleteExpired:
+--
+-- The rows are locked as they're selected so that a queue which becomes active
+-- while it's being cleaned isn't deleted. See JobDeleteBefore.
+;
+
 -- name: QueueDeleteExpired :many
 DELETE FROM /* TEMPLATE: schema */river_queue
-WHERE name IN (
+WHERE river_queue.name = ANY(ARRAY(
     SELECT name
     FROM /* TEMPLATE: schema */river_queue
     WHERE river_queue.updated_at < coalesce(sqlc.narg('now')::timestamptz, now()) - make_interval(secs => @retention_period)
     ORDER BY name ASC
     LIMIT @max::bigint
-)
+    FOR UPDATE
+    SKIP LOCKED
+))
 RETURNING *;
 
 -- name: QueueGet :one

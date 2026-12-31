@@ -627,6 +627,56 @@ async fn scheduler_look_ahead_and_unique_conflicts() {
     database.cleanup().await;
 }
 
+/// Runs `delete` while an open transaction holds the locks taken by the
+/// `change` statement, then commits it. The delete has to finish while the
+/// transaction is open, so this fails if it waits for a changed row instead of
+/// skipping it.
+async fn delete_during_change(
+    database: &TestDatabase,
+    change: String,
+    delete: impl Future<Output = Result<(), super::MaintenanceError>>,
+) {
+    let mut transaction = database.pool.begin().await.unwrap();
+    let changed = sqlx::query(AssertSqlSafe(change))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+
+    tokio::time::timeout(Duration::from_secs(10), delete)
+        .await
+        .expect("the delete should skip rows locked by another transaction")
+        .unwrap();
+    transaction.commit().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_cleaner_keeps_job_retried_during_delete() {
+    let database = TestDatabase::new("rmt_cleaner_retry").await;
+    let client = database.client().build().unwrap();
+    let completed = || RawJob {
+        finalized_at: Some(hours_ago(48)),
+        state: "completed",
+        ..RawJob::default()
+    };
+    let deleted = database.insert_job(completed()).await;
+    let retried = database.insert_job(completed()).await;
+
+    delete_during_change(
+        &database,
+        format!(
+            "UPDATE {} SET state = 'available', finalized_at = NULL WHERE id = {retried}",
+            database.table("river_job")
+        ),
+        cleaner::clean_jobs(&context(&client, 100)),
+    )
+    .await;
+
+    assert_eq!(database.state(deleted).await, None);
+    assert_eq!(database.state(retried).await.as_deref(), Some("available"));
+    database.cleanup().await;
+}
+
 struct ExcludingPilot;
 
 impl Pilot for ExcludingPilot {
@@ -837,6 +887,36 @@ async fn queue_cleaner_keeps_active_queues() {
     .await
     .unwrap();
     assert_eq!(remaining, ["active"]);
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_cleaner_keeps_queue_updated_during_delete() {
+    let database = TestDatabase::new("rmt_queue_updated").await;
+    let client = database.client().build().unwrap();
+    let table = database.table("river_queue");
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {table} (name, created_at, metadata, updated_at) \
+         SELECT name, now(), '{{}}', now() - interval '25 hours' \
+         FROM unnest(ARRAY['expired', 'updated']) AS name"
+    )))
+    .execute(&database.pool)
+    .await
+    .unwrap();
+
+    delete_during_change(
+        &database,
+        format!("UPDATE {table} SET updated_at = now() WHERE name = 'updated'"),
+        cleaner::clean_queues(&context(&client, 100)),
+    )
+    .await;
+
+    let remaining: Vec<String> =
+        sqlx::query_scalar(AssertSqlSafe(format!("SELECT name FROM {table}")))
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, ["updated"]);
     database.cleanup().await;
 }
 

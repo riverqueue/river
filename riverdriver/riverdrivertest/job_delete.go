@@ -9,13 +9,17 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/testfactory"
 	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivertype"
 )
 
-func exerciseJobDelete[TTx any](ctx context.Context, t *testing.T, executorWithTx func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[TTx])) {
+func exerciseJobDelete[TTx any](ctx context.Context, t *testing.T,
+	driverWithSchema func(ctx context.Context, t *testing.T, opts *riverdbtest.TestSchemaOpts) (riverdriver.Driver[TTx], string),
+	executorWithTx func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[TTx]),
+) {
 	t.Helper()
 
 	type testBundle struct {
@@ -227,6 +231,42 @@ func exerciseJobDelete[TTx any](ctx context.Context, t *testing.T, executorWithT
 			require.ErrorIs(t, err, rivertype.ErrNotFound)
 			_, err = exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: discardedJob.ID})
 			require.NoError(t, err)
+		})
+
+		t.Run("KeepsJobRetriedDuringDelete", func(t *testing.T) {
+			t.Parallel()
+
+			driver, schema := driverWithSchema(ctx, t, nil)
+			if driver.DatabaseName() != riverdriver.DatabaseNamePostgres {
+				t.Skip("SQLite allows only one writer at a time, so a job can't change during a delete")
+			}
+			exec := driver.GetExecutor()
+
+			deletedJob := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{FinalizedAt: &beforeHorizon, Schema: schema, State: new(rivertype.JobStateCompleted)})
+			retriedJob := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{FinalizedAt: &beforeHorizon, Schema: schema, State: new(rivertype.JobStateCompleted)})
+
+			numDeleted := deleteDuringChange(ctx, t, exec,
+				func(execTx riverdriver.ExecutorTx) error {
+					_, err := execTx.JobRetry(ctx, &riverdriver.JobRetryParams{ID: retriedJob.ID, Schema: schema})
+					return err
+				},
+				func(ctx context.Context) (int, error) {
+					return exec.JobDeleteBefore(ctx, &riverdriver.JobDeleteBeforeParams{
+						CompletedDoDelete:           true,
+						CompletedFinalizedAtHorizon: horizon,
+						Max:                         100,
+						Schema:                      schema,
+					})
+				},
+			)
+			require.Equal(t, 1, numDeleted)
+
+			_, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: deletedJob.ID, Schema: schema})
+			require.ErrorIs(t, err, rivertype.ErrNotFound)
+
+			retriedJob, err = exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: retriedJob.ID, Schema: schema})
+			require.NoError(t, err)
+			require.Equal(t, rivertype.JobStateAvailable, retriedJob.State)
 		})
 
 		t.Run("QueuesExcluded", func(t *testing.T) {
