@@ -35,6 +35,7 @@ These apply in every language:
 - Review a lint rule before disabling it.
 - Document exported or public types, functions, and methods.
 - Don't reorganize existing code unless asked.
+- Keep developer comments out of the SQL that's sent to the database. Use code comments for SQL in code, and notes above the query in `.sql` files.
 
 ## Cross-Language Parity
 

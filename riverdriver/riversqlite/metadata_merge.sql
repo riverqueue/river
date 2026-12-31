@@ -1,5 +1,3 @@
--- Apply each supplied top-level value with jsonb_set, preserving JSON nulls.
--- Materialize the update list once; reevaluating it per step is costly on Turso.
 (WITH RECURSIVE
     original(doc) AS (
         SELECT CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata)

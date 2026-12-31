@@ -15,12 +15,8 @@ import (
 const jobCancel = `-- name: JobCancel :one
 UPDATE /* TEMPLATE: schema */river_job
 SET
-    -- If the job is actively running, we want to let its current client and
-    -- producer handle the cancellation. Otherwise, immediately cancel it.
     state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
     finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE coalesce(cast(?1 AS text), datetime('now', 'subsec')) END,
-    -- Mark the job as cancelled by query so that the rescuer knows not to
-    -- rescue it, even if it gets stuck in the running state:
     metadata = jsonb_set(metadata, '$.cancel_attempted_at', cast(?2 AS text))
 WHERE id = ?3
     AND state NOT IN ('cancelled', 'completed', 'discarded')
@@ -34,14 +30,18 @@ type JobCancelParams struct {
 	ID                int64
 }
 
-// Differs by necessity from other drivers because SQLite doesn't support
-// `UPDATE` inside CTEs so we can't retry if running but select otherwise.
-// Instead, the driver uses a transaction to optimisticaly try an update, but
-// perform a subsequent fetch on a not found to return the right status.
+// Notes on JobCancel:
 //
-// I had to invert the last 'AND' expression below (was an 'ANT NOT) due to an
-// sqlc bug. Something about sqlc's SQLite parser cannot detect a parameter
-// inside an `AND NOT`.
+// Differs by necessity from other drivers because SQLite doesn't support
+// `UPDATE` inside CTEs, so we can't cancel a job but select it if it's already
+// finalized. Instead, the driver uses a transaction to optimistically try an
+// update, but perform a subsequent fetch on a not found to return the job as is.
+//
+// If the job is actively running, we want to let its current client and producer
+// handle the cancellation. Otherwise, immediately cancel it.
+//
+// `cancel_attempted_at` marks the job as cancelled by query so that the rescuer
+// knows not to rescue it, even if it gets stuck in the running state.
 func (q *Queries) JobCancel(ctx context.Context, db DBTX, arg *JobCancelParams) (*RiverJob, error) {
 	row := db.QueryRowContext(ctx, jobCancel, arg.Now, arg.CancelAttemptedAt, arg.ID)
 	var i RiverJob
@@ -178,15 +178,18 @@ const jobDelete = `-- name: JobDelete :one
 DELETE
 FROM /* TEMPLATE: schema */river_job
 WHERE id = ?1
-    -- Do not touch running jobs:
     AND river_job.state != 'running'
 RETURNING id, json(args), attempt, attempted_at, json(attempted_by), created_at, json(errors), finalized_at, kind, max_attempts, json(metadata), priority, queue, state, scheduled_at, json(tags), unique_key, unique_states
 `
 
+// Notes on JobDelete:
+//
 // Differs by necessity from other drivers because SQLite doesn't support
-// `DELETE` inside CTEs so we can't delete if running but select otherwise.
-// Instead, the driver uses a transaction to optimisticaly try a delete, but
+// `DELETE` inside CTEs, so we can't delete a job but select it if it's running.
+// Instead, the driver uses a transaction to optimistically try a delete, but
 // perform a subsequent fetch on a not found to return the right status.
+//
+// Running jobs are left alone.
 func (q *Queries) JobDelete(ctx context.Context, db DBTX, id int64) (*RiverJob, error) {
 	row := db.QueryRowContext(ctx, jobDelete, id)
 	var i RiverJob
@@ -326,11 +329,7 @@ UPDATE /* TEMPLATE: schema */river_job
 SET
     attempt = river_job.attempt + 1,
     attempted_at = coalesce(cast(?1 AS text), datetime('now', 'subsec')),
-
-    -- This is replaced in the driver to work around sqlc bugs for SQLite. See
-    -- comments there for more details.
     attempted_by = /* TEMPLATE_BEGIN: attempted_by_clause */ attempted_by /* TEMPLATE_END */,
-
     state = 'running'
 WHERE id IN (
     SELECT id
@@ -397,6 +396,8 @@ type JobGetAvailableRow struct {
 	UniqueStates *int64
 }
 
+// Notes on JobGetAvailable:
+//
 // Differs from the Postgres version in that we don't have `FOR UPDATE SKIP
 // LOCKED`. It doesn't exist in SQLite, but more aptly, there's only one writer
 // on SQLite at a time, so nothing else has the rows locked.
@@ -409,9 +410,11 @@ type JobGetAvailableRow struct {
 // driver then reports as undecodable so the job's attempt can be failed.
 // River writes these columns as JSONB blobs, so only text values are checked
 // with `json_valid` (its flags for checking JSONB aren't supported by every
-// SQLite implementation River runs on). Queries that handle jobs of any state,
-// like completion and rescue, do the same, and leave invalid values in place
-// rather than update them.
+// SQLite implementation River runs on). Completion and rescue do the same, and
+// leave invalid metadata in place rather than update it.
+//
+// The value of `attempted_by` is replaced in the driver to work around sqlc bugs
+// for SQLite. See comments there for more details.
 func (q *Queries) JobGetAvailable(ctx context.Context, db DBTX, arg *JobGetAvailableParams) ([]*JobGetAvailableRow, error) {
 	rows, err := db.QueryContext(ctx, jobGetAvailable,
 		arg.Now,
@@ -615,14 +618,16 @@ const jobGetCancelRequested = `-- name: JobGetCancelRequested :many
 SELECT id
 FROM /* TEMPLATE: schema */river_job
 WHERE id IN (/*SLICE:id*/?)
-    -- A malformed text value must not fail the cancellation lookup for
-    -- other jobs in the fetched batch.
     AND (CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata)
               THEN NULL ELSE metadata -> 'cancel_attempted_at' END) IS NOT NULL
     AND state = 'running'
 ORDER BY id
 `
 
+// Notes on JobGetCancelRequested:
+//
+// A malformed text value in `metadata` must not fail the cancellation lookup for
+// other jobs in the fetched batch.
 func (q *Queries) JobGetCancelRequested(ctx context.Context, db DBTX, id []int64) ([]int64, error) {
 	query := jobGetCancelRequested
 	var queryParams []interface{}
@@ -711,6 +716,8 @@ type JobGetStuckRow struct {
 	UniqueStates *int64
 }
 
+// Notes on JobGetStuck:
+//
 // Lists columns out to tolerate values that aren't valid JSON. See
 // JobGetAvailable.
 func (q *Queries) JobGetStuck(ctx context.Context, db DBTX, arg *JobGetStuckParams) ([]*JobGetStuckRow, error) {
@@ -799,8 +806,6 @@ ON CONFLICT (unique_key)
                 WHEN 'scheduled' THEN unique_states & (1 << 7)
                 ELSE 0
             END >= 1
-    -- Something needs to be updated for a row to be returned on a conflict.
-    -- Keep the existing kind, which may differ under ` + "`" + `ExcludeKind` + "`" + `.
     DO UPDATE SET kind = river_job.kind
 RETURNING id, json(args), attempt, attempted_at, json(attempted_by), created_at, json(errors), finalized_at, kind, max_attempts, json(metadata), priority, queue, state, scheduled_at, json(tags), unique_key, unique_states
 `
@@ -821,6 +826,10 @@ type JobInsertFastParams struct {
 	UniqueStates *int64
 }
 
+// Notes on JobInsertFast:
+//
+// Something needs to be updated for a row to be returned on a conflict. Keep the
+// existing kind, which may differ under `ExcludeKind`.
 func (q *Queries) JobInsertFast(ctx context.Context, db DBTX, arg *JobInsertFastParams) (*RiverJob, error) {
 	row := db.QueryRowContext(ctx, jobInsertFast,
 		arg.ID,
@@ -907,8 +916,6 @@ ON CONFLICT (unique_key)
                 WHEN 'scheduled' THEN unique_states & (1 << 7)
                 ELSE 0
             END >= 1
-    -- Something needs to be updated for a row to be returned on a conflict.
-    -- Keep the existing kind, which may differ under ` + "`" + `ExcludeKind` + "`" + `.
     DO UPDATE SET kind = river_job.kind
 RETURNING id, json(args), attempt, attempted_at, json(attempted_by), created_at, json(errors), finalized_at, kind, max_attempts, json(metadata), priority, queue, state, scheduled_at, json(tags), unique_key, unique_states
 `
@@ -918,6 +925,9 @@ RETURNING id, json(args), attempt, attempted_at, json(attempted_by), created_at,
 // Args may be any JSON value, so they're read with `->` here and in the other bulk
 // inserts. `json_extract` converts scalars to SQL values, losing their JSON type.
 // For example, the string `"5"` would be stored as the number `5`.
+//
+// Something needs to be updated for a row to be returned on a conflict. Keep the
+// existing kind, which may differ under `ExcludeKind`.
 func (q *Queries) JobInsertFastMany(ctx context.Context, db DBTX, jobs []byte) ([]*RiverJob, error) {
 	rows, err := db.QueryContext(ctx, jobInsertFastMany, jobs)
 	if err != nil {
@@ -1429,13 +1439,13 @@ type JobRescueParams struct {
 	StuckHorizon string
 }
 
-// Rescue a job.
+// Notes on JobRescue:
 //
 // This is supposed to rescue jobs in batches, but various limitations of the
 // combined SQLite + sqlc has left me unable to find a way of injecting many
 // arguments en masse (like how we slightly abuse arrays to pull it off for the
 // Postgres drivers), and SQLite doesn't support `UPDATE` in CTEs, so we loop
-// over many insert operations instead, with the expectation that this may be
+// over many update operations instead, with the expectation that this may be
 // fixable in the future. Because SQLite targets will often be local and with a
 // very minimal round trip compared to a network, looping over operations is
 // probably okay performance-wise.
@@ -1443,6 +1453,8 @@ type JobRescueParams struct {
 // As in JobSetStateIfRunning, an errors value that's been changed out of band
 // is wrapped in an array so the rescue error is still appended, and metadata
 // that isn't valid JSON is left in place.
+//
+// Rescue a job.
 func (q *Queries) JobRescue(ctx context.Context, db DBTX, arg *JobRescueParams) error {
 	_, err := db.ExecContext(ctx, jobRescue,
 		arg.Error,
@@ -1461,18 +1473,10 @@ SET
     state = 'available',
     max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END,
     finalized_at = NULL,
-    -- A cancellation requested during an earlier attempt must not cancel the
-    -- next one.
     metadata = jsonb_remove(metadata, '$.cancel_attempted_at'),
     scheduled_at = coalesce(cast(?1 AS text), datetime('now', 'subsec'))
 WHERE id = ?2
-    -- Do not touch running jobs:
     AND state != 'running'
-    -- If the job is already available with a prior scheduled_at, leave it alone.
-    --
-    -- I had to invert the original 'AND NOT' to 'AND'. Something about
-    -- sqlc's SQLite parser cannot detect a parameter inside an ` + "`" + `AND NOT` + "`" + `. An
-    -- unfortunate bug that will hopefully be fixed in the future ...
     AND (
         state <> 'available'
         OR scheduled_at > coalesce(cast(?1 AS text), datetime('now', 'subsec'))
@@ -1485,15 +1489,22 @@ type JobRetryParams struct {
 	ID  int64
 }
 
-// Differs by necessity from other drivers because SQLite doesn't support
-// `UPDATE` inside CTEs so we can't retry if running but select otherwise.
-// Instead, the driver uses a transaction to optimisticaly try an update, but
-// perform a subsequent fetch on a not found to return the right status.
+// Notes on JobRetry:
 //
-// I had to invert the last 'AND' expression below (was an 'AND NOT') due to an
-// sqlc bug. Something about sqlc's SQLite parser cannot detect a parameter
-// inside an `AND NOT`. I'll try to get this fixed upstream at some point so we
-// can clean this up and keep it more like the Postgres version.
+// Differs by necessity from other drivers because SQLite doesn't support
+// `UPDATE` inside CTEs, so we can't retry a job but select it if it's left alone.
+// Instead, the driver uses a transaction to optimistically try an update, but
+// perform a subsequent fetch on a not found to return the job as is.
+//
+// `cancel_attempted_at` is removed because a cancellation requested during an
+// earlier attempt must not cancel the next one.
+//
+// Running jobs are left alone, as are jobs that are already available with a prior
+// `scheduled_at`. The Postgres version checks for the latter with an `AND NOT`,
+// which is inverted to an `AND` here because sqlc's SQLite parser couldn't detect
+// a parameter inside an `AND NOT` when this was written. It's not an exact
+// inverse: an available job scheduled for exactly the current time is left alone
+// here, but updated by the Postgres version.
 func (q *Queries) JobRetry(ctx context.Context, db DBTX, arg *JobRetryParams) (*RiverJob, error) {
 	row := db.QueryRowContext(ctx, jobRetry, arg.Now, arg.ID)
 	var i RiverJob
@@ -1574,6 +1585,8 @@ type JobScheduleGetEligibleRow struct {
 	UniqueKey []byte
 }
 
+// Notes on JobScheduleGetEligible:
+//
 // Selects only the columns needed to schedule jobs so that a job with a JSON
 // column that isn't valid JSON doesn't fail scheduling. See JobGetAvailable.
 func (q *Queries) JobScheduleGetEligible(ctx context.Context, db DBTX, arg *JobScheduleGetEligibleParams) ([]*JobScheduleGetEligibleRow, error) {
@@ -1646,6 +1659,8 @@ type JobScheduleSetAvailableRow struct {
 	UniqueStates *int64
 }
 
+// Notes on JobScheduleSetAvailable:
+//
 // Columns are listed out to tolerate values that aren't valid JSON. See
 // JobGetAvailable.
 func (q *Queries) JobScheduleSetAvailable(ctx context.Context, db DBTX, id []int64) ([]*JobScheduleSetAvailableRow, error) {
@@ -1756,6 +1771,8 @@ type JobScheduleSetDiscardedRow struct {
 	UniqueStates *int64
 }
 
+// Notes on JobScheduleSetDiscarded:
+//
 // Clears the `discarded` bit of `unique_states`, which would otherwise make a
 // discarded job claim its key again and conflict with the job that holds the
 // unique slot. The key and its other states are kept so that the job is still
@@ -1865,6 +1882,8 @@ type JobSetMetadataIfNotRunningRow struct {
 	UniqueStates *int64
 }
 
+// Notes on JobSetMetadataIfNotRunning:
+//
 // This doesn't exist under the Postgres driver, but needed as an extra query
 // for JobSetStateIfRunning to use when falling back to non-running jobs.
 // Metadata that isn't valid JSON is left in place, and columns are listed out
@@ -1899,15 +1918,9 @@ func (q *Queries) JobSetMetadataIfNotRunning(ctx context.Context, db DBTX, id in
 const jobSetStateIfRunning = `-- name: JobSetStateIfRunning :one
 UPDATE /* TEMPLATE: schema */river_job
 SET
-    -- should_cancel: (job_input.state IN ('available', 'retryable', 'scheduled') AND river_job.metadata ? 'cancel_attempted_at')
-    --
-    -- or inverted:   (cast(@state AS text) <> 'available' AND @state <> 'retryable' AND @state <> 'scheduled' OR NOT (metadata -> 'cancel_attempted_at'))
-    attempt      = CASE WHEN /* NOT should_cancel */(cast(?1 AS text) <> 'available' AND ?1 <> 'retryable' AND ?1 <> 'scheduled' OR (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NULL) AND cast(?2 AS boolean)
+    attempt      = CASE WHEN (cast(?1 AS text) <> 'available' AND ?1 <> 'retryable' AND ?1 <> 'scheduled' OR (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NULL) AND cast(?2 AS boolean)
                         THEN ?3
                         ELSE attempt END,
-    -- The errors column is always an array unless it's been changed out of
-    -- band. If it has, wrap its value in an array (as a string if it's not
-    -- valid JSON) so that the new error is still appended without losing it.
     errors       = CASE WHEN cast(?4 AS boolean) AND typeof(errors) = 'text' AND NOT json_valid(errors)
                         THEN jsonb(json_array(errors, json(?5)))
                         WHEN cast(?4 AS boolean) AND coalesce(json_type(errors), 'array') <> 'array'
@@ -1915,7 +1928,7 @@ SET
                         WHEN cast(?4 AS boolean)
                         THEN jsonb(json_insert(json(coalesce(errors, jsonb('[]'))), '$[#]', json(?5)))
                         ELSE errors END,
-    finalized_at = CASE WHEN /* should_cancel */((?1 = 'available' OR ?1 = 'retryable' OR ?1 = 'scheduled') AND (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NOT NULL)
+    finalized_at = CASE WHEN ((?1 = 'available' OR ?1 = 'retryable' OR ?1 = 'scheduled') AND (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NOT NULL)
                         THEN coalesce(cast(?6 AS text), datetime('now', 'subsec'))
                         WHEN cast(?7 AS boolean)
                         THEN cast(?8 AS text)
@@ -1923,10 +1936,10 @@ SET
     metadata     = CASE WHEN cast(?9 AS boolean) AND (typeof(metadata) <> 'text' OR json_valid(metadata))
                         THEN /* TEMPLATE_BEGIN: metadata_merge_clause */ metadata /* TEMPLATE_END */
                         ELSE metadata END,
-    scheduled_at = CASE WHEN /* NOT should_cancel */(cast(?1 AS text) <> 'available' AND ?1 <> 'retryable' AND ?1 <> 'scheduled' OR (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NULL) AND cast(?10 AS boolean)
+    scheduled_at = CASE WHEN (cast(?1 AS text) <> 'available' AND ?1 <> 'retryable' AND ?1 <> 'scheduled' OR (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NULL) AND cast(?10 AS boolean)
                         THEN cast(?11 AS text)
                         ELSE scheduled_at END,
-    state        = CASE WHEN /* should_cancel */((?1 = 'available' OR ?1 = 'retryable' OR ?1 = 'scheduled') AND (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NOT NULL)
+    state        = CASE WHEN ((?1 = 'available' OR ?1 = 'retryable' OR ?1 = 'scheduled') AND (CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) THEN metadata -> 'cancel_attempted_at' END) IS NOT NULL)
                         THEN 'cancelled'
                         ELSE ?1 END
 WHERE id = ?12
@@ -1988,9 +2001,20 @@ type JobSetStateIfRunningRow struct {
 	UniqueStates *int64
 }
 
+// Notes on JobSetStateIfRunning:
+//
 // Differs significantly from the Postgres version in that it can't do a bulk
-// update, and since sqlc doesn't support `UPDATE` in CTEs, we need separate
+// update, and since SQLite doesn't support `UPDATE` in CTEs, we need separate
 // queries like JobSetMetadataIfNotRunning to do the fallback work.
+//
+// A job that had its cancellation requested while running is cancelled instead of
+// being made `available`, `retryable`, or `scheduled`. The conditions that check
+// `cancel_attempted_at` detect this for `finalized_at` and `state`, and detect
+// its inverse for `attempt` and `scheduled_at`, which are then left unchanged.
+//
+// The errors column is always an array or null unless it's been changed out of
+// band. If it has, its value is wrapped in an array (as a string if it's not
+// valid JSON) so that the new error is still appended without losing it.
 //
 // Metadata that isn't valid JSON is treated as not having
 // `cancel_attempted_at`, and is left in place instead of being merged into.
