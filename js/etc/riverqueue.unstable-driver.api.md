@@ -2719,6 +2719,26 @@ export declare function sjsonKey(key: string): string;
 export type SortDirection = "asc" | "desc";
 ```
 
+## `storedJobReader`
+
+```ts
+/**
+ * A function that undoes `client`'s argument transforms on a stored row, as
+ * `insert` does for the row it returns. Undefined if the client has no
+ * transforms, or isn't a River client. It doesn't keep the client alive.
+ */
+export declare function storedJobReader(
+  client: object
+): StoredJobReader | undefined;
+```
+
+## `StoredJobReader`
+
+```ts
+/** Returns a stored row with the args its producer passed. */
+export type StoredJobReader = (job: JobRow) => JobRow;
+```
+
 ## `UNIQUE_INSERT_NONCE_KEY`
 
 ```ts

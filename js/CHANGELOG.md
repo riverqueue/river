@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Before any client, in any language, stores arguments that aren't an object, upgrade every JavaScript client that uses that database. Older versions fail those jobs. See [upgrading to 0.4.0](docs/README.md#upgrading-to-040).
 
+- ⚠️ **Breaking:** For clients with a plugin that transforms job arguments, `@riverqueue/test` assertions like `requireInserted` now match and return the arguments the producer passed, not the stored form. [PR #1670](https://github.com/riverqueue/river/pull/1670).
+
+  **If none of your clients has a `createJobArgsTransformPlugin` plugin, such as one that encrypts arguments, you don't need to change anything.**
+
+  Otherwise, change tests that match or read the stored form to use the producer's arguments. For example, if a plugin stores `{ id: 42 }` as `{ value: 42 }`, match `{ args: { id: 42 } }`. Check `requireNotInserted` and `requireNotInsertedInDatabase` by hand: if they look for the stored form, they now pass even when the job was inserted. Pass the database assertions the River client itself, because a wrapper such as `{ jobs: client.jobs }` hides its plugins.
+
 ### Fixed
 
 - Fixed the cleanup of unused queues comparing the database's timestamps with the client's clock. The cutoff is now based on the database's clock, so a leader whose clock is far ahead no longer removes queues that are still in use. [PR #1661](https://github.com/riverqueue/river/pull/1661).
