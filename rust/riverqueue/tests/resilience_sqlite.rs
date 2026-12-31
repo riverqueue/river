@@ -412,7 +412,7 @@ async fn claimed_rows_decode_individually_and_accept_go_integer_ranges() {
                 scheduled_at
                     .parse::<jiff::civil::DateTime>()
                     .unwrap()
-                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                     .unwrap()
                     .timestamp()
                     > Timestamp::now() + jiff::SignedDuration::from_mins(50),

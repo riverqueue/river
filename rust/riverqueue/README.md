@@ -36,12 +36,13 @@ River's API uses types from SQLx (pools and transactions), Jiff
 `tokio-util` (the worker's `CancellationToken`). The crate re-exports each one
 as `riverqueue::sqlx`, `riverqueue::jiff`, `riverqueue::serde_json`, and
 `riverqueue::tokio_util`. Use the re-exports, or depend on versions
-compatible with River's (SQLx 0.9, Jiff 0.2, `serde_json` 1, and
-`tokio-util` 0.7), so the types match. River doesn't choose a TLS
-implementation for SQLx; enable one of SQLx's TLS features in your own SQLx
-dependency if your database connections use TLS.
+compatible with River's (SQLx 0.9, Jiff 1.1.1 or later in 1.x,
+`serde_json` 1, and `tokio-util` 0.7), so the types match. River doesn't
+choose a TLS implementation for SQLx. Enable one of SQLx's TLS features
+in your own SQLx dependency if your database connections use TLS.
 
-For upgrades from Chrono, see the [migration guide](https://docs.rs/riverqueue/latest/riverqueue/guide/migrating_from_chrono/index.html).
+See the migration guides for [Jiff 0.2](https://docs.rs/riverqueue/latest/riverqueue/guide/migrating_from_jiff_02/index.html)
+and [Chrono](https://docs.rs/riverqueue/latest/riverqueue/guide/migrating_from_chrono/index.html).
 
 ## Quick start
 

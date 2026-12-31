@@ -10,6 +10,10 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** River now uses Jiff 1. Use `riverqueue::jiff` or update direct Jiff dependencies to 1.x. For `CronSchedule::next_after`, replace `Zoned` and `to_zoned` with `ZonedDateTime` and `to_zoned_datetime`. Timestamp subtraction now returns `SignedDuration`, and conversion to `SystemTime` is fallible. River's database timestamp formats are unchanged. [PR #1611](https://github.com/riverqueue/river/pull/1611).
+
 ### Fixed
 
 - Fixed uniqueness by arguments rejecting arguments that don't serialize to a JSON object, such as a list or string. They're now hashed whole, matching River for Go. If uniqueness is limited to selected fields, those fields match nothing in such arguments, so all of these jobs with the same kind count as duplicates. Unique keys for object arguments are unchanged. [PR #1664](https://github.com/riverqueue/river/pull/1664).

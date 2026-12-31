@@ -351,7 +351,7 @@ fn parse_rfc3339(text: &str) -> Option<Timestamp> {
         i32::try_from(nanosecond).ok()?,
     )
     .ok()?
-    .to_zoned(jiff::tz::TimeZone::UTC)
+    .to_zoned_datetime(jiff::tz::TimeZone::UTC)
     .ok()?
     .timestamp();
     local

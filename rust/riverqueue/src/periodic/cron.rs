@@ -13,7 +13,7 @@
 use std::{fmt, str::FromStr, time::Duration};
 
 use jiff::{
-    SignedDuration, Timestamp, Zoned,
+    SignedDuration, Timestamp, ZonedDateTime,
     civil::{Date, DateTime},
     tz::{Offset, TimeZone},
 };
@@ -171,8 +171,20 @@ impl CronSchedule {
     ///
     /// Without an explicit zone or `CRON_TZ=` prefix, the occurrence is
     /// computed in `after`'s own time zone.
+    ///
+    /// ```
+    /// use riverqueue::CronSchedule;
+    /// use riverqueue::jiff::{Timestamp, tz::TimeZone};
+    ///
+    /// let schedule: CronSchedule = "0 9 * * *".parse()?;
+    /// let start: Timestamp = "2026-01-02T09:00:00Z".parse()?;
+    /// let after = start.to_zoned_datetime(TimeZone::UTC);
+    /// let next = schedule.next_after(&after).unwrap();
+    /// assert_eq!(next.timestamp(), "2026-01-03T09:00:00Z".parse::<Timestamp>()?);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
-    pub fn next_after(&self, after: &Zoned) -> Option<Zoned> {
+    pub fn next_after(&self, after: &ZonedDateTime) -> Option<ZonedDateTime> {
         let zone = after.time_zone().clone();
         let evaluation_zone = self
             .zone
@@ -207,8 +219,11 @@ impl fmt::Display for CronSchedule {
 
 impl PeriodicSchedule for CronSchedule {
     fn next(&self, current: Timestamp) -> Option<Timestamp> {
-        next_in(self.spec, &current.to_zoned(self.time_zone().resolve()))
-            .map(|next| next.timestamp())
+        next_in(
+            self.spec,
+            &current.to_zoned_datetime(self.time_zone().resolve()),
+        )
+        .map(|next| next.timestamp())
     }
 }
 
@@ -519,7 +534,7 @@ fn parse_go_duration(text: &str) -> Result<i128, String> {
     clippy::too_many_lines,
     reason = "a line-for-line port keeps robfig's field loops auditable"
 )]
-fn next_in(spec: Spec, after: &Zoned) -> Option<Zoned> {
+fn next_in(spec: Spec, after: &ZonedDateTime) -> Option<ZonedDateTime> {
     let subsecond = SignedDuration::from_nanos(i64::from(after.subsec_nanosecond()));
     let (minute, hour, dom, month, dow) = match spec {
         Spec::Every(delay) => {
@@ -645,7 +660,7 @@ fn next_in(spec: Spec, after: &Zoned) -> Option<Zoned> {
     }
 }
 
-fn day_matches(dom: u64, dow: u64, time: &Zoned) -> bool {
+fn day_matches(dom: u64, dow: u64, time: &ZonedDateTime) -> bool {
     let day_of_month = (1 << time.day()) & dom != 0;
     let weekday = (1 << time.weekday().to_sunday_zero_offset()) & dow != 0;
     if dom & STAR_BIT != 0 || dow & STAR_BIT != 0 {
@@ -656,12 +671,12 @@ fn day_matches(dom: u64, dow: u64, time: &Zoned) -> bool {
 }
 
 /// Go's `time.Truncate(time.Minute)`, which rounds absolute time.
-fn truncate_to_minute(time: &Zoned) -> Option<Zoned> {
+fn truncate_to_minute(time: &ZonedDateTime) -> Option<ZonedDateTime> {
     let truncated = time.timestamp().as_nanosecond().div_euclid(60_000_000_000) * 60_000_000_000;
     Some(
         Timestamp::from_nanosecond(truncated)
             .ok()?
-            .to_zoned(time.time_zone().clone()),
+            .to_zoned_datetime(time.time_zone().clone()),
     )
 }
 
@@ -676,7 +691,7 @@ fn go_date(
     hour: i8,
     minute: i8,
     second: i8,
-) -> Option<Zoned> {
+) -> Option<ZonedDateTime> {
     let months = i32::from(year) * 12 + i32::from(month) - 1;
     let year = i16::try_from(months.div_euclid(12)).ok()?;
     let month = i8::try_from(months.rem_euclid(12)).ok()? + 1;
@@ -698,8 +713,8 @@ fn go_date(
 /// reads as the hour before it: `02:30` on a New York spring-forward day is
 /// `01:30` EST, so a daily `30 2 * * *` schedule skips that day. Like Go, a
 /// zero first offset is used as is.
-fn resolve_local(zone: &TimeZone, naive: DateTime) -> Option<Zoned> {
-    let local = naive.to_zoned(TimeZone::UTC).ok()?.timestamp();
+fn resolve_local(zone: &TimeZone, naive: DateTime) -> Option<ZonedDateTime> {
+    let local = naive.to_zoned_datetime(TimeZone::UTC).ok()?.timestamp();
     let mut offset = zone.to_offset(local);
     if offset != Offset::UTC {
         let utc = local
@@ -713,13 +728,13 @@ fn resolve_local(zone: &TimeZone, naive: DateTime) -> Option<Zoned> {
     let utc = local
         .checked_sub(SignedDuration::from_secs(i64::from(offset.seconds())))
         .ok()?;
-    Some(utc.to_zoned(zone.clone()))
+    Some(utc.to_zoned_datetime(zone.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use jiff::{
-        Zoned,
+        ZonedDateTime,
         tz::{Offset, TimeZone},
     };
     use serde::Deserialize;
@@ -742,30 +757,30 @@ mod tests {
     struct CronCase {
         expression: String,
         #[serde(deserialize_with = "deserialize_zoned")]
-        from: Zoned,
+        from: ZonedDateTime,
         name: String,
         #[serde(deserialize_with = "deserialize_zoned_vec")]
-        next: Vec<Zoned>,
+        next: Vec<ZonedDateTime>,
     }
 
-    fn parse_zoned(text: &str) -> Result<Zoned, jiff::Error> {
+    fn parse_zoned(text: &str) -> Result<ZonedDateTime, jiff::Error> {
         let offset = jiff::fmt::temporal::Pieces::parse(text)?
             .to_numeric_offset()
             .unwrap_or(Offset::UTC);
         Ok(text
             .parse::<jiff::Timestamp>()?
-            .to_zoned(TimeZone::fixed(offset)))
+            .to_zoned_datetime(TimeZone::fixed(offset)))
     }
 
     fn deserialize_zoned<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Zoned, D::Error> {
+    ) -> Result<ZonedDateTime, D::Error> {
         parse_zoned(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 
     fn deserialize_zoned_vec<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Vec<Zoned>, D::Error> {
+    ) -> Result<Vec<ZonedDateTime>, D::Error> {
         Vec::<String>::deserialize(deserializer)?
             .iter()
             .map(|text| parse_zoned(text).map_err(serde::de::Error::custom))
@@ -830,7 +845,7 @@ mod tests {
         // So, like Go, a daily schedule at a skipped time misses that day,
         // and one at a repeated time fires twice.
         let from = wall(3, 7, 12, 0)
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
             .with_time_zone(zone.clone());
         let skipped = CronSchedule::parse("30 2 * * *").unwrap();
@@ -840,7 +855,7 @@ mod tests {
             wall(3, 9, 6, 30)
         );
         let from = wall(10, 31, 12, 0)
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
             .with_time_zone(zone);
         let repeated = CronSchedule::parse("30 1 * * *").unwrap();
@@ -876,7 +891,7 @@ mod tests {
 
     #[test]
     fn schedules_stop_at_the_timestamp_limit() {
-        let after = jiff::Timestamp::MAX.to_zoned(TimeZone::UTC);
+        let after = jiff::Timestamp::MAX.to_zoned_datetime(TimeZone::UTC);
         for expression in ["* * * * *", "@every 1h"] {
             assert!(
                 CronSchedule::parse(expression)
