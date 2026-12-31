@@ -171,14 +171,17 @@ SELECT *
 FROM deleted_job;
 
 -- name: JobDeleteBefore :execresult
+-- `= ANY(ARRAY(...))` rather than `IN (...)` so that the batch of IDs is
+-- collected first and then looked up by primary key. With `IN`, Postgres may
+-- instead sequentially scan the whole table to hash join against the batch.
 DELETE FROM /* TEMPLATE: schema */river_job
-WHERE id IN (
+WHERE river_job.id = ANY(ARRAY(
     SELECT id
     FROM /* TEMPLATE: schema */river_job
     WHERE (
-            (state = 'cancelled' AND @cancelled_do_delete AND finalized_at < @cancelled_finalized_at_horizon::timestamptz) OR
-            (state = 'completed' AND @completed_do_delete AND finalized_at < @completed_finalized_at_horizon::timestamptz) OR
-            (state = 'discarded' AND @discarded_do_delete AND finalized_at < @discarded_finalized_at_horizon::timestamptz)
+            (state = 'cancelled' AND @cancelled_do_delete::boolean AND finalized_at < @cancelled_finalized_at_horizon::timestamptz) OR
+            (state = 'completed' AND @completed_do_delete::boolean AND finalized_at < @completed_finalized_at_horizon::timestamptz) OR
+            (state = 'discarded' AND @discarded_do_delete::boolean AND finalized_at < @discarded_finalized_at_horizon::timestamptz)
         )
         AND (
             @queues_excluded::text[] IS NULL
@@ -190,7 +193,7 @@ WHERE id IN (
         )
     ORDER BY id
     LIMIT @max::bigint
-);
+));
 
 -- Notes on JobDeleteMany:
 --

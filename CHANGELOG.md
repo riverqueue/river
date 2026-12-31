@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Improved job cleaner performance on Postgres by no longer sequentially scanning `river_job` when deleting a batch of jobs. [PR #1634](https://github.com/riverqueue/river/pull/1634).
+
 ### Fixed
 
 - Fixed the cleanup of unused queues comparing the database's timestamps with the client's clock. The cutoff is now based on the database's clock, so a leader whose clock is far ahead no longer removes queues that are still in use. [PR #1661](https://github.com/riverqueue/river/pull/1661).
