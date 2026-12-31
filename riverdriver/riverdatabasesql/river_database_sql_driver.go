@@ -636,7 +636,7 @@ func (e *Executor) JobInsertFullMany(ctx context.Context, params *riverdriver.Jo
 		insertJobsParams.FinalizedAt[i] = ptrutil.ValOrDefault(jobParams.FinalizedAt, time.Time{})
 		insertJobsParams.Kind[i] = jobParams.Kind
 		insertJobsParams.MaxAttempts[i] = int16(min(jobParams.MaxAttempts, math.MaxInt16)) //nolint:gosec
-		insertJobsParams.Metadata[i] = string(jobParams.Metadata)
+		insertJobsParams.Metadata[i] = cmp.Or(string(jobParams.Metadata), "{}")
 		insertJobsParams.Priority[i] = int16(min(jobParams.Priority, math.MaxInt16)) //nolint:gosec
 		insertJobsParams.Queue[i] = jobParams.Queue
 		insertJobsParams.ScheduledAt[i] = ptrutil.ValOrDefault(jobParams.ScheduledAt, now)
@@ -761,9 +761,8 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 			setStateParams.MetadataDoMerge[i] = true
 			setStateParams.MetadataUpdates[i] = string(params.MetadataUpdates[i])
 		} else {
-			// Work around JSON encoding issues with database/sql which blow up on nil
-			// JSON values:
-			setStateParams.MetadataUpdates[i] = "{}"
+			// An empty string isn't valid JSON.
+			setStateParams.MetadataUpdates[i] = defaultObject
 		}
 		if params.ScheduledAt[i] != nil {
 			setStateParams.ScheduledAtDoUpdate[i] = true

@@ -69,6 +69,28 @@ func requireSameJSON(t *testing.T, expected string, actual []byte) {
 	require.Equal(t, decode([]byte(expected)), decode(actual))
 }
 
+// jsonLargeInteger is a JSON object with integers that a float64 can't hold
+// exactly, so they change if a driver decodes and encodes the object again with
+// Go's default number handling.
+const jsonLargeInteger = `{"large":9007199254740993,"nested":{"list":[-9007199254740993]}}`
+
+// requireStoredJobJSON requires that a job's JSON column holds the same value as
+// expected, with numbers compared exactly. It reads the column straight from the
+// database in case a driver changes values in the same way when both reading and
+// writing.
+func requireStoredJobJSON(ctx context.Context, t *testing.T, exec riverdriver.Executor, databaseName string, id int64, column, expected string) {
+	t.Helper()
+
+	columnSQL := "to_jsonb(" + column + ")::text"
+	if databaseName == riverdriver.DatabaseNameSQLite {
+		columnSQL = "json(" + column + ")"
+	}
+
+	var stored string
+	require.NoError(t, exec.QueryRow(ctx, fmt.Sprintf("SELECT %s FROM river_job WHERE id = %d", columnSQL, id)).Scan(&stored))
+	requireSameJSON(t, expected, []byte(stored))
+}
+
 func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 	driverWithSchema func(ctx context.Context, t *testing.T, opts *riverdbtest.TestSchemaOpts) (riverdriver.Driver[TTx], string),
 	executorWithTx func(ctx context.Context, t *testing.T) (riverdriver.Executor, riverdriver.Driver[TTx]),
@@ -194,6 +216,38 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 				require.NoError(t, err)
 				requireSameJSON(t, encodedArgs, job.EncodedArgs)
 			}
+		})
+
+		t.Run("MetadataLargeInteger", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+
+			results, err := exec.JobInsertFastMany(ctx, &riverdriver.JobInsertFastManyParams{
+				Jobs: []*riverdriver.JobInsertFastParams{
+					{
+						EncodedArgs: []byte(`{}`),
+						Kind:        "test_kind",
+						MaxAttempts: rivercommon.MaxAttemptsDefault,
+						Metadata:    []byte(jsonLargeInteger),
+						Priority:    rivercommon.PriorityDefault,
+						Queue:       rivercommon.QueueDefault,
+						State:       rivertype.JobStateAvailable,
+						Tags:        []string{},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+
+			// SQLite and Yugabyte store an extra key to check for duplicates.
+			expectedMetadata := jsonLargeInteger
+			if nonce, ok := riverdriver.UniqueInsertMetadataNonce(results[0].Job.Metadata); ok {
+				metadata, err := riverdriver.UniqueInsertMetadataWithNonce([]byte(jsonLargeInteger), nonce)
+				require.NoError(t, err)
+				expectedMetadata = string(metadata)
+			}
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), results[0].Job.ID, "metadata", expectedMetadata)
 		})
 
 		t.Run("MissingValuesDefaultAsExpected", func(t *testing.T) {
@@ -553,6 +607,34 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 			for i, encodedArgs := range jsonValueArgs() {
 				requireSameJSON(t, encodedArgs, insertedJobs[i].EncodedArgs)
 			}
+		})
+
+		t.Run("MetadataLargeInteger", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+
+			count, err := exec.JobInsertFastManyNoReturning(ctx, &riverdriver.JobInsertFastManyParams{
+				Jobs: []*riverdriver.JobInsertFastParams{
+					{
+						EncodedArgs: []byte(`{}`),
+						Kind:        "test_kind",
+						MaxAttempts: rivercommon.MaxAttemptsDefault,
+						Metadata:    []byte(jsonLargeInteger),
+						Priority:    rivercommon.PriorityDefault,
+						Queue:       rivercommon.QueueDefault,
+						State:       rivertype.JobStateAvailable,
+						Tags:        []string{},
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, count)
+
+			jobs, err := exec.JobGetByKindMany(ctx, &riverdriver.JobGetByKindManyParams{Kind: []string{"test_kind"}})
+			require.NoError(t, err)
+			require.Len(t, jobs, 1)
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), jobs[0].ID, "metadata", jsonLargeInteger)
 		})
 
 		t.Run("MissingValuesDefaultAsExpected", func(t *testing.T) {
@@ -1015,6 +1097,20 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 				})
 			}
 		})
+
+		t.Run("LargeInteger", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+
+			job, err := exec.JobInsertFull(ctx, testfactory.Job_Build(t, &testfactory.JobOpts{
+				Errors:   [][]byte{[]byte(jsonLargeInteger)},
+				Metadata: []byte(jsonLargeInteger),
+			}))
+			require.NoError(t, err)
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job.ID, "errors", "["+jsonLargeInteger+"]")
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), job.ID, "metadata", jsonLargeInteger)
+		})
 	})
 
 	t.Run("JobInsertFullMany", func(t *testing.T) {
@@ -1092,6 +1188,41 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 		for i, encodedArgs := range jsonValueArgs() {
 			requireSameJSON(t, encodedArgs, jobs[i].EncodedArgs)
 		}
+	})
+
+	t.Run("JobInsertFullManyMetadata", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("LargeInteger", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+
+			jobs, err := exec.JobInsertFullMany(ctx, &riverdriver.JobInsertFullManyParams{
+				Jobs: []*riverdriver.JobInsertFullParams{
+					testfactory.Job_Build(t, &testfactory.JobOpts{Metadata: []byte(jsonLargeInteger)}),
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, jobs, 1)
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), jobs[0].ID, "metadata", jsonLargeInteger)
+		})
+
+		t.Run("MissingDefaultsToEmptyObject", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+
+			jobParams := testfactory.Job_Build(t, &testfactory.JobOpts{})
+			jobParams.Metadata = nil
+
+			jobs, err := exec.JobInsertFullMany(ctx, &riverdriver.JobInsertFullManyParams{
+				Jobs: []*riverdriver.JobInsertFullParams{jobParams},
+			})
+			require.NoError(t, err)
+			require.Len(t, jobs, 1)
+			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), jobs[0].ID, "metadata", `{}`)
+		})
 	})
 
 	t.Run("SQLiteStoresJobJSONAsJSONB", func(t *testing.T) {

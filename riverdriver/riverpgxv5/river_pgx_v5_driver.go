@@ -406,7 +406,7 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 		CreatedAt:    make([]time.Time, len(params.Jobs)),
 		Kind:         make([]string, len(params.Jobs)),
 		MaxAttempts:  make([]int16, len(params.Jobs)),
-		Metadata:     make([][]byte, len(params.Jobs)),
+		Metadata:     make([]string, len(params.Jobs)),
 		Priority:     make([]int16, len(params.Jobs)),
 		Queue:        make([]string, len(params.Jobs)),
 		ScheduledAt:  make([]time.Time, len(params.Jobs)),
@@ -434,14 +434,12 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 			tags = []string{}
 		}
 
-		defaultObject := []byte("{}")
-
 		insertJobsParams.ID[i] = ptrutil.ValOrDefault(params.ID, 0)
 		insertJobsParams.Args[i] = cmp.Or(string(params.EncodedArgs), "{}")
 		insertJobsParams.CreatedAt[i] = createdAt
 		insertJobsParams.Kind[i] = params.Kind
 		insertJobsParams.MaxAttempts[i] = int16(min(params.MaxAttempts, math.MaxInt16)) //nolint:gosec
-		metadata := sliceutil.FirstNonEmpty(params.Metadata, defaultObject)
+		metadata := []byte(cmp.Or(string(params.Metadata), "{}"))
 		if uniqueNonce != "" {
 			var err error
 			metadata, err = riverdriver.UniqueInsertMetadataWithNonce(metadata, uniqueNonce)
@@ -450,7 +448,7 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 			}
 		}
 
-		insertJobsParams.Metadata[i] = metadata
+		insertJobsParams.Metadata[i] = string(metadata)
 		insertJobsParams.Priority[i] = int16(min(params.Priority, math.MaxInt16)) //nolint:gosec
 		insertJobsParams.Queue[i] = params.Queue
 		insertJobsParams.ScheduledAt[i] = scheduledAt
@@ -541,7 +539,7 @@ func (e *Executor) JobInsertFull(ctx context.Context, params *riverdriver.JobIns
 		AttemptedBy:  params.AttemptedBy,
 		Args:         params.EncodedArgs,
 		CreatedAt:    params.CreatedAt,
-		Errors:       params.Errors,
+		Errors:       jsonStrings(params.Errors),
 		FinalizedAt:  params.FinalizedAt,
 		Kind:         params.Kind,
 		MaxAttempts:  int16(min(params.MaxAttempts, math.MaxInt16)), //nolint:gosec
@@ -569,7 +567,7 @@ func (e *Executor) JobInsertFullMany(ctx context.Context, params *riverdriver.Jo
 		FinalizedAt:  make([]time.Time, len(params.Jobs)),
 		Kind:         make([]string, len(params.Jobs)),
 		MaxAttempts:  make([]int16, len(params.Jobs)),
-		Metadata:     make([][]byte, len(params.Jobs)),
+		Metadata:     make([]string, len(params.Jobs)),
 		Priority:     make([]int16, len(params.Jobs)),
 		Queue:        make([]string, len(params.Jobs)),
 		ScheduledAt:  make([]time.Time, len(params.Jobs)),
@@ -590,7 +588,7 @@ func (e *Executor) JobInsertFullMany(ctx context.Context, params *riverdriver.Jo
 		insertJobsParams.FinalizedAt[i] = ptrutil.ValOrDefault(jobParams.FinalizedAt, time.Time{})
 		insertJobsParams.Kind[i] = jobParams.Kind
 		insertJobsParams.MaxAttempts[i] = int16(min(jobParams.MaxAttempts, math.MaxInt16)) //nolint:gosec
-		insertJobsParams.Metadata[i] = jobParams.Metadata
+		insertJobsParams.Metadata[i] = cmp.Or(string(jobParams.Metadata), "{}")
 		insertJobsParams.Priority[i] = int16(min(jobParams.Priority, math.MaxInt16)) //nolint:gosec
 		insertJobsParams.Queue[i] = jobParams.Queue
 		insertJobsParams.ScheduledAt[i] = ptrutil.ValOrDefault(jobParams.ScheduledAt, now)
@@ -637,7 +635,7 @@ func (e *Executor) JobList(ctx context.Context, params *riverdriver.JobListParam
 func (e *Executor) JobRescueMany(ctx context.Context, params *riverdriver.JobRescueManyParams) (*struct{}, error) {
 	err := dbsqlc.New().JobRescueMany(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.JobRescueManyParams{
 		ID:           params.ID,
-		Error:        params.Error,
+		Error:        jsonStrings(params.Error),
 		FinalizedAt:  sliceutil.Map(params.FinalizedAt, func(t *time.Time) time.Time { return ptrutil.ValOrDefault(t, time.Time{}) }),
 		ScheduledAt:  params.ScheduledAt,
 		State:        params.State,
@@ -682,19 +680,22 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 		IDs:                 params.ID,
 		Attempt:             make([]int32, len(params.ID)),
 		AttemptDoUpdate:     make([]bool, len(params.ID)),
-		Errors:              params.ErrData,
+		Errors:              make([]string, len(params.ID)),
 		ErrorsDoUpdate:      make([]bool, len(params.ID)),
 		FinalizedAt:         make([]time.Time, len(params.ID)),
 		FinalizedAtDoUpdate: make([]bool, len(params.ID)),
 		MetadataDoMerge:     make([]bool, len(params.ID)),
-		MetadataUpdates:     make([][]byte, len(params.ID)),
+		MetadataUpdates:     make([]string, len(params.ID)),
 		Now:                 params.Now,
 		ScheduledAt:         make([]time.Time, len(params.ID)),
 		ScheduledAtDoUpdate: make([]bool, len(params.ID)),
 		State:               make([]string, len(params.ID)),
 	}
 
+	const defaultObject = "{}"
+
 	for i := range len(params.ID) {
+		setStateParams.Errors[i] = cmp.Or(string(params.ErrData[i]), defaultObject)
 		if params.Attempt[i] != nil {
 			setStateParams.AttemptDoUpdate[i] = true
 			setStateParams.Attempt[i] = int32(*params.Attempt[i]) //nolint:gosec
@@ -708,7 +709,10 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 		}
 		if params.MetadataDoMerge[i] {
 			setStateParams.MetadataDoMerge[i] = true
-			setStateParams.MetadataUpdates[i] = params.MetadataUpdates[i]
+			setStateParams.MetadataUpdates[i] = string(params.MetadataUpdates[i])
+		} else {
+			// An empty string isn't valid JSON.
+			setStateParams.MetadataUpdates[i] = defaultObject
 		}
 		if params.ScheduledAt[i] != nil {
 			setStateParams.ScheduledAtDoUpdate[i] = true
@@ -757,7 +761,7 @@ func (e *Executor) JobUpdateFull(ctx context.Context, params *riverdriver.JobUpd
 		AttemptedBy:         params.AttemptedBy,
 		AttemptedByDoUpdate: params.AttemptedByDoUpdate,
 		ErrorsDoUpdate:      params.ErrorsDoUpdate,
-		Errors:              params.Errors,
+		Errors:              jsonStrings(params.Errors),
 		FinalizedAtDoUpdate: params.FinalizedAtDoUpdate,
 		FinalizedAt:         params.FinalizedAt,
 		MaxAttemptsDoUpdate: params.MaxAttemptsDoUpdate,
@@ -1424,6 +1428,15 @@ func jobRowsFromInternalPartial(jobs []*dbsqlc.RiverJob) []*rivertype.JobRow {
 		job, _ := jobRowFromInternalPartial(internal)
 		return job
 	})
+}
+
+// jsonStrings converts encoded JSON values to strings for queries that take them
+// as a `text[]`. It keeps nil as nil, which is sent as NULL.
+func jsonStrings(values [][]byte) []string {
+	if values == nil {
+		return nil
+	}
+	return sliceutil.Map(values, func(value []byte) string { return string(value) })
 }
 
 func leaderFromInternal(internal *dbsqlc.RiverLeader) *riverdriver.Leader {

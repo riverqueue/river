@@ -679,7 +679,7 @@ WITH raw_job_data AS (
         unnest($3::timestamptz[]) AS created_at,
         unnest($4::text[]) AS kind,
         unnest($5::smallint[]) AS max_attempts,
-        unnest($6::jsonb[]) AS metadata,
+        unnest($6::text[])::jsonb AS metadata,
         unnest($7::smallint[]) AS priority,
         unnest($8::text[]) AS queue,
         unnest($9::timestamptz[]) AS scheduled_at,
@@ -733,7 +733,7 @@ type JobInsertFastManyParams struct {
 	CreatedAt    []time.Time
 	Kind         []string
 	MaxAttempts  []int16
-	Metadata     [][]byte
+	Metadata     []string
 	Priority     []int16
 	Queue        []string
 	ScheduledAt  []time.Time
@@ -821,7 +821,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unnest($2::timestamptz[]),
     unnest($3::text[]),
     unnest($4::smallint[]),
-    unnest($5::jsonb[]),
+    unnest($5::text[])::jsonb,
     unnest($6::smallint[]),
     unnest($7::text[]),
     unnest($8::timestamptz[]),
@@ -843,7 +843,7 @@ type JobInsertFastManyNoReturningParams struct {
 	CreatedAt    []time.Time
 	Kind         []string
 	MaxAttempts  []int16
-	Metadata     [][]byte
+	Metadata     []string
 	Priority     []int16
 	Queue        []string
 	ScheduledAt  []time.Time
@@ -899,7 +899,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     $3,
     $4,
     coalesce($5::timestamptz, now()),
-    $6,
+    ($6::text[])::jsonb[],
     $7,
     $8,
     $9::smallint,
@@ -920,7 +920,7 @@ type JobInsertFullParams struct {
 	AttemptedAt  *time.Time
 	AttemptedBy  []string
 	CreatedAt    *time.Time
-	Errors       [][]byte
+	Errors       []string
 	FinalizedAt  *time.Time
 	Kind         string
 	MaxAttempts  int16
@@ -988,7 +988,7 @@ WITH raw_job_data AS (
         unnest($5::timestamptz[]) AS finalized_at,
         unnest($6::text[]) AS kind,
         unnest($7::smallint[]) AS max_attempts,
-        unnest($8::jsonb[]) AS metadata,
+        unnest($8::text[])::jsonb AS metadata,
         unnest($9::smallint[]) AS priority,
         unnest($10::text[]) AS queue,
         unnest($11::timestamptz[]) AS scheduled_at,
@@ -1042,7 +1042,7 @@ type JobInsertFullManyParams struct {
 	FinalizedAt  []time.Time
 	Kind         []string
 	MaxAttempts  []int16
-	Metadata     [][]byte
+	Metadata     []string
 	Priority     []int16
 	Queue        []string
 	ScheduledAt  []time.Time
@@ -1216,7 +1216,7 @@ SET
 FROM (
     SELECT
         unnest($2::bigint[]) AS id,
-        unnest($3::jsonb[]) AS error,
+        unnest($3::text[])::jsonb AS error,
         nullif(unnest($4::timestamptz[]), '0001-01-01 00:00:00 +0000') AS finalized_at,
         unnest($5::timestamptz[]) AS scheduled_at,
         unnest($6::text[])::/* TEMPLATE: schema */river_job_state AS state
@@ -1229,7 +1229,7 @@ WHERE river_job.id = updated_job.id
 type JobRescueManyParams struct {
 	StuckHorizon time.Time
 	ID           []int64
-	Error        [][]byte
+	Error        []string
 	FinalizedAt  []time.Time
 	ScheduledAt  []time.Time
 	State        []string
@@ -1446,11 +1446,11 @@ WITH job_input AS (
         unnest($2::boolean[])      AS attempt_do_update,
         unnest($3::int[])                    AS attempt,
         unnest($4::boolean[])       AS errors_do_update,
-        unnest($5::jsonb[])                   AS errors,
+        unnest($5::text[])::jsonb             AS errors,
         unnest($6::boolean[]) AS finalized_at_do_update,
         unnest($7::timestamptz[])       AS finalized_at,
         unnest($8::boolean[])      AS metadata_do_merge,
-        unnest($9::jsonb[])         AS metadata_updates,
+        unnest($9::text[])::jsonb   AS metadata_updates,
         unnest($10::boolean[]) AS scheduled_at_do_update,
         unnest($11::timestamptz[])       AS scheduled_at,
         unnest($12::text[])::/* TEMPLATE: schema */river_job_state AS state
@@ -1524,11 +1524,11 @@ type JobSetStateIfRunningManyParams struct {
 	AttemptDoUpdate     []bool
 	Attempt             []int32
 	ErrorsDoUpdate      []bool
-	Errors              [][]byte
+	Errors              []string
 	FinalizedAtDoUpdate []bool
 	FinalizedAt         []time.Time
 	MetadataDoMerge     []bool
-	MetadataUpdates     [][]byte
+	MetadataUpdates     []string
 	ScheduledAtDoUpdate []bool
 	ScheduledAt         []time.Time
 	State               []string
@@ -1642,7 +1642,7 @@ SET
     attempt = CASE WHEN $1::boolean THEN $2 ELSE attempt END,
     attempted_at = CASE WHEN $3::boolean THEN $4 ELSE attempted_at END,
     attempted_by = CASE WHEN $5::boolean THEN $6 ELSE attempted_by END,
-    errors = CASE WHEN $7::boolean THEN $8::jsonb[] ELSE errors END,
+    errors = CASE WHEN $7::boolean THEN ($8::text[])::jsonb[] ELSE errors END,
     finalized_at = CASE WHEN $9::boolean THEN $10 ELSE finalized_at END,
     max_attempts = CASE WHEN $11::boolean THEN $12 ELSE max_attempts END,
     metadata = CASE WHEN $13::boolean THEN $14::jsonb ELSE metadata END,
@@ -1659,7 +1659,7 @@ type JobUpdateFullParams struct {
 	AttemptedByDoUpdate bool
 	AttemptedBy         []string
 	ErrorsDoUpdate      bool
-	Errors              [][]byte
+	Errors              []string
 	FinalizedAtDoUpdate bool
 	FinalizedAt         *time.Time
 	MaxAttemptsDoUpdate bool
