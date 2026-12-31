@@ -29,6 +29,7 @@ use crate::{
     AttemptError, JobMetadata, JobRow, JobState, METADATA_KEY_UNIQUE_NONCE, Queue,
     client::{DecodedJob, FieldErrors, UndecodableJob, go_time_json, tolerant_row},
     query::{JobListKeyset, JobListSqlPart},
+    storage::AttemptIdentity,
 };
 
 /// Job columns as River reads them. A JSON column can be changed out of band
@@ -76,11 +77,8 @@ macro_rules! invalid_json {
 /// A job's `cancel_attempted_at`, treating metadata that isn't valid JSON as
 /// not having one. Like River Go, a key with a JSON `null` value still counts,
 /// which `->` distinguishes from a missing key.
-const CANCEL_ATTEMPTED_AT: &str = concat!(
-    "(CASE WHEN NOT ",
-    invalid_json!("metadata"),
-    " THEN metadata -> 'cancel_attempted_at' END)"
-);
+const CANCEL_ATTEMPTED_AT: &str = "(CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata) \
+     THEN metadata -> 'cancel_attempted_at' END)";
 
 /// Appends the attempt error bound next to `errors`. `errors` is always an
 /// array unless it's been changed out of band. Like River Go, any other value
@@ -96,8 +94,14 @@ const ERRORS_APPENDED: &str = concat!(
 );
 
 /// Replace whole top-level values, including JSON null, like Postgres's `||`.
-/// A single JSON object is bound; `->` preserves boolean and numeric tokens.
-const METADATA_MERGED: &str = r#"(WITH updates(doc) AS (SELECT jsonb(?))
+/// A single JSON object is bound to the given parameter; `->` preserves
+/// boolean and numeric tokens.
+macro_rules! metadata_merged {
+    ($updates:literal) => {
+        concat!(
+            "(WITH updates(doc) AS (SELECT jsonb(",
+            $updates,
+            r#"))
     SELECT CASE WHEN json_type(metadata) = 'object' THEN (
         SELECT jsonb_group_object(key, jsonb(doc -> fullkey))
         FROM (
@@ -107,7 +111,10 @@ const METADATA_MERGED: &str = r#"(WITH updates(doc) AS (SELECT jsonb(?))
             SELECT key, fullkey, doc FROM updates, json_each(doc)
         )
     ) WHEN json_type(metadata) = 'array' THEN jsonb_insert(metadata, '$[#]', doc)
-    ELSE jsonb_array(json(metadata), doc) END FROM updates)"#;
+    ELSE jsonb_array(json(metadata), doc) END FROM updates)"#
+        )
+    };
+}
 
 const QUEUE_COLUMNS: &str = r#"
     created_at,
@@ -212,6 +219,8 @@ pub(crate) struct ListJobs<'a> {
 pub(crate) struct CompleteJob<'a> {
     pub attempt: Option<i32>,
     pub error: Option<&'a AttemptError>,
+    /// The update applies only while the job is on this attempt.
+    pub expected_attempt: AttemptIdentity,
     pub finalized_at: Option<Timestamp>,
     pub id: i64,
     pub metadata_updates: Option<&'a Map<String, Value>>,
@@ -1098,58 +1107,70 @@ pub(crate) async fn complete_decoded(
         .transpose()?
         .unwrap_or_else(|| "{}".to_owned());
     let should_cancel = format!(
-        "((? IN ('available', 'retryable', 'scheduled')) AND {CANCEL_ATTEMPTED_AT} IS NOT NULL)"
+        "((?1 = 'available' OR ?1 = 'retryable' OR ?1 = 'scheduled') \
+         AND {CANCEL_ATTEMPTED_AT} IS NOT NULL)"
     );
-    let metadata_valid = concat!("NOT ", invalid_json!("metadata"));
-    // Like River Go, metadata that isn't valid JSON is left in place.
+    let not_should_cancel = format!(
+        "(cast(?1 AS text) <> 'available' AND ?1 <> 'retryable' AND ?1 <> 'scheduled' \
+         OR {CANCEL_ATTEMPTED_AT} IS NULL)"
+    );
+    let metadata_merged = metadata_merged!("?17");
+    // This is River Go's `JobSetStateIfRunning`, except for how it merges
+    // metadata and the columns it returns. Metadata that isn't valid JSON is
+    // left in place, and `errors` is handled as in `ERRORS_APPENDED`.
     let sql = format!(
         r#"
         UPDATE river_job
         SET
-            attempt = CASE
-                WHEN NOT {should_cancel} AND ? THEN ?
-                ELSE attempt
-            END,
-            errors = CASE WHEN ? THEN {ERRORS_APPENDED} ELSE errors END,
-            finalized_at = CASE
-                WHEN {should_cancel} THEN ?
-                WHEN ? THEN ?
-                ELSE finalized_at
-            END,
-            metadata = CASE
-                WHEN ? AND {metadata_valid} THEN {METADATA_MERGED}
-                ELSE metadata
-            END,
-            scheduled_at = CASE
-                WHEN NOT {should_cancel} AND ? THEN ?
-                ELSE scheduled_at
-            END,
-            state = CASE WHEN {should_cancel} THEN 'cancelled' ELSE ? END
-        WHERE id = ? AND state = 'running'
+            attempt      = CASE WHEN {not_should_cancel} AND cast(?2 AS boolean)
+                                THEN ?3
+                                ELSE attempt END,
+            errors       = CASE WHEN cast(?4 AS boolean) AND typeof(errors) = 'text' AND NOT json_valid(errors)
+                                THEN jsonb(json_array(errors, json(?5)))
+                                WHEN cast(?4 AS boolean) AND coalesce(json_type(errors), 'array') <> 'array'
+                                THEN jsonb(json_array(json(errors), json(?5)))
+                                WHEN cast(?4 AS boolean)
+                                THEN jsonb(json_insert(json(coalesce(errors, jsonb('[]'))), '$[#]', json(?5)))
+                                ELSE errors END,
+            finalized_at = CASE WHEN {should_cancel}
+                                THEN coalesce(cast(?6 AS text), datetime('now', 'subsec'))
+                                WHEN cast(?7 AS boolean)
+                                THEN cast(?8 AS text)
+                                ELSE finalized_at END,
+            metadata     = CASE WHEN cast(?9 AS boolean) AND (typeof(metadata) <> 'text' OR json_valid(metadata))
+                                THEN {metadata_merged}
+                                ELSE metadata END,
+            scheduled_at = CASE WHEN {not_should_cancel} AND cast(?10 AS boolean)
+                                THEN cast(?11 AS text)
+                                ELSE scheduled_at END,
+            state        = CASE WHEN {should_cancel}
+                                THEN 'cancelled'
+                                ELSE ?1 END
+        WHERE id = ?12
+            AND state = 'running'
+            AND (NOT cast(?13 AS boolean) OR attempt = ?14)
+            AND (NOT cast(?15 AS boolean) OR attempted_at = cast(?16 AS text))
         RETURNING {JOB_COLUMNS}
         "#
     );
-    let state = params.state.as_str();
     let row = sqlx::query(AssertSqlSafe(sql))
-        .bind(state)
+        .bind(params.state.as_str())
         .bind(params.attempt.is_some())
         .bind(params.attempt.unwrap_or_default())
         .bind(params.error.is_some())
-        .bind(&error)
-        .bind(&error)
-        .bind(&error)
-        .bind(state)
+        .bind(error)
         .bind(sqlite_time(params.now))
         .bind(params.finalized_at.is_some())
         .bind(sqlite_time_optional(params.finalized_at))
         .bind(params.metadata_updates.is_some())
-        .bind(metadata)
-        .bind(state)
         .bind(params.scheduled_at.is_some())
         .bind(sqlite_time_optional(params.scheduled_at))
-        .bind(state)
-        .bind(state)
         .bind(params.id)
+        .bind(params.expected_attempt.attempt.is_some())
+        .bind(params.expected_attempt.attempt)
+        .bind(params.expected_attempt.attempted_at.is_some())
+        .bind(sqlite_time_optional(params.expected_attempt.attempted_at))
+        .bind(metadata)
         .fetch_optional(&mut *connection)
         .await?;
     Ok(row.as_ref().map(decode_job_row))
@@ -1157,28 +1178,39 @@ pub(crate) async fn complete_decoded(
 
 /// Applies completion metadata after another actor has already moved a job
 /// out of `running`, preserving the winning terminal state.
+///
+/// A job that's on another attempt, or still running, is returned unchanged.
 pub(crate) async fn merge_metadata_if_not_running(
     connection: &mut SqliteConnection,
     id: i64,
+    expected_attempt: AttemptIdentity,
     metadata_updates: &Map<String, Value>,
 ) -> Result<Option<DecodedJob>, BackendError> {
     let metadata = serde_json::to_string(metadata_updates)?;
-    // Like River Go, metadata that isn't valid JSON is left in place.
-    let metadata_valid = concat!("NOT ", invalid_json!("metadata"));
+    let metadata_merged = metadata_merged!("?6");
+    // This is River Go's `JobSetMetadataIfNotRunning`, except for how it merges
+    // metadata and the columns it returns. Metadata that isn't valid JSON is
+    // left in place.
     let sql = format!(
         r#"
         UPDATE river_job
-        SET metadata = CASE
-            WHEN {metadata_valid} THEN {METADATA_MERGED}
-            ELSE metadata
-        END
-        WHERE id = ? AND state != 'running'
+        SET metadata = CASE WHEN state != 'running'
+                                 AND (NOT cast(?1 AS boolean) OR attempt = ?2)
+                                 AND (NOT cast(?3 AS boolean) OR attempted_at = cast(?4 AS text))
+                                 AND (typeof(metadata) <> 'text' OR json_valid(metadata))
+                            THEN {metadata_merged}
+                            ELSE metadata END
+        WHERE id = ?5
         RETURNING {JOB_COLUMNS}
         "#
     );
     let row = sqlx::query(AssertSqlSafe(sql))
-        .bind(metadata)
+        .bind(expected_attempt.attempt.is_some())
+        .bind(expected_attempt.attempt)
+        .bind(expected_attempt.attempted_at.is_some())
+        .bind(sqlite_time_optional(expected_attempt.attempted_at))
         .bind(id)
+        .bind(metadata)
         .fetch_optional(&mut *connection)
         .await?;
     Ok(row.as_ref().map(decode_job_row))
@@ -1190,10 +1222,11 @@ pub(crate) async fn update(
     metadata_updates: &Map<String, Value>,
 ) -> Result<Option<JobRow>, BackendError> {
     let metadata = serde_json::to_string(metadata_updates)?;
+    let metadata_merged = metadata_merged!("?");
     let sql = format!(
         r#"
         UPDATE river_job
-        SET metadata = {METADATA_MERGED}
+        SET metadata = {metadata_merged}
         WHERE id = ?
         RETURNING {JOB_COLUMNS}
         "#
@@ -2124,6 +2157,7 @@ mod tests {
             &CompleteJob {
                 attempt: None,
                 error: None,
+                expected_attempt: AttemptIdentity::of(&claimed[0]),
                 finalized_at: Some(now),
                 id: claimed[0].id,
                 metadata_updates: Some(&output),
@@ -2710,6 +2744,7 @@ mod tests {
         CompleteJob {
             attempt: None,
             error: Some(error),
+            expected_attempt: AttemptIdentity::default(),
             finalized_at: None,
             id,
             metadata_updates: None,
@@ -2917,6 +2952,7 @@ mod tests {
                 &CompleteJob {
                     attempt: Some(1),
                     error: None,
+                    expected_attempt: AttemptIdentity::default(),
                     finalized_at: Some(now),
                     id: inserted.id,
                     metadata_updates: Some(&Map::from_iter([("stale".to_owned(), json!(true))])),
@@ -2931,6 +2967,7 @@ mod tests {
             let completion = merge_metadata_if_not_running(
                 &mut connection,
                 inserted.id,
+                AttemptIdentity::default(),
                 &Map::from_iter([("stale".to_owned(), json!(true))]),
             )
             .await

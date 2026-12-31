@@ -10,7 +10,7 @@ module River
     def job_cancel: (Integer, ?now: Time) -> JobRow?
     def job_delete: (Integer) -> JobRow?
     def job_delete_finalized: (**untyped) -> Integer
-    def job_delete_if_running: (Integer) -> (bool | :cancelled)
+    def job_delete_if_running: (Integer, ?expected_job: JobRow?) -> (bool | :cancelled)
     def job_delete_many: (JobListParams) -> Array[JobRow]
     def job_get_available: (queue: String, max: Integer, attempted_by: String, ?kinds: Array[String]?, ?now: Time) -> Array[JobRow]
     def job_claim: (id: Integer, attempted_by: String, ?allow_scheduled: bool, ?now: Time) -> JobRow?
@@ -136,7 +136,7 @@ module River
       def job_cancel: (untyped, ?now: untyped) -> untyped
       def job_delete: (untyped) -> untyped
       def job_delete_finalized: (retention: untyped, ?now: untyped, ?max: untyped) -> untyped
-      def job_delete_if_running: (untyped) -> untyped
+      def job_delete_if_running: (untyped, ?expected_job: untyped) -> untyped
       def job_delete_many: (untyped) -> untyped
       def job_get_available: (queue: untyped, max: untyped, attempted_by: untyped, ?kinds: untyped, ?now: untyped) -> untyped
       def job_claim: (id: untyped, attempted_by: untyped, ?allow_scheduled: untyped, ?now: untyped) -> untyped
@@ -146,7 +146,7 @@ module River
       def job_rescue_stuck: (horizon: untyped, retry_policy: untyped, ?now: untyped, ?max: untyped, ?logger: untyped, ?rescue_if: untyped) -> untyped
       def job_retry: (untyped, ?now: untyped) -> untyped
       def job_schedule: (?now: untyped, ?max: untyped) -> untyped
-      def job_set_state_if_running: (id: untyped, state: untyped, ?now: untyped, ?attempt: untyped, ?error: untyped, ?finalized_at: untyped, ?metadata: untyped, ?scheduled_at: untyped) -> untyped
+      def job_set_state_if_running: (id: untyped, state: untyped, ?now: untyped, ?attempt: untyped, ?error: untyped, ?expected_job: untyped, ?finalized_at: untyped, ?metadata: untyped, ?scheduled_at: untyped) -> untyped
       def job_update: (untyped, untyped) -> untyped
       def leader_acquire: (untyped, ?ttl: untyped, ?now: untyped) -> untyped
       def leader_release: (untyped) -> untyped

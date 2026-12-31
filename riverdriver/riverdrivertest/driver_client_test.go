@@ -271,6 +271,16 @@ func ExerciseClient[TTx any](ctx context.Context, t *testing.T,
 
 	exerciseClientJobDeleteManyWhere(ctx, t, driverWithSchema)
 	exerciseClientJobUpdate(ctx, t, driverWithSchema)
+	t.Run("SupersededAttempt", func(t *testing.T) {
+		t.Parallel()
+
+		exerciseClientSupersededAttempt(ctx, t, driverWithSchema)
+	})
+	t.Run("SupersededAttemptRace", func(t *testing.T) {
+		t.Parallel()
+
+		exerciseSupersededAttemptRace(ctx, t, driverWithSchema)
+	})
 
 	type testBundle struct {
 		config *river.Config

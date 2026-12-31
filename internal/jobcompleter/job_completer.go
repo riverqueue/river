@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,7 +30,8 @@ type JobCompleter interface {
 	startstop.Service
 
 	// JobSetState sets a new state for the given job, as long as it's
-	// still running (i.e. its state has not changed to something else already).
+	// still running (i.e. its state has not changed to something else already)
+	// and still on the attempt that the params are for, if they specify one.
 	JobSetStateIfRunning(ctx context.Context, stats *jobstats.JobStatistics, params *riverdriver.JobSetStateIfRunningParams) error
 
 	// ResetSubscribeChan resets the subscription channel for the completer. It
@@ -49,11 +51,20 @@ type CompleterJobUpdated struct {
 }
 
 // completerJobUpdated maps a job row returned from JobSetStateIfRunningMany to
-// an update event, logging and returning false if the row isn't in a state
-// that an event should be emitted for (see
-// completerJobUpdatedFromStateAndReason).
-func completerJobUpdated(ctx context.Context, baseService *baseservice.BaseService, job *rivertype.JobRow, stats *jobstats.JobStatistics, requestedReason riverdriver.JobSetStateReason) (CompleterJobUpdated, bool) {
-	update, emit := completerJobUpdatedFromStateAndReason(job, stats, requestedReason)
+// an update event, logging and returning false if the job has moved on to
+// another attempt, or if the row isn't in a state that an event should be
+// emitted for (see completerJobUpdatedFromStateAndReason).
+func completerJobUpdated(ctx context.Context, baseService *baseservice.BaseService, job *rivertype.JobRow, stats *jobstats.JobStatistics, params *riverdriver.JobSetStateIfRunningParams) (CompleterJobUpdated, bool) {
+	if params.IsSuperseded(job) {
+		attrs := []any{slog.Int64("job_id", params.ID), slog.String("job_state", string(params.State))}
+		if params.ExpectedAttempt != nil {
+			attrs = append(attrs, slog.Int("attempt", *params.ExpectedAttempt))
+		}
+		baseService.Logger.DebugContext(ctx, baseService.Name+": Dropped result of an attempt that's no longer the job's current one", attrs...)
+		return CompleterJobUpdated{}, false
+	}
+
+	update, emit := completerJobUpdatedFromStateAndReason(job, stats, params.Reason)
 	if !emit {
 		baseService.Logger.DebugContext(ctx, baseService.Name+": Job wasn't finalized because its state was changed concurrently; skipping completion event",
 			slog.Int64("job_id", job.ID),
@@ -67,10 +78,8 @@ func completerJobUpdated(ctx context.Context, baseService *baseservice.BaseServi
 // JobSetStateIfRunningMany to an update event. JobSetStateIfRunningMany returns
 // rows that it didn't update (because they were no longer running) in their
 // current state, so a returned row may be in a state that isn't the result of
-// a completion, like `pending` if it was moved there out of band, or `running`
-// if Postgres returned the row's pre-statement version after a concurrent
-// transaction changed its state (e.g. a rescue). Returns false for those rows,
-// which shouldn't produce an event.
+// a completion, like `pending` if it was moved there out of band. Returns false
+// for those rows, which shouldn't produce an event.
 func completerJobUpdatedFromStateAndReason(job *rivertype.JobRow, stats *jobstats.JobStatistics, requestedReason riverdriver.JobSetStateReason) (CompleterJobUpdated, bool) {
 	var reason riverdriver.JobSetStateReason
 	switch job.State {
@@ -169,7 +178,7 @@ func (c *InlineCompleter) JobSetStateIfRunning(ctx context.Context, stats *jobst
 	}
 
 	stats.CompleteDuration = c.Time.Now().Sub(start)
-	if update, ok := completerJobUpdated(ctx, &c.BaseService, jobs[0], stats, params.Reason); ok {
+	if update, ok := completerJobUpdated(ctx, &c.BaseService, jobs[0], stats, params); ok {
 		c.subscribeCh <- []CompleterJobUpdated{update}
 	}
 
@@ -205,16 +214,18 @@ func (c *InlineCompleter) Start(ctx context.Context) error {
 
 func setStateParamsToMany(now *time.Time, schema string, params *riverdriver.JobSetStateIfRunningParams) *riverdriver.JobSetStateIfRunningManyParams {
 	return &riverdriver.JobSetStateIfRunningManyParams{
-		Attempt:         []*int{params.Attempt},
-		ErrData:         [][]byte{params.ErrData},
-		FinalizedAt:     []*time.Time{params.FinalizedAt},
-		ID:              []int64{params.ID},
-		MetadataDoMerge: []bool{params.MetadataDoMerge},
-		MetadataUpdates: [][]byte{params.MetadataUpdates},
-		Now:             now,
-		ScheduledAt:     []*time.Time{params.ScheduledAt},
-		Schema:          schema,
-		State:           []rivertype.JobState{params.State},
+		Attempt:             []*int{params.Attempt},
+		ErrData:             [][]byte{params.ErrData},
+		ExpectedAttempt:     []*int{params.ExpectedAttempt},
+		ExpectedAttemptedAt: []*time.Time{params.ExpectedAttemptedAt},
+		FinalizedAt:         []*time.Time{params.FinalizedAt},
+		ID:                  []int64{params.ID},
+		MetadataDoMerge:     []bool{params.MetadataDoMerge},
+		MetadataUpdates:     [][]byte{params.MetadataUpdates},
+		Now:                 now,
+		ScheduledAt:         []*time.Time{params.ScheduledAt},
+		Schema:              schema,
+		State:               []rivertype.JobState{params.State},
 	}
 }
 
@@ -282,7 +293,7 @@ func (c *AsyncCompleter) JobSetStateIfRunning(ctx context.Context, stats *jobsta
 		}
 
 		stats.CompleteDuration = c.Time.Now().Sub(start)
-		if update, ok := completerJobUpdated(ctx, &c.BaseService, jobs[0], stats, params.Reason); ok {
+		if update, ok := completerJobUpdated(ctx, &c.BaseService, jobs[0], stats, params); ok {
 			c.subscribeCh <- []CompleterJobUpdated{update}
 		}
 
@@ -338,9 +349,11 @@ type BatchCompleter struct {
 
 	backlogWaitThreshold int // configurable for testing purposes; backlog at which completions start waiting for the completer to catch up
 	batchReadyChan       chan struct{}
-	completionMaxSize    int  // configurable for testing purposes; max jobs to complete in single database operation
-	disableSleep         bool // disable sleep in testing
-	maxBacklog           int  // configurable for testing purposes; emergency backlog threshold where a warning is logged
+	completionMaxSize    int                                // configurable for testing purposes; max jobs to complete in single database operation
+	deferredSetStates    map[int64][]batchCompleterSetState // by job ID, results of other attempts than the one in setStateParams
+	deferredSize         int                                // number of results in deferredSetStates
+	disableSleep         bool                               // disable sleep in testing
+	maxBacklog           int                                // configurable for testing purposes; emergency backlog threshold where a warning is logged
 	exec                 riverdriver.Executor
 	pilot                riverpilot.Pilot
 	schema               string
@@ -366,6 +379,7 @@ func NewBatchCompleter(archetype *baseservice.Archetype, schema string, exec riv
 		maxBacklog:           maxBacklog,
 		pilot:                pilot,
 		schema:               schema,
+		deferredSetStates:    make(map[int64][]batchCompleterSetState),
 		setStateParams:       make(map[int64]batchCompleterSetState),
 		subscribeCh:          subscribeCh,
 	})
@@ -399,7 +413,7 @@ func (c *BatchCompleter) Start(ctx context.Context) error {
 		backlogSize := func() int {
 			c.setStateParamsMu.RLock()
 			defer c.setStateParamsMu.RUnlock()
-			return len(c.setStateParams)
+			return c.backlogSizeLocked()
 		}
 
 		for numTicks := 0; ; numTicks++ {
@@ -407,10 +421,16 @@ func (c *BatchCompleter) Start(ctx context.Context) error {
 			case <-stopCtx.Done():
 				// Try to insert last batch before leaving. Note we use the
 				// original context so operations aren't immediately cancelled.
-				if err := c.handleBatch(ctx); err != nil {
-					c.Logger.ErrorContext(ctx, c.Name+": Error completing batch", "err", err)
+				// Another batch is needed if two attempts of a job finished.
+				for {
+					if err := c.handleBatch(ctx); err != nil {
+						c.Logger.ErrorContext(ctx, c.Name+": Error completing batch", "err", err)
+						return
+					}
+					if backlogSize() < 1 {
+						return
+					}
 				}
-				return
 
 			case <-c.batchReadyChan:
 			case <-ticker.C:
@@ -458,6 +478,16 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 		// allowing the completer to idle efficiently.
 		if len(setStateBatch) > 0 {
 			c.setStateParams = make(map[int64]batchCompleterSetState)
+
+			for id, deferred := range c.deferredSetStates {
+				c.setStateParams[id] = deferred[0]
+				if len(deferred) > 1 {
+					c.deferredSetStates[id] = deferred[1:]
+				} else {
+					delete(c.deferredSetStates, id)
+				}
+				c.deferredSize--
+			}
 		} else {
 			// Set nil to avoid a data race below in case the map is set as a
 			// new job comes in.
@@ -501,20 +531,24 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 	// done this way to allocate as few new slices as necessary.
 	mapBatch := func(setStateBatch map[int64]batchCompleterSetState) *riverdriver.JobSetStateIfRunningManyParams {
 		params := &riverdriver.JobSetStateIfRunningManyParams{
-			ID:              make([]int64, len(setStateBatch)),
-			Attempt:         make([]*int, len(setStateBatch)),
-			ErrData:         make([][]byte, len(setStateBatch)),
-			FinalizedAt:     make([]*time.Time, len(setStateBatch)),
-			MetadataDoMerge: make([]bool, len(setStateBatch)),
-			MetadataUpdates: make([][]byte, len(setStateBatch)),
-			ScheduledAt:     make([]*time.Time, len(setStateBatch)),
-			State:           make([]rivertype.JobState, len(setStateBatch)),
+			ID:                  make([]int64, len(setStateBatch)),
+			Attempt:             make([]*int, len(setStateBatch)),
+			ErrData:             make([][]byte, len(setStateBatch)),
+			ExpectedAttempt:     make([]*int, len(setStateBatch)),
+			ExpectedAttemptedAt: make([]*time.Time, len(setStateBatch)),
+			FinalizedAt:         make([]*time.Time, len(setStateBatch)),
+			MetadataDoMerge:     make([]bool, len(setStateBatch)),
+			MetadataUpdates:     make([][]byte, len(setStateBatch)),
+			ScheduledAt:         make([]*time.Time, len(setStateBatch)),
+			State:               make([]rivertype.JobState, len(setStateBatch)),
 		}
 		var i int
 		for _, setState := range setStateBatch {
 			params.ID[i] = setState.Params.ID
 			params.Attempt[i] = setState.Params.Attempt
 			params.ErrData[i] = setState.Params.ErrData
+			params.ExpectedAttempt[i] = setState.Params.ExpectedAttempt
+			params.ExpectedAttemptedAt[i] = setState.Params.ExpectedAttemptedAt
 			params.FinalizedAt[i] = setState.Params.FinalizedAt
 			params.MetadataDoMerge[i] = setState.Params.MetadataDoMerge
 			params.MetadataUpdates[i] = setState.Params.MetadataUpdates
@@ -541,15 +575,17 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 		for i := 0; i < len(setStateBatch); i += c.completionMaxSize {
 			endIndex := min(i+c.completionMaxSize, len(params.ID)) // beginning of next sub-batch or end of slice
 			subBatch := &riverdriver.JobSetStateIfRunningManyParams{
-				ID:              params.ID[i:endIndex],
-				Attempt:         params.Attempt[i:endIndex],
-				ErrData:         params.ErrData[i:endIndex],
-				FinalizedAt:     params.FinalizedAt[i:endIndex],
-				MetadataDoMerge: params.MetadataDoMerge[i:endIndex],
-				MetadataUpdates: params.MetadataUpdates[i:endIndex],
-				ScheduledAt:     params.ScheduledAt[i:endIndex],
-				Schema:          params.Schema,
-				State:           params.State[i:endIndex],
+				ID:                  params.ID[i:endIndex],
+				Attempt:             params.Attempt[i:endIndex],
+				ErrData:             params.ErrData[i:endIndex],
+				ExpectedAttempt:     params.ExpectedAttempt[i:endIndex],
+				ExpectedAttemptedAt: params.ExpectedAttemptedAt[i:endIndex],
+				FinalizedAt:         params.FinalizedAt[i:endIndex],
+				MetadataDoMerge:     params.MetadataDoMerge[i:endIndex],
+				MetadataUpdates:     params.MetadataUpdates[i:endIndex],
+				ScheduledAt:         params.ScheduledAt[i:endIndex],
+				Schema:              params.Schema,
+				State:               params.State[i:endIndex],
 			}
 			jobRowsSubBatch, err := completeSubBatch(subBatch)
 			if err != nil {
@@ -572,7 +608,7 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 	for _, jobRow := range jobRows {
 		setState := setStateBatch[jobRow.ID]
 		setState.Stats.CompleteDuration = completeTime.Sub(setState.StartTime)
-		if update, ok := completerJobUpdated(ctx, &c.BaseService, jobRow, setState.Stats, setState.Params.Reason); ok {
+		if update, ok := completerJobUpdated(ctx, &c.BaseService, jobRow, setState.Stats, setState.Params); ok {
 			events = append(events, update)
 		}
 	}
@@ -585,7 +621,7 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 		c.setStateParamsMu.Lock()
 		defer c.setStateParamsMu.Unlock()
 
-		if c.waitOnBacklogWaiting && len(c.setStateParams) < c.backlogResumeThreshold() {
+		if c.waitOnBacklogWaiting && c.backlogSizeLocked() < c.backlogResumeThreshold() {
 			c.Logger.DebugContext(ctx, c.Name+": Disabling waitOnBacklog; ready to complete more jobs")
 			close(c.waitOnBacklogChan)
 			c.waitOnBacklogWaiting = false
@@ -599,7 +635,7 @@ func (c *BatchCompleter) releaseBacklogWaitIfReady(ctx context.Context) {
 	c.setStateParamsMu.Lock()
 	defer c.setStateParamsMu.Unlock()
 
-	if c.waitOnBacklogWaiting && len(c.setStateParams) < c.backlogResumeThreshold() {
+	if c.waitOnBacklogWaiting && c.backlogSizeLocked() < c.backlogResumeThreshold() {
 		c.Logger.DebugContext(ctx, c.Name+": Disabling waitOnBacklog; ready to complete more jobs")
 		close(c.waitOnBacklogChan)
 		c.waitOnBacklogWaiting = false
@@ -609,12 +645,20 @@ func (c *BatchCompleter) releaseBacklogWaitIfReady(ctx context.Context) {
 func (c *BatchCompleter) requeueBatch(ctx context.Context, setStateBatch map[int64]batchCompleterSetState) {
 	c.setStateParamsMu.Lock()
 	for id, setState := range setStateBatch {
-		if _, exists := c.setStateParams[id]; exists {
+		// A result that came in while the batch was failing replaces the
+		// requeued one if it's for the same attempt. Results of other attempts
+		// go first, because this one might never succeed.
+		if pending, exists := c.setStateParams[id]; exists && setState.Params.IsForSameAttemptAs(pending.Params) {
 			continue
 		}
-		c.setStateParams[id] = setState
+		if slices.ContainsFunc(c.deferredSetStates[id], func(deferred batchCompleterSetState) bool {
+			return setState.Params.IsForSameAttemptAs(deferred.Params)
+		}) {
+			continue
+		}
+		c.addSetStateLocked(setState)
 	}
-	backlogSize := len(c.setStateParams)
+	backlogSize := c.backlogSizeLocked()
 	if c.waitOnBacklogWaiting && backlogSize < c.backlogResumeThreshold() {
 		c.Logger.DebugContext(ctx, c.Name+": Disabling waitOnBacklog; ready to complete more jobs")
 		close(c.waitOnBacklogChan)
@@ -662,7 +706,7 @@ func (c *BatchCompleter) tryEnqueueSetState(ctx context.Context, now time.Time, 
 	}
 
 	var (
-		backlogSize = len(c.setStateParams)
+		backlogSize = c.backlogSizeLocked()
 		waitAt      = c.backlogWaitThresholdEffective()
 	)
 	if backlogSize >= waitAt {
@@ -670,9 +714,39 @@ func (c *BatchCompleter) tryEnqueueSetState(ctx context.Context, now time.Time, 
 	}
 
 	statsSnapshot := *stats
-	c.setStateParams[params.ID] = batchCompleterSetState{Params: params, StartTime: now, Stats: &statsSnapshot}
+	c.addSetStateLocked(batchCompleterSetState{Params: params, StartTime: now, Stats: &statsSnapshot})
 
-	return len(c.setStateParams), nil
+	return c.backlogSizeLocked(), nil
+}
+
+// addSetStateLocked adds a result to the next batch, replacing any other from
+// the same attempt of the job. Must be called with setStateParamsMu held.
+//
+// Two attempts of a job can finish around the same time, like when one keeps
+// running after it's rescued. Only the database knows which is current, and a
+// batch holds one result per job, so the second waits for a later batch.
+func (c *BatchCompleter) addSetStateLocked(setState batchCompleterSetState) {
+	id := setState.Params.ID
+	pending, exists := c.setStateParams[id]
+	if !exists || setState.Params.IsForSameAttemptAs(pending.Params) {
+		c.setStateParams[id] = setState
+		return
+	}
+
+	for i, deferred := range c.deferredSetStates[id] {
+		if setState.Params.IsForSameAttemptAs(deferred.Params) {
+			c.deferredSetStates[id][i] = setState
+			return
+		}
+	}
+	c.deferredSetStates[id] = append(c.deferredSetStates[id], setState)
+	c.deferredSize++
+}
+
+// backlogSizeLocked returns the number of results waiting to be stored. Must be
+// called with setStateParamsMu held.
+func (c *BatchCompleter) backlogSizeLocked() int {
+	return len(c.setStateParams) + c.deferredSize
 }
 
 // backlogResumeThreshold returns the low-water mark below which waiting

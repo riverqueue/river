@@ -234,7 +234,7 @@ func (w *Worker[T, TTx]) workJob(ctx context.Context, tb testing.TB, tx TTx, job
 		}
 		return completerResultToWorkResult(tb, completerResult[0]), resultErr
 	default:
-		tb.Fatal("test worker internal error: no job completions received")
+		tb.Fatal("job's result wasn't stored; either storing it failed (see logs) or the job was claimed for another attempt while it was being worked")
 	}
 	panic("unreachable")
 }

@@ -145,20 +145,24 @@ func Benchmark[TTx any](ctx context.Context, b *testing.B,
 		// Take a batch of 2000 jobs for this iteration
 		// Prepare update parameters
 		params := &riverdriver.JobSetStateIfRunningManyParams{
-			ID:              make([]int64, len(batchJobs)),
-			Attempt:         make([]*int, len(batchJobs)),
-			ErrData:         make([][]byte, len(batchJobs)),
-			FinalizedAt:     make([]*time.Time, len(batchJobs)),
-			MetadataDoMerge: make([]bool, len(batchJobs)),
-			MetadataUpdates: make([][]byte, len(batchJobs)),
-			ScheduledAt:     make([]*time.Time, len(batchJobs)),
-			State:           make([]rivertype.JobState, len(batchJobs)),
-			Schema:          schema,
+			ID:                  make([]int64, len(batchJobs)),
+			Attempt:             make([]*int, len(batchJobs)),
+			ErrData:             make([][]byte, len(batchJobs)),
+			ExpectedAttempt:     make([]*int, len(batchJobs)),
+			ExpectedAttemptedAt: make([]*time.Time, len(batchJobs)),
+			FinalizedAt:         make([]*time.Time, len(batchJobs)),
+			MetadataDoMerge:     make([]bool, len(batchJobs)),
+			MetadataUpdates:     make([][]byte, len(batchJobs)),
+			ScheduledAt:         make([]*time.Time, len(batchJobs)),
+			State:               make([]rivertype.JobState, len(batchJobs)),
+			Schema:              schema,
 		}
 
 		now := time.Now().UTC()
 		for j, result := range batchJobs {
 			params.ID[j] = result.ID
+			params.ExpectedAttempt[j] = new(result.Attempt)
+			params.ExpectedAttemptedAt[j] = result.AttemptedAt
 			switch j % 100 {
 			case 0:
 				// Retry the job

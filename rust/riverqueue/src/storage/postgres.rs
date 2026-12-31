@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use serde_json::{Map, Value};
 use sqlx::{AssertSqlSafe, FromRow, PgConnection, Postgres, types::Json};
 
-use super::Backend;
+use super::{AttemptIdentity, Backend};
 use crate::__private::DatabaseConnection;
 use crate::client::{JobRecord, go_time_json, job_projection};
 use crate::database::postgres_capabilities::CapabilitiesCache;
@@ -92,19 +92,33 @@ impl Backend for PostgresBackend<'_> {
     async fn job_complete(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata_updates: &Map<String, Value>,
     ) -> Result<JobRow, Error> {
         let table = self.schema.qualify("river_job");
-        let state: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT state::text FROM {table} WHERE id = $1 FOR UPDATE"
+        let current: Option<(String, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT state::text, \
+                 ($2::integer IS NULL OR attempt = $2) \
+                 AND ($3::timestamptz IS NULL OR attempted_at IS NOT DISTINCT FROM $3) \
+             FROM {table} WHERE id = $1 FOR UPDATE"
         )))
         .bind(id)
+        .bind(expected_attempt.attempt)
+        .bind(
+            expected_attempt
+                .attempted_at
+                .map(jiff_sqlx::Timestamp::from),
+        )
         .fetch_optional(&mut *self.connection)
         .await?;
-        match state.as_deref() {
+        match current
+            .as_ref()
+            .map(|(state, attempt_current)| (state.as_str(), *attempt_current))
+        {
             None => return Err(Error::NotFound(crate::Record::Job(id))),
-            Some("running") => {}
-            Some(state) => {
+            Some(("running", true)) => {}
+            Some(("running", false)) => return Err(Error::JobAttemptNotCurrent),
+            Some((state, _)) => {
                 return Err(super::job_not_running(
                     state
                         .parse()

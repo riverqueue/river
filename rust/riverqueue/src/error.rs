@@ -205,6 +205,11 @@ pub enum Error {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 
+    /// A worker tried to complete its job in a transaction, but the job is
+    /// already running another attempt, such as after a rescue.
+    #[error("job attempt is no longer current")]
+    JobAttemptNotCurrent,
+
     /// The operation needs a running job, such as completing it in a
     /// transaction, but the job is in another state.
     #[error("job is {state}, not running")]
@@ -447,6 +452,10 @@ mod tests {
             (
                 Error::NotFound(Record::Queue("default".to_owned())),
                 r#"queue "default" not found"#,
+            ),
+            (
+                Error::JobAttemptNotCurrent,
+                "job attempt is no longer current",
             ),
             (
                 Error::JobNotRunning {

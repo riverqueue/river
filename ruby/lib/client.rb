@@ -212,11 +212,12 @@ module River
       # persisted state because the caller may still roll back this transaction.
       job.__completion_attempted = true
       now = @time_now_utc.call
-      completed = @driver.job_complete(id: job.row.id, finalized_at: now, expected_job: job.row, metadata: job.metadata_updates, now: now)
+      claimed = job.__claimed_row
+      completed = @driver.job_complete(id: claimed.id, finalized_at: now, expected_job: claimed, metadata: job.metadata_updates, now: now)
       raise JobCancelError if completed == :cancelled
 
-      completed ||= job_get(job.row.id)
-      unless completed.attempt == job.row.attempt && completed.attempted_at == job.row.attempted_at
+      completed ||= job_get(claimed.id)
+      unless completed.attempt == claimed.attempt && completed.attempted_at == claimed.attempted_at
         raise Error, "job attempt is no longer current"
       end
       raise Error, "job must be running" unless completed.state == JOB_STATE_COMPLETED
@@ -289,6 +290,11 @@ module River
     # The write participates in an enclosing transaction, if any.
     # attempt must be between 0 and MAX_ATTEMPTS_LIMIT (32,767);
     # max_attempts must be between 1 and MAX_ATTEMPTS_LIMIT.
+    # A running job's attempt and attempted_at identify the attempt that's being
+    # worked. If either is changed to another value, its result is ignored, and
+    # the job stays running until it's rescued, which never happens to a job
+    # without a timeout. To run it again, also set its state. Clearing attempted_at has no
+    # effect while the job is running.
     # Raises NotFoundError if the job does not exist.
     # @type method job_update: (Integer, ?JobUpdateParams?, **untyped) -> JobRow
     def job_update(id, params = nil, **attributes)

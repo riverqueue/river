@@ -677,19 +677,23 @@ func (e *Executor) JobSchedule(ctx context.Context, params *riverdriver.JobSched
 
 func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
 	setStateParams := &dbsqlc.JobSetStateIfRunningManyParams{
-		IDs:                 params.ID,
-		Attempt:             make([]int32, len(params.ID)),
-		AttemptDoUpdate:     make([]bool, len(params.ID)),
-		Errors:              make([]string, len(params.ID)),
-		ErrorsDoUpdate:      make([]bool, len(params.ID)),
-		FinalizedAt:         make([]time.Time, len(params.ID)),
-		FinalizedAtDoUpdate: make([]bool, len(params.ID)),
-		MetadataDoMerge:     make([]bool, len(params.ID)),
-		MetadataUpdates:     make([]string, len(params.ID)),
-		Now:                 params.Now,
-		ScheduledAt:         make([]time.Time, len(params.ID)),
-		ScheduledAtDoUpdate: make([]bool, len(params.ID)),
-		State:               make([]string, len(params.ID)),
+		IDs:                        params.ID,
+		Attempt:                    make([]int32, len(params.ID)),
+		AttemptDoUpdate:            make([]bool, len(params.ID)),
+		Errors:                     make([]string, len(params.ID)),
+		ErrorsDoUpdate:             make([]bool, len(params.ID)),
+		ExpectedAttempt:            make([]int32, len(params.ID)),
+		ExpectedAttemptDoCheck:     make([]bool, len(params.ID)),
+		ExpectedAttemptedAt:        make([]time.Time, len(params.ID)),
+		ExpectedAttemptedAtDoCheck: make([]bool, len(params.ID)),
+		FinalizedAt:                make([]time.Time, len(params.ID)),
+		FinalizedAtDoUpdate:        make([]bool, len(params.ID)),
+		MetadataDoMerge:            make([]bool, len(params.ID)),
+		MetadataUpdates:            make([]string, len(params.ID)),
+		Now:                        params.Now,
+		ScheduledAt:                make([]time.Time, len(params.ID)),
+		ScheduledAtDoUpdate:        make([]bool, len(params.ID)),
+		State:                      make([]string, len(params.ID)),
 	}
 
 	const defaultObject = "{}"
@@ -702,6 +706,18 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 		}
 		if params.ErrData[i] != nil {
 			setStateParams.ErrorsDoUpdate[i] = true
+		}
+		if i < len(params.ExpectedAttempt) && params.ExpectedAttempt[i] != nil {
+			// Checked so that it can't wrap around to match another attempt.
+			if *params.ExpectedAttempt[i] < 0 || *params.ExpectedAttempt[i] > math.MaxInt32 {
+				return nil, fmt.Errorf("expected attempt out of range for int32: %d", *params.ExpectedAttempt[i])
+			}
+			setStateParams.ExpectedAttemptDoCheck[i] = true
+			setStateParams.ExpectedAttempt[i] = int32(*params.ExpectedAttempt[i])
+		}
+		if i < len(params.ExpectedAttemptedAt) && params.ExpectedAttemptedAt[i] != nil {
+			setStateParams.ExpectedAttemptedAtDoCheck[i] = true
+			setStateParams.ExpectedAttemptedAt[i] = *params.ExpectedAttemptedAt[i]
 		}
 		if params.FinalizedAt[i] != nil {
 			setStateParams.FinalizedAtDoUpdate[i] = true

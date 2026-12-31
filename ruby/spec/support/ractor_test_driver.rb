@@ -45,7 +45,7 @@ class RactorTestDriver
     end
   end
 
-  def job_set_state_if_running(id:, now: nil, error: nil, metadata: nil, **attributes)
+  def job_set_state_if_running(id:, now: nil, error: nil, expected_job: nil, metadata: nil, **attributes)
     @mutex.synchronize do
       row = @rows.fetch(id)
       attributes.each { |name, value| row.public_send(:"#{name}=", value) }

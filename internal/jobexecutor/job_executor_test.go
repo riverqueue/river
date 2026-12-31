@@ -210,6 +210,20 @@ func TestJobExecutor_Execute(t *testing.T) {
 		return executor, bundle
 	}
 
+	// Sets the job's attempt in the database along with the executor's copy, since
+	// a result is only stored if the two match.
+	setAttempt := func(t *testing.T, bundle *testBundle, attempt int) {
+		t.Helper()
+
+		_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+			ID:              bundle.jobRow.ID,
+			AttemptDoUpdate: true,
+			Attempt:         attempt,
+		})
+		require.NoError(t, err)
+		bundle.jobRow.Attempt = attempt
+	}
+
 	t.Run("Success", func(t *testing.T) {
 		t.Parallel()
 
@@ -279,7 +293,7 @@ func TestJobExecutor_Execute(t *testing.T) {
 
 		executor, bundle := setup(t)
 
-		bundle.jobRow.Attempt = 2
+		setAttempt(t, bundle, 2)
 
 		workerErr := errors.New("job error")
 		executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error { return workerErr }, nil).MakeUnit(bundle.jobRow)
@@ -326,7 +340,7 @@ func TestJobExecutor_Execute(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		bundle.jobRow.Attempt = 2
+		setAttempt(t, bundle, 2)
 
 		{
 			executor.Execute(ctx)
@@ -347,7 +361,7 @@ func TestJobExecutor_Execute(t *testing.T) {
 
 		executor, bundle := setup(t)
 
-		bundle.jobRow.Attempt = bundle.jobRow.MaxAttempts
+		setAttempt(t, bundle, bundle.jobRow.MaxAttempts)
 
 		workerErr := errors.New("job error")
 		executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error { return workerErr }, nil).MakeUnit(bundle.jobRow)
@@ -366,18 +380,113 @@ func TestJobExecutor_Execute(t *testing.T) {
 
 	// "Decrements attempt" means restoring attempt to the value it had before
 	// JobGetAvailable incremented it for this run.
+	t.Run("ErrorUsesChangedMaxAttempts", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			errJob  = errors.New("job error")
+			nothing = func(jobRow *rivertype.JobRow, maxAttempts int) {}
+			change  = func(jobRow *rivertype.JobRow, maxAttempts int) { jobRow.MaxAttempts = maxAttempts }
+		)
+
+		for _, changedBy := range []struct {
+			name                       string
+			errorHandler, panicHandler func(jobRow *rivertype.JobRow, maxAttempts int)
+			worker                     func(jobRow *rivertype.JobRow, maxAttempts int)
+			workerPanics               bool
+		}{
+			{name: "ErrorHandler", errorHandler: change, panicHandler: nothing, worker: nothing},
+			{name: "PanicHandler", errorHandler: nothing, panicHandler: change, worker: nothing, workerPanics: true},
+			{name: "Worker", errorHandler: nothing, panicHandler: nothing, worker: change},
+		} {
+			for _, test := range []struct {
+				maxAttempts, newMaxAttempts int
+				state                       rivertype.JobState
+			}{
+				{maxAttempts: 1, newMaxAttempts: 3, state: rivertype.JobStateRetryable},
+				{maxAttempts: 3, newMaxAttempts: 1, state: rivertype.JobStateDiscarded},
+			} {
+				t.Run(changedBy.name+"/"+string(test.state), func(t *testing.T) {
+					t.Parallel()
+
+					executor, bundle := setup(t)
+
+					// Make sure the retry isn't soon enough to be made available.
+					executor.ClientRetryPolicy = &retrypolicytest.RetryPolicyCustom{}
+					executor.SchedulerInterval = 0
+					bundle.jobRow.MaxAttempts = test.maxAttempts
+					bundle.errorHandler.HandleErrorFunc = func(ctx context.Context, job *rivertype.JobRow, err error) *ErrorHandlerResult {
+						changedBy.errorHandler(job, test.newMaxAttempts)
+						return nil
+					}
+					bundle.errorHandler.HandlePanicFunc = func(ctx context.Context, job *rivertype.JobRow, panicVal any, trace string) *ErrorHandlerResult {
+						changedBy.panicHandler(job, test.newMaxAttempts)
+						return nil
+					}
+					executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error {
+						changedBy.worker(bundle.jobRow, test.newMaxAttempts)
+						if changedBy.workerPanics {
+							panic("job panic")
+						}
+						return errJob
+					}, nil).MakeUnit(bundle.jobRow)
+
+					executor.Execute(ctx)
+					riversharedtest.WaitOrTimeout(t, bundle.updateCh)
+
+					job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: bundle.jobRow.ID})
+					require.NoError(t, err)
+					require.Equal(t, test.state, job.State)
+				})
+			}
+		}
+	})
+
+	// Lets workers and error handlers identify their attempt even if a hook refreshes its row.
+	t.Run("ContextKeepsClaimedAttempt", func(t *testing.T) {
+		t.Parallel()
+
+		executor, bundle := setup(t)
+
+		var (
+			attempt     = bundle.jobRow.Attempt
+			attemptedAt = *bundle.jobRow.AttemptedAt
+			claimed     []*rivertype.JobRow
+		)
+		bundle.errorHandler.HandleErrorFunc = func(ctx context.Context, job *rivertype.JobRow, err error) *ErrorHandlerResult {
+			claimed = append(claimed, ClaimedFromWorkContext(ctx))
+			return nil
+		}
+		executor.PluginLookupGlobal = pluginlookup.NewPluginLookup([]any{
+			HookWorkBeginFunc(func(ctx context.Context, job *rivertype.JobRow) error {
+				job.Attempt++
+				*job.AttemptedAt = attemptedAt.Add(time.Hour)
+
+				claimed = append(claimed, ClaimedFromWorkContext(ctx))
+				return nil
+			}),
+		})
+		executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error { return errors.New("job error") }, nil).MakeUnit(bundle.jobRow)
+
+		executor.Execute(ctx)
+		riversharedtest.WaitOrTimeout(t, bundle.updateCh)
+
+		require.Len(t, claimed, 2) // from the hook and the error handler
+		for _, claimed := range claimed {
+			require.Equal(t, bundle.jobRow.ID, claimed.ID)
+			require.Equal(t, attempt, claimed.Attempt)
+			require.Equal(t, attemptedAt, *claimed.AttemptedAt)
+		}
+
+		require.Nil(t, ClaimedFromWorkContext(ctx))
+	})
+
 	t.Run("SoftStopCancelMakesJobAvailableAndDecrementsAttempt", func(t *testing.T) {
 		t.Parallel()
 
 		executor, bundle := setup(t)
 
-		bundle.jobRow.Attempt = bundle.jobRow.MaxAttempts
-		_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
-			ID:              bundle.jobRow.ID,
-			AttemptDoUpdate: true,
-			Attempt:         bundle.jobRow.Attempt,
-		})
-		require.NoError(t, err)
+		setAttempt(t, bundle, bundle.jobRow.MaxAttempts)
 
 		workCtx, cancel := context.WithCancelCause(ctx)
 		cancel(rivercommon.ErrStop)
@@ -615,7 +724,7 @@ func TestJobExecutor_Execute(t *testing.T) {
 
 		executor, bundle := setup(t)
 
-		bundle.jobRow.Attempt = bundle.jobRow.MaxAttempts
+		setAttempt(t, bundle, bundle.jobRow.MaxAttempts)
 		executor.JobRowDecodeErr = errors.New("error unmarshaling `tags`")
 
 		executor.Execute(ctx)
@@ -724,6 +833,41 @@ func TestJobExecutor_Execute(t *testing.T) {
 		require.True(t, bundle.errorHandler.HandleErrorCalled)
 	})
 
+	for _, test := range []struct {
+		name            string
+		err             error
+		expectedAttempt int
+		expectedState   rivertype.JobState
+	}{
+		{name: "WorkerClearsRow", expectedAttempt: 2, expectedState: rivertype.JobStateCompleted},
+		{name: "WorkerClearsRowAndErrors", err: errors.New("job error"), expectedAttempt: 2, expectedState: rivertype.JobStateRetryable},
+		{name: "WorkerClearsRowAndSnoozes", err: &rivertype.JobSnoozeError{Duration: time.Hour}, expectedAttempt: 1, expectedState: rivertype.JobStateScheduled},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			executor, bundle := setup(t)
+			jobID := bundle.jobRow.ID
+
+			_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{ID: jobID, AttemptDoUpdate: true, Attempt: 2})
+			require.NoError(t, err)
+			bundle.jobRow.Attempt = 2
+
+			executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error {
+				*bundle.jobRow = rivertype.JobRow{}
+				return test.err
+			}, func() time.Time { return time.Now().Add(time.Hour) }).MakeUnit(bundle.jobRow)
+
+			executor.Execute(ctx)
+			riversharedtest.WaitOrTimeout(t, bundle.updateCh)
+
+			job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: jobID})
+			require.NoError(t, err)
+			require.Equal(t, test.expectedAttempt, job.Attempt)
+			require.Equal(t, test.expectedState, job.State)
+		})
+	}
+
 	t.Run("ExpandableErrorsApplyToMultipleJobsIndividually", func(t *testing.T) {
 		t.Parallel()
 
@@ -749,6 +893,188 @@ func TestJobExecutor_Execute(t *testing.T) {
 			require.Len(t, locked.Jobs, 3)
 			return locked.Jobs
 		}
+		// startSecondAttempt acts as though a job were rescued and claimed again
+		// while its first attempt is still running, then refreshes its row.
+		startSecondAttempt := func(t *testing.T, exec riverdriver.Executor, job *rivertype.JobRow) *rivertype.JobRow {
+			t.Helper()
+
+			secondAttempt, err := exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+				ID:                  job.ID,
+				AttemptDoUpdate:     true,
+				Attempt:             job.Attempt + 1,
+				AttemptedAtDoUpdate: true,
+				AttemptedAt:         new(job.AttemptedAt.Add(time.Minute)),
+			})
+			require.NoError(t, err)
+			*job = *secondAttempt
+			return secondAttempt
+		}
+		requireOnlyLeaderReported := func(t *testing.T, bundle *testBundle, secondAttempt *rivertype.JobRow) {
+			t.Helper()
+
+			updates := riversharedtest.WaitOrTimeout(t, bundle.updateCh)
+			require.Len(t, updates, 1)
+			require.Equal(t, bundle.jobRow.ID, updates[0].Job.ID)
+			select {
+			case updates := <-bundle.updateCh:
+				require.Failf(t, "Unexpected update", "Got: %+v", updates)
+			default:
+			}
+
+			job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: secondAttempt.ID})
+			require.NoError(t, err)
+			require.Equal(t, secondAttempt, job)
+		}
+
+		t.Run("SnoozeCountStaysOnSnoozedJob", func(t *testing.T) {
+			t.Parallel()
+
+			executor, bundle := setup(t)
+			extraJob := makeExtraRunningJobs(t, bundle.exec)[0]
+
+			executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error {
+				return &errorBundle{
+					errorsByID: map[int64]error{bundle.jobRow.ID: &rivertype.JobSnoozeError{Duration: time.Hour}},
+					jobs:       []*rivertype.JobRow{bundle.jobRow, extraJob},
+				}
+			}, nil).MakeUnit(bundle.jobRow)
+
+			executor.Execute(ctx)
+			riversharedtest.WaitOrTimeoutN(t, bundle.updateCh, 2)
+
+			snoozedJob, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: bundle.jobRow.ID})
+			require.NoError(t, err)
+			require.Equal(t, rivertype.JobStateScheduled, snoozedJob.State)
+			require.JSONEq(t, `{"snoozes":1}`, string(snoozedJob.Metadata))
+
+			completedJob, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: extraJob.ID})
+			require.NoError(t, err)
+			require.Equal(t, rivertype.JobStateCompleted, completedJob.State)
+			require.JSONEq(t, `{}`, string(completedJob.Metadata))
+		})
+
+		// Its error is still found, instead of the job being completed.
+		t.Run("WorkEndHookClearsRow", func(t *testing.T) {
+			t.Parallel()
+
+			executor, bundle := setup(t)
+			extraJob := makeExtraRunningJobs(t, bundle.exec)[0]
+			jobID := bundle.jobRow.ID
+
+			executor.PluginLookupGlobal = pluginlookup.NewPluginLookup([]any{
+				HookWorkEndFunc(func(ctx context.Context, job *rivertype.JobRow, err error) error {
+					*job = rivertype.JobRow{}
+					return err
+				}),
+			})
+			executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error {
+				return &errorBundle{
+					errorsByID: map[int64]error{jobID: errors.New("job error")},
+					jobs:       []*rivertype.JobRow{bundle.jobRow, extraJob},
+				}
+			}, func() time.Time { return time.Now().Add(time.Hour) }).MakeUnit(bundle.jobRow)
+
+			executor.Execute(ctx)
+			riversharedtest.WaitOrTimeoutN(t, bundle.updateCh, 2)
+
+			job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: jobID})
+			require.NoError(t, err)
+			require.Equal(t, rivertype.JobStateRetryable, job.State)
+			require.Len(t, job.Errors, 1)
+
+			completedJob, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: extraJob.ID})
+			require.NoError(t, err)
+			require.Equal(t, rivertype.JobStateCompleted, completedJob.State)
+		})
+
+		t.Run("ErrorHandlerRefreshesSupersededJob", func(t *testing.T) {
+			t.Parallel()
+
+			executor, bundle := setup(t)
+			extraJob := makeExtraRunningJobs(t, bundle.exec)[0]
+
+			var secondAttempt *rivertype.JobRow
+			bundle.errorHandler.HandleErrorFunc = func(ctx context.Context, job *rivertype.JobRow, err error) *ErrorHandlerResult {
+				secondAttempt = startSecondAttempt(t, bundle.exec, job)
+				return &ErrorHandlerResult{SetCancelled: true}
+			}
+			executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error {
+				return &errorBundle{
+					errorsByID: map[int64]error{extraJob.ID: errors.New("job error")},
+					jobs:       []*rivertype.JobRow{bundle.jobRow, extraJob},
+				}
+			}, nil).MakeUnit(bundle.jobRow)
+
+			executor.Execute(ctx)
+			requireOnlyLeaderReported(t, bundle, secondAttempt)
+		})
+
+		t.Run("ErrorHandlerRefreshesOtherSupersededJob", func(t *testing.T) {
+			t.Parallel()
+
+			executor, bundle := setup(t)
+			extraJob := makeExtraRunningJobs(t, bundle.exec)[0]
+
+			// The first job's error is handled before the second's result is
+			// reported.
+			var secondAttempt *rivertype.JobRow
+			bundle.errorHandler.HandleErrorFunc = func(ctx context.Context, job *rivertype.JobRow, err error) *ErrorHandlerResult {
+				require.Equal(t, bundle.jobRow.ID, job.ID)
+				secondAttempt = startSecondAttempt(t, bundle.exec, extraJob)
+				return nil
+			}
+			executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error {
+				return &errorBundle{
+					errorsByID: map[int64]error{bundle.jobRow.ID: errors.New("job error")},
+					jobs:       []*rivertype.JobRow{bundle.jobRow, extraJob},
+				}
+			}, nil).MakeUnit(bundle.jobRow)
+
+			executor.Execute(ctx)
+			requireOnlyLeaderReported(t, bundle, secondAttempt)
+		})
+
+		for _, test := range []struct {
+			name           string
+			errorsFromHook bool // another hook, rather than the worker, adds the other job
+		}{
+			{name: "WorkEndHookRefreshesSupersededJob"},
+			{name: "WorkEndHookRefreshesSupersededJobFromOtherHook", errorsFromHook: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
+
+				executor, bundle := setup(t)
+				extraJob := makeExtraRunningJobs(t, bundle.exec)[0]
+
+				var (
+					multiJobErr   = &errorBundle{jobs: []*rivertype.JobRow{bundle.jobRow, extraJob}}
+					secondAttempt *rivertype.JobRow
+				)
+				refreshHook := HookWorkEndFunc(func(ctx context.Context, job *rivertype.JobRow, err error) error {
+					secondAttempt = startSecondAttempt(t, bundle.exec, extraJob)
+					return err
+				})
+				hooks := []any{refreshHook}
+				if test.errorsFromHook {
+					hooks = []any{
+						HookWorkEndFunc(func(ctx context.Context, job *rivertype.JobRow, err error) error { return multiJobErr }),
+						refreshHook,
+					}
+				}
+				executor.PluginLookupGlobal = pluginlookup.NewPluginLookup(hooks)
+				executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error {
+					if test.errorsFromHook {
+						return nil
+					}
+					return multiJobErr
+				}, nil).MakeUnit(bundle.jobRow)
+
+				executor.Execute(ctx)
+				requireOnlyLeaderReported(t, bundle, secondAttempt)
+			})
+		}
+
 		runRemoteCancel := func(t *testing.T, executor *JobExecutor, bundle *testBundle, jobs []*rivertype.JobRow, errorsByID map[int64]error, numResults int) {
 			t.Helper()
 
@@ -1150,6 +1476,83 @@ func TestJobExecutor_Execute(t *testing.T) {
 		require.Contains(t, logBuf.String(), "timeout=5ms")
 	})
 
+	t.Run("SupersededAttemptResultDropped", func(t *testing.T) {
+		t.Parallel()
+
+		for _, test := range []struct {
+			name       string
+			refreshRow bool // worker replaces its row with the second attempt's
+			sameNumber bool // the first attempt was given back, like by a snooze
+			workErr    error
+		}{
+			{name: "Cancelled", workErr: rivertype.JobCancel(errors.New("cancelled"))},
+			{name: "Completed"},
+			{name: "CompletedWithRefreshedRow", refreshRow: true},
+			{name: "CompletedWithRefreshedRowAndSameNumber", refreshRow: true, sameNumber: true},
+			{name: "CompletedWithSameNumber", sameNumber: true},
+			{name: "Errored", workErr: errors.New("job error")},
+			{name: "Snoozed", workErr: &rivertype.JobSnoozeError{Duration: 30 * time.Minute}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
+
+				executor, bundle := setup(t)
+
+				// The job is rescued and claimed again while the first attempt
+				// is still working.
+				var secondAttempt *rivertype.JobRow
+				executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error {
+					_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+						ID:            bundle.jobRow.ID,
+						StateDoUpdate: true,
+						State:         rivertype.JobStateAvailable,
+					})
+					require.NoError(t, err)
+
+					res, err := bundle.exec.JobGetAvailable(ctx, &riverdriver.JobGetAvailableParams{
+						MaxToLock: 1,
+						Now:       new(time.Now().Add(time.Hour)),
+						Queue:     rivercommon.QueueDefault,
+					})
+					require.NoError(t, err)
+					require.Len(t, res.Jobs, 1)
+					secondAttempt = res.Jobs[0]
+					require.Equal(t, 2, secondAttempt.Attempt)
+
+					if test.sameNumber {
+						secondAttempt, err = bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+							ID:              bundle.jobRow.ID,
+							AttemptDoUpdate: true,
+							Attempt:         1,
+						})
+						require.NoError(t, err)
+					}
+
+					if test.refreshRow {
+						attemptedAt := bundle.jobRow.AttemptedAt
+						*attemptedAt = *secondAttempt.AttemptedAt
+						*bundle.jobRow = *secondAttempt
+						bundle.jobRow.AttemptedAt = attemptedAt
+					}
+
+					return test.workErr
+				}, nil).MakeUnit(bundle.jobRow)
+
+				executor.Execute(ctx)
+
+				job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: bundle.jobRow.ID})
+				require.NoError(t, err)
+				require.Equal(t, secondAttempt, job)
+
+				select {
+				case updates := <-bundle.updateCh:
+					t.Fatalf("unexpected job updates: %+v", updates)
+				default:
+				}
+			})
+		}
+	})
+
 	t.Run("Panic", func(t *testing.T) {
 		t.Parallel()
 
@@ -1176,7 +1579,7 @@ func TestJobExecutor_Execute(t *testing.T) {
 
 		executor, bundle := setup(t)
 
-		bundle.jobRow.Attempt = 2
+		setAttempt(t, bundle, 2)
 
 		executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error { panic("panic val") }, nil).MakeUnit(bundle.jobRow)
 
@@ -1197,7 +1600,7 @@ func TestJobExecutor_Execute(t *testing.T) {
 
 		executor, bundle := setup(t)
 
-		bundle.jobRow.Attempt = bundle.jobRow.MaxAttempts
+		setAttempt(t, bundle, bundle.jobRow.MaxAttempts)
 
 		executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error { panic("panic val") }, nil).MakeUnit(bundle.jobRow)
 

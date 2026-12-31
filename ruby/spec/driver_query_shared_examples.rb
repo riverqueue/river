@@ -136,13 +136,13 @@ RSpec.shared_examples "Postgres completion plans" do
       statements = sql_statements(@driver) do
         case operation
         when :job_complete
-          @driver.job_complete(id: job.id, finalized_at: Time.now.utc)
+          @driver.job_complete(id: job.id, expected_job: job, finalized_at: Time.now.utc)
         when :job_delete_if_running
-          @driver.job_delete_if_running(job.id)
+          @driver.job_delete_if_running(job.id, expected_job: job)
         when :job_metadata_merge
           @driver.job_metadata_merge(job.id, {"output" => "saved"}, job)
         else
-          @driver.job_set_state_if_running(id: job.id, state: "retryable", scheduled_at: Time.now.utc)
+          @driver.job_set_state_if_running(id: job.id, expected_job: job, state: "retryable", scheduled_at: Time.now.utc)
         end
       end
       expect(statements.length).to eq(1)

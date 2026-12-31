@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use serde_json::{Map, Value};
 use sqlx::SqliteConnection;
 
-use super::Backend;
+use super::{AttemptIdentity, Backend};
 use crate::__private::DatabaseConnection;
 use crate::database::sqlite;
 use crate::{Error, JobListParams, JobRow, JobState, Queue};
@@ -102,6 +102,7 @@ impl Backend for SqliteBackend<'_> {
     async fn job_complete(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata_updates: &Map<String, Value>,
     ) -> Result<JobRow, Error> {
         let Some(job) = sqlite::get(self.connection, id)
@@ -113,15 +114,19 @@ impl Backend for SqliteBackend<'_> {
         if job.state != JobState::Running {
             return Err(super::job_not_running(job.state));
         }
+        if !expected_attempt.matches(&job) {
+            return Err(Error::JobAttemptNotCurrent);
+        }
         let now = Timestamp::now();
         sqlite::complete(
             self.connection,
             &sqlite::CompleteJob {
                 attempt: None,
                 error: None,
+                expected_attempt,
                 finalized_at: Some(now),
                 id,
-                metadata_updates: Some(metadata_updates),
+                metadata_updates: (!metadata_updates.is_empty()).then_some(metadata_updates),
                 now,
                 scheduled_at: None,
                 state: JobState::Completed,

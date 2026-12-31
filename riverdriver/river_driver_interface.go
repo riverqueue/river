@@ -275,6 +275,10 @@ type Executor interface {
 	// resulting rows. A job row that can't be fully decoded is returned with
 	// the fields that couldn't be decoded left empty so that the state of an
 	// undecodable job can be set without failing the other jobs set with it.
+	//
+	// A job that isn't running keeps its state, but still receives metadata
+	// updates. A job that's on a different attempt than the expected one isn't
+	// changed at all. Either way, its current row is returned.
 	JobSetStateIfRunningMany(ctx context.Context, params *JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error)
 
 	JobUpdate(ctx context.Context, params *JobUpdateParams) (*rivertype.JobRow, error)
@@ -616,9 +620,16 @@ type JobScheduleResult struct {
 // running job. Use one of the constructors below to ensure a correct
 // combination of parameters.
 type JobSetStateIfRunningParams struct {
-	ID              int64
-	Attempt         *int
-	ErrData         []byte
+	ID      int64
+	Attempt *int
+	ErrData []byte
+
+	// ExpectedAttempt and ExpectedAttemptedAt identify the attempt that the
+	// new state is the result of, and the job is only changed if it's still on
+	// that attempt. Set them with ForAttemptOf. Nil skips the comparison.
+	ExpectedAttempt     *int
+	ExpectedAttemptedAt *time.Time
+
 	FinalizedAt     *time.Time
 	MetadataDoMerge bool
 	MetadataUpdates []byte
@@ -626,6 +637,75 @@ type JobSetStateIfRunningParams struct {
 	ScheduledAt     *time.Time
 	Schema          string // added by completer
 	State           rivertype.JobState
+}
+
+// ForAttemptOf makes the params apply only while the job is still on the
+// attempt given by the job row, which should be as it was when the attempt was
+// claimed. It protects a job that's been claimed again from the result of an
+// earlier attempt that kept running, for example because it ignored its
+// timeout and was rescued.
+//
+// Both the attempt number and the time it was claimed are compared. A snoozed or
+// interrupted attempt is given back, so two attempts can share a number, and
+// clocks may be stubbed so that two attempts share a time. A property that isn't
+// set on the job row, which may have been built by hand, isn't compared.
+//
+// An attempt can't be told apart from an earlier one if both match, which takes
+// a later attempt that was claimed at the same time, as precisely as the database
+// stores it, and was then given back.
+func (p *JobSetStateIfRunningParams) ForAttemptOf(job *rivertype.JobRow) *JobSetStateIfRunningParams {
+	p.ExpectedAttempt, p.ExpectedAttemptedAt = nil, nil
+	if job.Attempt > 0 {
+		p.ExpectedAttempt = new(job.Attempt)
+	}
+	if job.AttemptedAt != nil {
+		p.ExpectedAttemptedAt = new(*job.AttemptedAt)
+	}
+	return p
+}
+
+// IsForSameAttemptAs returns true if the params expect the same attempt as the
+// other params, or if neither expects one.
+func (p *JobSetStateIfRunningParams) IsForSameAttemptAs(other *JobSetStateIfRunningParams) bool {
+	if (p.ExpectedAttempt == nil) != (other.ExpectedAttempt == nil) ||
+		p.ExpectedAttempt != nil && *p.ExpectedAttempt != *other.ExpectedAttempt {
+		return false
+	}
+	return (p.ExpectedAttemptedAt == nil) == (other.ExpectedAttemptedAt == nil) &&
+		(p.ExpectedAttemptedAt == nil || p.ExpectedAttemptedAt.Equal(*other.ExpectedAttemptedAt))
+}
+
+// IsSuperseded returns true if a job row returned from JobSetStateIfRunningMany
+// shows that the job is no longer on the attempt that the params are for, so the
+// params weren't applied and the row's state isn't their result.
+func (p *JobSetStateIfRunningParams) IsSuperseded(job *rivertype.JobRow) bool {
+	if p.ExpectedAttemptedAt != nil && (job.AttemptedAt == nil || !isStoredTime(*job.AttemptedAt, *p.ExpectedAttemptedAt)) {
+		return true
+	}
+
+	// The attempt may also be the one that these params set.
+	return p.ExpectedAttempt != nil && job.Attempt != *p.ExpectedAttempt &&
+		(p.Attempt == nil || job.Attempt != *p.Attempt)
+}
+
+// isStoredTime returns true if a time read from a database is what the database
+// stores for the original time. That's the same time if the original came from
+// the database too, as it does for every claimed job.
+//
+// A more precise time than databases store must have been set by hand, like in a
+// test. Postgres stores microseconds, which some drivers truncate to and others
+// round to, and SQLite milliseconds. Other times aren't rounded because Postgres
+// can store two attempts that are less than a millisecond apart.
+func isStoredTime(stored, original time.Time) bool {
+	if stored.Equal(original) {
+		return true
+	}
+	if original.Equal(original.Truncate(time.Microsecond)) {
+		return false
+	}
+	return stored.Equal(original.Truncate(time.Microsecond)) ||
+		stored.Equal(original.Round(time.Microsecond)) ||
+		stored.Equal(original.Round(time.Millisecond))
 }
 
 // JobSetStateReason describes why a running job's state was changed. It lets
@@ -750,9 +830,17 @@ func JobSetStateSnoozedAvailable(id int64, scheduledAt time.Time, attempt int, m
 // currently running jobs. Use one of the constructors below to ensure a correct
 // combination of parameters.
 type JobSetStateIfRunningManyParams struct {
-	ID              []int64
-	Attempt         []*int
-	ErrData         [][]byte
+	ID      []int64
+	Attempt []*int
+	ErrData [][]byte
+
+	// ExpectedAttempt and ExpectedAttemptedAt are the attempt that each job
+	// must still be on to be changed. See JobSetStateIfRunningParams. A nil
+	// element skips the comparison for one job, and a nil slice for all of
+	// them.
+	ExpectedAttempt     []*int
+	ExpectedAttemptedAt []*time.Time
+
 	FinalizedAt     []*time.Time
 	MetadataDoMerge []bool
 	MetadataUpdates [][]byte

@@ -764,7 +764,8 @@ client.job_delete_many states: [:cancelled]
 
 Reusable `JobListParams` and `JobUpdateParams` objects are also accepted as
 positional arguments, instead of keywords. For updates, omitted fields remain
-unchanged; an explicit `nil` clears a nullable field. Metadata must be a Hash;
+unchanged; an explicit `nil` clears a nullable field, except that a running
+job keeps its `attempted_at`. Metadata must be a Hash;
 use `metadata: {}` to clear it. Values inside the Hash may be `nil`.
 Updated `max_attempts` must be between 1 and 32,767; `attempt` must be between
 0 and 32,767. Claims cap the attempt counter at 32,767 so an administratively

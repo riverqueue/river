@@ -994,6 +994,14 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 				setStateParams.ErrorsDoUpdate = true
 				setStateParams.Error = params.ErrData[i]
 			}
+			if i < len(params.ExpectedAttempt) && params.ExpectedAttempt[i] != nil {
+				setStateParams.ExpectedAttemptDoCheck = true
+				setStateParams.ExpectedAttempt = int64(*params.ExpectedAttempt[i])
+			}
+			if i < len(params.ExpectedAttemptedAt) && params.ExpectedAttemptedAt[i] != nil {
+				setStateParams.ExpectedAttemptedAtDoCheck = true
+				setStateParams.ExpectedAttemptedAt = timeString(*params.ExpectedAttemptedAt[i])
+			}
 			if params.FinalizedAt[i] != nil {
 				setStateParams.FinalizedAtDoUpdate = true
 				setStateParams.FinalizedAt = timeStringNullable(params.FinalizedAt[i])
@@ -1010,7 +1018,13 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					var metadataRow *dbsqlc.JobSetMetadataIfNotRunningRow
-					metadataRow, err = dbsqlc.New().JobSetMetadataIfNotRunning(ctx, dbtx, params.ID[i])
+					metadataRow, err = dbsqlc.New().JobSetMetadataIfNotRunning(ctx, dbtx, &dbsqlc.JobSetMetadataIfNotRunningParams{
+						ID:                         setStateParams.ID,
+						ExpectedAttempt:            setStateParams.ExpectedAttempt,
+						ExpectedAttemptDoCheck:     setStateParams.ExpectedAttemptDoCheck,
+						ExpectedAttemptedAt:        setStateParams.ExpectedAttemptedAt,
+						ExpectedAttemptedAtDoCheck: setStateParams.ExpectedAttemptedAtDoCheck,
+					})
 					if err != nil {
 						if errors.Is(err, sql.ErrNoRows) {
 							continue

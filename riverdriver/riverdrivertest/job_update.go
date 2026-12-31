@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/riverqueue/river/internal/notifier"
+	"github.com/riverqueue/river/internal/rivercommon"
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/testfactory"
@@ -68,6 +70,8 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 			batchParams.ID = append(batchParams.ID, param.ID)
 			batchParams.Attempt = append(batchParams.Attempt, attempt)
 			batchParams.ErrData = append(batchParams.ErrData, errData)
+			batchParams.ExpectedAttempt = append(batchParams.ExpectedAttempt, param.ExpectedAttempt)
+			batchParams.ExpectedAttemptedAt = append(batchParams.ExpectedAttemptedAt, param.ExpectedAttemptedAt)
 			batchParams.FinalizedAt = append(batchParams.FinalizedAt, finalizedAt)
 			batchParams.MetadataDoMerge = append(batchParams.MetadataDoMerge, param.MetadataDoMerge)
 			batchParams.MetadataUpdates = append(batchParams.MetadataUpdates, param.MetadataUpdates)
@@ -1270,6 +1274,302 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 		require.NoError(t, err)
 		return errPayload
 	}
+
+	t.Run("JobSetStateIfRunningMany_ExpectedAttempt", func(t *testing.T) {
+		t.Parallel()
+
+		// Claims a job the way a producer does. Without a given time, the
+		// database's own time is used.
+		claimJob := func(ctx context.Context, t *testing.T, exec riverdriver.Executor, now *time.Time) *rivertype.JobRow {
+			t.Helper()
+
+			res, err := exec.JobGetAvailable(ctx, &riverdriver.JobGetAvailableParams{
+				ClientID:       "test-client",
+				MaxAttemptedBy: 100,
+				MaxToLock:      1,
+				Now:            now,
+				Queue:          rivercommon.QueueDefault,
+			})
+			require.NoError(t, err)
+			require.Len(t, res.Jobs, 1)
+			return res.Jobs[0]
+		}
+
+		// Requires that a job is unchanged, including in the returned row.
+		requireUnchanged := func(ctx context.Context, t *testing.T, exec riverdriver.Executor, job *rivertype.JobRow, params *riverdriver.JobSetStateIfRunningManyParams) {
+			t.Helper()
+
+			jobsAfter, err := exec.JobSetStateIfRunningMany(ctx, params)
+			require.NoError(t, err)
+			require.Equal(t, []*rivertype.JobRow{job}, jobsAfter)
+
+			jobAfter, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID})
+			require.NoError(t, err)
+			require.Equal(t, job, jobAfter)
+		}
+
+		results := []struct {
+			name       string
+			paramsFunc func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams
+		}{
+			{"Cancelled", func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams {
+				t.Helper()
+				return riverdriver.JobSetStateCancelled(jobID, precisionTestTime, makeErrPayload(t, precisionTestTime), []byte(`{"stale":true}`))
+			}},
+			{"Completed", func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams {
+				t.Helper()
+				return riverdriver.JobSetStateCompleted(jobID, precisionTestTime, []byte(`{"stale":true}`))
+			}},
+			{"Discarded", func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams {
+				t.Helper()
+				return riverdriver.JobSetStateDiscarded(jobID, precisionTestTime, makeErrPayload(t, precisionTestTime), []byte(`{"stale":true}`))
+			}},
+			{"ErrorAvailable", func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams {
+				t.Helper()
+				return riverdriver.JobSetStateErrorAvailable(jobID, precisionTestTime, makeErrPayload(t, precisionTestTime), []byte(`{"stale":true}`))
+			}},
+			{"ErrorRetryable", func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams {
+				t.Helper()
+				return riverdriver.JobSetStateErrorRetryable(jobID, precisionTestTime, makeErrPayload(t, precisionTestTime), []byte(`{"stale":true}`))
+			}},
+			{"Interrupted", func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams {
+				t.Helper()
+				return riverdriver.JobSetStateInterrupted(jobID, precisionTestTime, 0, []byte(`{"stale":true}`))
+			}},
+			{"Snoozed", func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams {
+				t.Helper()
+				return riverdriver.JobSetStateSnoozed(jobID, precisionTestTime, 0, []byte(`{"stale":true}`))
+			}},
+			{"SnoozedAvailable", func(t *testing.T, jobID int64) *riverdriver.JobSetStateIfRunningParams {
+				t.Helper()
+				return riverdriver.JobSetStateSnoozedAvailable(jobID, precisionTestTime, 0, []byte(`{"stale":true}`))
+			}},
+		}
+
+		// A claimed job's `attempted_at` has to compare as equal after a round
+		// trip, or its result would never be stored.
+		t.Run("CurrentAttemptStored", func(t *testing.T) {
+			t.Parallel()
+
+			for _, test := range []struct {
+				name string
+				now  *time.Time
+			}{
+				{"ClaimedAtDatabaseTime", nil},
+				{"ClaimedAtGivenTime", new(time.Date(2045, 4, 30, 13, 26, 39, 123456789, time.UTC))},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					t.Parallel()
+
+					for _, result := range results {
+						t.Run(result.name, func(t *testing.T) {
+							t.Parallel()
+
+							exec, _ := setup(ctx, t)
+
+							testfactory.Job(ctx, t, exec, &testfactory.JobOpts{ScheduledAt: new(time.Now().Add(-time.Minute))})
+							job := claimJob(ctx, t, exec, test.now)
+							require.Equal(t, 1, job.Attempt)
+
+							params := result.paramsFunc(t, job.ID)
+							jobsAfter, err := exec.JobSetStateIfRunningMany(ctx, setStateManyParams(params.ForAttemptOf(job)))
+							require.NoError(t, err)
+							require.Len(t, jobsAfter, 1)
+							require.Equal(t, params.State, jobsAfter[0].State)
+							require.JSONEq(t, `{"stale":true}`, string(jobsAfter[0].Metadata))
+							require.False(t, params.IsSuperseded(jobsAfter[0]))
+						})
+					}
+				})
+			}
+		})
+
+		t.Run("LaterAttemptNotChanged", func(t *testing.T) {
+			t.Parallel()
+
+			for _, result := range results {
+				t.Run(result.name, func(t *testing.T) {
+					t.Parallel()
+
+					exec, _ := setup(ctx, t)
+
+					// Both attempts were claimed at the same time, like with a
+					// stubbed clock, so they only differ in number.
+					attempt1 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+						Attempt:     new(1),
+						AttemptedAt: &precisionTestTime,
+						Metadata:    []byte(`{"foo":"bar"}`),
+						State:       new(rivertype.JobStateRunning),
+					})
+					attempt2, err := exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{ID: attempt1.ID, AttemptDoUpdate: true, Attempt: 2})
+					require.NoError(t, err)
+
+					params := result.paramsFunc(t, attempt1.ID).ForAttemptOf(attempt1)
+					requireUnchanged(ctx, t, exec, attempt2, setStateManyParams(params))
+					require.True(t, params.IsSuperseded(attempt2))
+				})
+			}
+		})
+
+		// A snoozed or interrupted attempt is given back, so the next attempt
+		// has the same number.
+		t.Run("LaterAttemptWithSameNumberNotChanged", func(t *testing.T) {
+			t.Parallel()
+
+			for _, result := range results {
+				t.Run(result.name, func(t *testing.T) {
+					t.Parallel()
+
+					exec, _ := setup(ctx, t)
+
+					attempt1 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+						Attempt:     new(1),
+						AttemptedAt: &precisionTestTime,
+						Metadata:    []byte(`{"foo":"bar"}`),
+						State:       new(rivertype.JobStateRunning),
+					})
+					nextAttempt1, err := exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+						ID:                  attempt1.ID,
+						AttemptedAtDoUpdate: true,
+						AttemptedAt:         new(precisionTestTime.Add(time.Second)),
+					})
+					require.NoError(t, err)
+
+					params := result.paramsFunc(t, attempt1.ID).ForAttemptOf(attempt1)
+					requireUnchanged(ctx, t, exec, nextAttempt1, setStateManyParams(params))
+					require.True(t, params.IsSuperseded(nextAttempt1))
+				})
+			}
+		})
+
+		// Metadata is still merged into a job that's no longer running, like one
+		// completed by its worker in a transaction, but not once another attempt
+		// has been claimed.
+		t.Run("NotRunningMetadataMergedForSameAttemptOnly", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			job := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+				Attempt:     new(1),
+				AttemptedAt: &precisionTestTime,
+				Metadata:    []byte(`{"foo":"bar"}`),
+				State:       new(rivertype.JobStateCompleted),
+			})
+
+			jobsAfter, err := exec.JobSetStateIfRunningMany(ctx, setStateManyParams(
+				riverdriver.JobSetStateErrorRetryable(job.ID, precisionTestTime, makeErrPayload(t, precisionTestTime), []byte(`{"output":1}`)).ForAttemptOf(job),
+			))
+			require.NoError(t, err)
+			require.Len(t, jobsAfter, 1)
+			require.JSONEq(t, `{"foo":"bar","output":1}`, string(jobsAfter[0].Metadata))
+			job.Metadata = jobsAfter[0].Metadata
+			require.Equal(t, job, jobsAfter[0])
+
+			// Another attempt was claimed and also completed.
+			attempt2, err := exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+				ID:                  job.ID,
+				AttemptDoUpdate:     true,
+				Attempt:             2,
+				AttemptedAtDoUpdate: true,
+				AttemptedAt:         new(precisionTestTime.Add(time.Second)),
+			})
+			require.NoError(t, err)
+
+			requireUnchanged(ctx, t, exec, attempt2, setStateManyParams(
+				riverdriver.JobSetStateErrorRetryable(job.ID, precisionTestTime, makeErrPayload(t, precisionTestTime), []byte(`{"output":2}`)).ForAttemptOf(job),
+			))
+		})
+
+		t.Run("OneSupersededJobInBatch", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			var (
+				job1      = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Attempt: new(1), State: new(rivertype.JobStateRunning)})
+				job2      = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Attempt: new(2), State: new(rivertype.JobStateRunning)})
+				job3      = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Attempt: new(3), State: new(rivertype.JobStateRunning)})
+				job2Stale = &rivertype.JobRow{ID: job2.ID, Attempt: 1, AttemptedAt: job2.AttemptedAt}
+			)
+
+			jobsAfter, err := exec.JobSetStateIfRunningMany(ctx, setStateManyParams(
+				riverdriver.JobSetStateCompleted(job1.ID, precisionTestTime, nil).ForAttemptOf(job1),
+				riverdriver.JobSetStateCompleted(job2.ID, precisionTestTime, []byte(`{"stale":true}`)).ForAttemptOf(job2Stale),
+				riverdriver.JobSetStateCompleted(job3.ID, precisionTestTime, nil).ForAttemptOf(job3),
+			))
+			require.NoError(t, err)
+			require.Len(t, jobsAfter, 3)
+			require.Equal(t, rivertype.JobStateCompleted, jobsAfter[0].State)
+			require.Equal(t, job2, jobsAfter[1])
+			require.Equal(t, rivertype.JobStateCompleted, jobsAfter[2].State)
+		})
+
+		// It must not be taken for another attempt after being converted. Whether
+		// it's an error or just doesn't match depends on the driver.
+		t.Run("OutOfRangeAttempt", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			job := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Attempt: new(1), State: new(rivertype.JobStateRunning)})
+
+			if math.MaxInt == math.MaxInt32 {
+				t.Skip("int can't hold a number that's out of range")
+			}
+			outOfRange := int64(math.MaxUint32) + 2 // 1 if it wraps around
+
+			params := riverdriver.JobSetStateCompleted(job.ID, precisionTestTime, nil)
+			params.ExpectedAttempt = new(int(outOfRange))
+			jobsAfter, err := exec.JobSetStateIfRunningMany(ctx, setStateManyParams(params))
+			if err != nil {
+				require.ErrorContains(t, err, "out of range")
+			} else {
+				require.Equal(t, []*rivertype.JobRow{job}, jobsAfter)
+			}
+		})
+
+		// Postgres can't store a NUL character. A result that has one but wouldn't be
+		// stored anyway doesn't fail the others.
+		t.Run("UnstorableSupersededJobInBatch", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			var (
+				job1      = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Attempt: new(1), State: new(rivertype.JobStateRunning)})
+				job2      = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Attempt: new(2), State: new(rivertype.JobStateRunning)})
+				job2Stale = &rivertype.JobRow{ID: job2.ID, Attempt: 1, AttemptedAt: job2.AttemptedAt}
+			)
+
+			jobsAfter, err := exec.JobSetStateIfRunningMany(ctx, setStateManyParams(
+				riverdriver.JobSetStateCompleted(job1.ID, precisionTestTime, nil).ForAttemptOf(job1),
+				riverdriver.JobSetStateDiscarded(job2.ID, precisionTestTime, []byte(`{"error":"\u0000"}`), []byte(`{"output":"\u0000"}`)).ForAttemptOf(job2Stale),
+			))
+			require.NoError(t, err)
+			require.Len(t, jobsAfter, 2)
+			require.Equal(t, rivertype.JobStateCompleted, jobsAfter[0].State)
+			require.Equal(t, job2, jobsAfter[1])
+		})
+
+		t.Run("UnsetNotCompared", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			job := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Attempt: new(2), State: new(rivertype.JobStateRunning)})
+
+			// Leaving out the slices altogether has the same effect.
+			params := setStateManyParams(riverdriver.JobSetStateCompleted(job.ID, precisionTestTime, nil))
+			params.ExpectedAttempt = nil
+			params.ExpectedAttemptedAt = nil
+
+			jobsAfter, err := exec.JobSetStateIfRunningMany(ctx, params)
+			require.NoError(t, err)
+			require.Len(t, jobsAfter, 1)
+			require.Equal(t, rivertype.JobStateCompleted, jobsAfter[0].State)
+		})
+	})
 
 	t.Run("JobSetStateIfRunningMany_JobSetStateCompleted", func(t *testing.T) {
 		t.Parallel()
