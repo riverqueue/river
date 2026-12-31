@@ -25,11 +25,10 @@ public final class WorkContext<A> {
   private final ObjectNode metadata = Json.object();
   private final Client client;
   private RunHandle runtime;
-  final java.util.Map<Long, Peer> peers;
+  final java.util.Map<Object, Peer> peers;
   private final SortedSet<String> pendingCursorSteps = new TreeSet<>();
   private final Set<String> steps = new HashSet<>();
   private boolean resumeMatched;
-  volatile Duration timeout;
 
   WorkContext(Client client, Job<A> job) {
     this(client, job, true);
@@ -91,7 +90,6 @@ public final class WorkContext<A> {
     // Notifications and supervision may still hold the provisional context during decoding.
     var context = new WorkContext<>(client, decoded, true, cancellation);
     context.runtime = runtime;
-    context.timeout = timeout;
     return context;
   }
 
@@ -209,10 +207,12 @@ public final class WorkContext<A> {
   synchronized Exception finish(Exception failure) {
     synchronized (cancellation) {
       cancellation.finished = true;
+      cancellation.thread = null;
       if (cancellation.forced)
         failure =
             new IllegalStateException("Worker ignored cancellation beyond the stuck threshold");
     }
+    awaitInterruption();
     if (stepFailure != null) failure = stepFailure;
     if (failure == null && !resumeMatched)
       failure = new IllegalArgumentException("Saved resumable step was not found");
@@ -296,8 +296,12 @@ public final class WorkContext<A> {
 
   void requestCancellation(Cancellation value) {
     synchronized (cancellation) {
-      if (!cancellation.finished && cancellation.cause.compareAndSet(null, value)) {
-        cancellation.cancelledAt = System.nanoTime();
+      if (cancellation.finished) return;
+      // Track these separately. The timeout ends with the handler, but other requests don't.
+      if (value == Cancellation.TIMEOUT) {
+        if (cancellation.timedOut == null) cancellation.timedOut = new Request();
+      } else if (cancellation.requested == null) cancellation.requested = new Request();
+      if (cancellation.cause.compareAndSet(null, value)) {
         cancellation.signal.countDown();
         peers.values().forEach(peer -> peer.context.requestCancellation(value));
       }
@@ -321,6 +325,39 @@ public final class WorkContext<A> {
       requestCancellation(Cancellation.REMOTE);
   }
 
+  /** Identifies the attempt, including after {@link #withDecodedJob} replaces its context. */
+  Object identity() {
+    return cancellation;
+  }
+
+  /** Sets the thread to interrupt if the attempt ignores its cancellation. */
+  void workedBy(Thread thread) {
+    synchronized (cancellation) {
+      cancellation.thread = thread;
+    }
+  }
+
+  /** Interrupts the thread working the attempt, unless what it ignored has ended since. */
+  void interrupt() {
+    Thread thread;
+    synchronized (cancellation) {
+      if (cancellation.thread == null || !cancellation.interrupting()) return;
+      thread = cancellation.thread;
+      cancellation.delivering = true;
+    }
+    try {
+      // This may close a channel that the thread is blocked on, so don't hold the lock.
+      thread.interrupt();
+    } finally {
+      cancellation.delivering = false;
+    }
+  }
+
+  /** Waits for an interruption that has already been decided on, so that it can't arrive later. */
+  private void awaitInterruption() {
+    while (cancellation.delivering) Thread.yield();
+  }
+
   /** Whether the attempt's thread was interrupted after ignoring its cancellation. */
   boolean isForced() {
     synchronized (cancellation) {
@@ -328,22 +365,89 @@ public final class WorkContext<A> {
     }
   }
 
-  boolean timedOut() {
-    var limit = timeout;
-    return limit != null
-        && !limit.isNegative()
-        && System.nanoTime() - cancellation.startedAt >= limit.toNanos();
+  /** Starts measuring the timeout, unless it's null or negative. */
+  void startTimeout(Duration limit) {
+    synchronized (cancellation) {
+      cancellation.startedAt = System.nanoTime();
+      cancellation.timeout = limit;
+    }
+  }
+
+  /** Changes the timeout, which is still measured from when it started. */
+  void setTimeout(Duration limit) {
+    synchronized (cancellation) {
+      cancellation.timeout = limit;
+    }
+  }
+
+  /**
+   * Ends the timeout, so that it can't cancel or interrupt what runs after the handler. That goes
+   * for unfinished peers too, because they share the handler's thread, which has to call this.
+   */
+  void stopTimeout() {
+    synchronized (cancellation) {
+      boolean interrupted = endTimeout() | cancellation.peerTimeoutInterrupted;
+      awaitInterruption();
+      for (var peer : peers.values()) {
+        interrupted |= peer.context.endTimeout();
+        peer.context.awaitInterruption();
+      }
+      // A handler may have returned without clearing the interruption. Check for other reasons
+      // after
+      // clearing it, because one that arrives in the meantime must not be lost.
+      if (interrupted
+          && Thread.interrupted()
+          && (interrupting()
+              || peers.values().stream().anyMatch(peer -> peer.context.interrupting())))
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  private boolean interrupting() {
+    synchronized (cancellation) {
+      return !cancellation.finished && cancellation.interrupting();
+    }
+  }
+
+  /** Finishes a peer. If its timeout interrupted the shared thread, that ends with the handler. */
+  Exception finishPeer(WorkContext<?> peer, Exception failure) {
+    synchronized (cancellation) {
+      failure = peer.finish(failure);
+      cancellation.peerTimeoutInterrupted |= peer.endTimeout();
+      return failure;
+    }
+  }
+
+  private boolean endTimeout() {
+    synchronized (cancellation) {
+      boolean interrupted = cancellation.timedOut != null && cancellation.timedOut.forced;
+      cancellation.timeout = null;
+      cancellation.timedOut = null;
+      return interrupted;
+    }
+  }
+
+  void cancelIfTimedOut() {
+    synchronized (cancellation) {
+      var limit = cancellation.timeout;
+      if (limit != null
+          && !limit.isNegative()
+          && System.nanoTime() - cancellation.startedAt >= limit.toNanos())
+        requestCancellation(Cancellation.TIMEOUT);
+    }
   }
 
   boolean forceIfStuck(Duration threshold) {
     synchronized (cancellation) {
       if (cancellation.finished
-          || cancellation.cause.get() == null
-          || cancellation.cancelledAt == 0
-          || cancellation.forced
-          || System.nanoTime() - cancellation.cancelledAt < threshold.toNanos()) return false;
-      cancellation.forced = true;
-      return true;
+          || cancellation.thread == null // It hasn't started, so there's nothing to interrupt yet.
+          || cancellation.interrupting()) return false;
+      boolean stuck = false;
+      for (var request : new Request[] {cancellation.requested, cancellation.timedOut})
+        if (request != null && System.nanoTime() - request.since >= threshold.toNanos())
+          stuck = request.forced = true;
+      if (stuck) cancellation.forced = true;
+      return stuck;
     }
   }
 
@@ -422,15 +526,31 @@ public final class WorkContext<A> {
   private static final class CancellationState {
     // When the attempt started, by the same clock as its outcome.
     final Instant attemptStarted = Instant.now();
-    long cancelledAt;
     volatile Long claimed;
+    volatile boolean delivering;
     final AtomicReference<Cancellation> cause = new AtomicReference<>();
     boolean finished;
     boolean forced;
-    final java.util.Map<Long, Peer> peers = new java.util.concurrent.ConcurrentHashMap<>();
+    boolean peerTimeoutInterrupted;
+    final java.util.Map<Object, Peer> peers = new java.util.concurrent.ConcurrentHashMap<>();
     final CountDownLatch signal = new CountDownLatch(1);
+    Request requested;
+    Thread thread;
+    Request timedOut;
+    Duration timeout;
     // The database's clock sets attemptedAt, so elapsed time can't be measured from that.
-    final long startedAt = System.nanoTime();
+    long startedAt = System.nanoTime();
+
+    /** Whether the thread is being interrupted for a request that still applies. */
+    boolean interrupting() {
+      return (requested != null && requested.forced) || (timedOut != null && timedOut.forced);
+    }
+  }
+
+  /** A reason for the attempt to stop, and whether its thread is interrupted for ignoring it. */
+  private static final class Request {
+    boolean forced;
+    final long since = System.nanoTime();
   }
 
   static final class Control extends RuntimeException {

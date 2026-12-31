@@ -372,6 +372,9 @@ handlers do. A negative duration disables the timeout. The callback also runs wh
 the leader considers abandoned jobs for rescue, so keep it thread-safe and free of
 side effects. Rescue respects longer worker deadlines and disabled timeouts.
 
+The timeout covers the handler and work-end hooks. It doesn't limit middleware or
+work-begin hooks.
+
 ### Getting the client within workers
 
 [`context.client()`](https://riverqueue.com/docs/context-client) gives a handler

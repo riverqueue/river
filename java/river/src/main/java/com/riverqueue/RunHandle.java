@@ -22,7 +22,6 @@ import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -53,10 +52,11 @@ public final class RunHandle implements AutoCloseable {
   private static final int MAX_ATTEMPTED_BY = 100;
   static final Duration QUEUE_RETENTION = Duration.ofDays(1);
 
-  private final Map<Long, WorkContext<?>> active = new ConcurrentHashMap<>();
-  // Unlike the map above, this counts each of several attempts of a job that overlap.
-  private final AtomicInteger working = new AtomicInteger();
-  private final Map<Long, Thread> activeThreads = new ConcurrentHashMap<>();
+  // Every attempt being worked, by its identity. Attempts of one job overlap if it's rescued or
+  // retried while an earlier attempt's handler still runs, and each needs its own supervision.
+  private final Map<Object, WorkContext<?>> attempts = new ConcurrentHashMap<>();
+  // The latest attempt of each job, for finding the one that a cancellation is meant for.
+  private final Map<Long, WorkContext<?>> latest = new ConcurrentHashMap<>();
   private final Map<Long, Long> pendingCancellation = new ConcurrentHashMap<>();
   private final BatchSize cleanJobsBatch = new BatchSize();
   private final BatchSize cleanNotificationsBatch = new BatchSize();
@@ -119,7 +119,7 @@ public final class RunHandle implements AutoCloseable {
     id = river.id();
     notifications =
         new Protocol.Dispatcher(
-            id, active, pendingCancellation, this::queueNotification, this::leadershipNotification);
+            id, latest, pendingCancellation, this::queueNotification, this::leadershipNotification);
     periodic =
         new PeriodicJobBundle(
             config.periodic,
@@ -246,7 +246,7 @@ public final class RunHandle implements AutoCloseable {
     if (cancel) cancelOnStop = true;
     long deadline = System.nanoTime() + config.stopTimeout.toNanos();
     if (cancel)
-      active.values().forEach(c -> c.requestCancellation(WorkContext.Cancellation.SHUTDOWN));
+      attempts.values().forEach(c -> c.requestCancellation(WorkContext.Cancellation.SHUTDOWN));
     producerExecutor.shutdown();
     wakeAll();
     try {
@@ -322,7 +322,7 @@ public final class RunHandle implements AutoCloseable {
     }
 
     private long activeCount() {
-      return active.values().stream().filter(c -> c.job().queue().equals(name)).count();
+      return attempts.values().stream().filter(c -> c.job().queue().equals(name)).count();
     }
 
     // A concurrent removal or failed registration may have retired this producer.
@@ -473,7 +473,7 @@ public final class RunHandle implements AutoCloseable {
     long lastPoll = System.nanoTime();
     long lastFallback = lastPoll;
     boolean failed = false;
-    while (running.get() || !producerExecutor.isTerminated() || !active.isEmpty()) {
+    while (running.get() || !producerExecutor.isTerminated() || !attempts.isEmpty()) {
       try {
         Thread.sleep(50);
       } catch (InterruptedException interrupted) {
@@ -508,8 +508,8 @@ public final class RunHandle implements AutoCloseable {
   private void pollCancellationsOnce() {
     // Snapshot attempts rather than IDs. By the time the query returns, a job may have finished and
     // been retried, with a new attempt running under the same ID that must not be cancelled.
-    var attempts = Map.copyOf(active);
-    var ids = List.copyOf(attempts.keySet());
+    var polled = Map.copyOf(latest);
+    var ids = List.copyOf(polled.keySet());
     for (int start = 0; start < ids.size(); start += CANCEL_POLL_BATCH_SIZE) {
       var batch = ids.subList(start, Math.min(ids.size(), start + CANCEL_POLL_BATCH_SIZE));
       var cancelled =
@@ -529,8 +529,15 @@ public final class RunHandle implements AutoCloseable {
                 }
                 return result;
               });
-      for (long id : cancelled)
-        attempts.get(id).requestCancellation(WorkContext.Cancellation.REMOTE);
+      for (long id : cancelled) {
+        var context = polled.get(id);
+        var current = latest.get(id);
+        if (current == null) continue;
+        if (current.identity() == context.identity())
+          context.requestCancellation(WorkContext.Cancellation.REMOTE);
+        // The request may be for the attempt that started meanwhile, so ask again about that one.
+        else cancelPollDue.set(true);
+      }
     }
   }
 
@@ -721,7 +728,6 @@ public final class RunHandle implements AutoCloseable {
         context,
         claim,
         () -> {
-          context.timeout = timeout(registration.handler(), context.job());
           workMiddleware(
               context,
               0,
@@ -729,14 +735,20 @@ public final class RunHandle implements AutoCloseable {
                 for (var hook : river.hooks())
                   if (hook instanceof HookWorkBegin workHook) workHook.workBegin(context);
                 Throwable workFailure = null;
+                // As in Go, the timeout covers work-end hooks, but not what runs around them.
+                context.startTimeout(timeout(registration.handler(), context.job()));
                 try {
-                  registration.handler().work(context);
-                } catch (Exception | Error e) {
-                  workFailure = e;
+                  try {
+                    registration.handler().work(context);
+                  } catch (Exception | Error e) {
+                    workFailure = e;
+                  }
+                  for (var hook : river.hooks())
+                    if (hook instanceof HookWorkEnd workHook)
+                      workFailure = workHook.workEnd(context, workFailure);
+                } finally {
+                  context.stopTimeout();
                 }
-                for (var hook : river.hooks())
-                  if (hook instanceof HookWorkEnd workHook)
-                    workFailure = workHook.workEnd(context, workFailure);
                 if (workFailure instanceof Exception exception) throw exception;
                 if (workFailure instanceof Error error) throw error;
                 if (workFailure != null) throw new RuntimeException(workFailure);
@@ -761,13 +773,12 @@ public final class RunHandle implements AutoCloseable {
       Job<JsonNode> row, WorkContext<?> context, ClaimTimes claim, WorkContext.Step work) {
     context.attach(this, null);
     context.claimed(claim.finished());
-    active.put(row.id(), context);
-    working.incrementAndGet();
+    register(context);
     cancelIfRequested(row, context, claim);
     if (cancelOnStop) context.requestCancellation(WorkContext.Cancellation.SHUTDOWN);
     executor.submit(
         () -> {
-          activeThreads.put(row.id(), Thread.currentThread());
+          context.workedBy(Thread.currentThread());
           Exception failure = null;
           try {
             observe("work_begin");
@@ -782,37 +793,37 @@ public final class RunHandle implements AutoCloseable {
           // Interruption belongs to the handler, not to the durable acknowledgement that follows.
           // Stop supervising its thread while retaining the slot until completion is committed.
           failure = context.finish(failure);
-          activeThreads.remove(row.id());
+          finishPeers(context, failure);
           Thread.interrupted();
           // A claimed job keeps its slot until its outcome is stored, or dropped after a rejection.
           Outcome outcome = null;
+          boolean stored = false;
           while (true) {
             try {
               for (var peer : List.copyOf(context.peers.values()))
-                completePeer(
-                    context,
-                    peer.context(),
-                    failure == null
-                        ? new IllegalStateException("Batch worker did not provide a peer outcome")
-                        : failure);
+                try {
+                  completePeer(context, peer.context(), peerFailure(failure));
+                } catch (Exception e) {
+                  // A peer that can't be stored must not hold up the rest of the batch.
+                  report(e);
+                }
               // Decide it once. Storing it again must not change the outcome or its times.
               if (outcome == null) outcome = outcome(row, context, failure);
-              storeOrDrop(outcome);
-              break;
+              if (!stored) {
+                storeOrDrop(outcome);
+                stored = true;
+                unregister(context);
+              }
+              if (context.peers.isEmpty()) break;
             } catch (Exception e) {
               report(e);
-              try {
-                TimeUnit.MILLISECONDS.sleep(100);
-              } catch (InterruptedException interrupted) {
-                // A cancellation already in flight must not abandon this claimed job.
-              }
+            }
+            try {
+              TimeUnit.MILLISECONDS.sleep(100);
+            } catch (InterruptedException interrupted) {
+              // A cancellation already in flight must not abandon this claimed job.
             }
           }
-          active.remove(row.id(), context);
-          working.decrementAndGet();
-          // Refill the freed slot immediately, without waiting for the next tick.
-          wakeQueue(row.queue());
-          if (producers.size() > 1) pendingCompletionWake.set(true);
         });
   }
 
@@ -841,21 +852,24 @@ public final class RunHandle implements AutoCloseable {
             });
     var claim = new ClaimTimes(started, finished.get());
     // Register every committed claim before decoding so failures cannot orphan running peers.
+    var registered = new ArrayList<WorkContext<?>>();
     for (var decoded : rows) {
       var context = new WorkContext<>(river, decoded.job(), false);
-      context.timeout = config.jobTimeout;
+      context.setTimeout(config.jobTimeout);
       context.claimed(claim.finished());
       parent.peers.put(
-          decoded.job().id(), new WorkContext.Peer(decoded.job(), context, null, null));
-      activeThreads.put(decoded.job().id(), Thread.currentThread());
-      active.put(decoded.job().id(), context);
+          context.identity(), new WorkContext.Peer(decoded.job(), context, null, null));
+      registered.add(context);
+      context.workedBy(Thread.currentThread());
+      register(context);
       // Publish before checking the parent so a concurrent cancellation cannot miss both.
       context.attach(this, parent);
       cancelIfRequested(decoded.job(), context, claim);
     }
     var contexts = new ArrayList<WorkContext<A>>();
-    for (var decoded : rows) {
-      var provisional = parent.peers.get(decoded.job().id()).context();
+    for (int i = 0; i < rows.size(); i++) {
+      var decoded = rows.get(i);
+      var provisional = registered.get(i);
       try {
         if (decoded.failure() != null) throw decoded.failure();
         // Decode the pilot's wire representation once, including when evaluating the timeout.
@@ -863,10 +877,12 @@ public final class RunHandle implements AutoCloseable {
         var context =
             provisional.withDecodedJob(job.mapArgs(args -> Json.decode(args, type.argsType())));
         var registration = config.handlers.get(job.kind());
-        context.timeout = registration == null ? config.jobTimeout : timeout(registration, job);
+        context.setTimeout(registration == null ? config.jobTimeout : timeout(registration, job));
         parent.peers.put(
-            decoded.job().id(), new WorkContext.Peer(decoded.job(), context, null, null));
-        active.put(decoded.job().id(), context);
+            context.identity(), new WorkContext.Peer(decoded.job(), context, null, null));
+        // Replace the provisional context, unless a later attempt has taken its place meanwhile.
+        attempts.put(context.identity(), context);
+        latest.replace(context.job().id(), provisional, context);
         contexts.add(context);
       } catch (Exception failure) {
         // Interrupting the shared thread, for any of its peers, affects the whole batch rather than
@@ -875,31 +891,72 @@ public final class RunHandle implements AutoCloseable {
             || parent.peers.values().stream().anyMatch(peer -> peer.context().isForced())
             || Thread.currentThread().isInterrupted()) throw failure;
         parent.peers.put(
-            decoded.job().id(),
+            provisional.identity(),
             new WorkContext.Peer(decoded.job(), provisional, provisional.finish(failure), null));
-        activeThreads.remove(decoded.job().id());
       }
     }
     return new WorkContext.PeerClaims<>(rows.size(), contexts);
   }
 
+  /** Why a peer failed that its batch's handler didn't complete. */
+  private static Exception peerFailure(Exception failure) {
+    return failure == null
+        ? new IllegalStateException("Batch worker did not provide a peer outcome")
+        : failure;
+  }
+
+  /**
+   * Stops supervising the peers that the handler left. Storing their outcomes can take a while, in
+   * which those still waiting would otherwise seem to be ignoring their cancellation.
+   */
+  private void finishPeers(WorkContext<?> parent, Exception failure) {
+    for (var peer : List.copyOf(parent.peers.values()))
+      if (peer.outcome() == null) finishPeer(parent, peer, peerFailure(failure));
+  }
+
+  private WorkContext.Peer finishPeer(
+      WorkContext<?> parent, WorkContext.Peer peer, Exception failure) {
+    var context = peer.context();
+    if (parent.cancellation() != null) context.requestCancellation(parent.cancellation());
+    // Preserve decode errors across handler failures.
+    failure = parent.finishPeer(context, peer.failure() == null ? failure : peer.failure());
+    var finished = new WorkContext.Peer(peer.row(), context, failure, null);
+    parent.peers.put(context.identity(), finished);
+    return finished;
+  }
+
   void completePeer(WorkContext<?> parent, WorkContext<?> context, Exception failure) {
-    var peer = parent.peers.get(context.job().id());
+    var peer = parent.peers.get(context.identity());
     if (peer == null || peer.context() != context)
       throw new IllegalArgumentException("Peer is not owned by this batch attempt");
-    if (parent.cancellation() != null) context.requestCancellation(parent.cancellation());
     if (peer.outcome() == null) {
-      // Preserve decode errors across handler failures.
-      failure = context.finish(peer.failure() == null ? failure : peer.failure());
-      activeThreads.remove(context.job().id());
+      peer = finishPeer(parent, peer, failure);
       // Keep the outcome in case it can't be stored and the parent has to try again.
       peer =
-          new WorkContext.Peer(peer.row(), context, failure, outcome(peer.row(), context, failure));
-      parent.peers.put(context.job().id(), peer);
+          new WorkContext.Peer(
+              peer.row(), context, peer.failure(), outcome(peer.row(), context, peer.failure()));
+      parent.peers.put(context.identity(), peer);
     }
     storeOrDrop(peer.outcome());
-    parent.peers.remove(context.job().id(), peer);
-    active.remove(context.job().id(), context);
+    parent.peers.remove(context.identity(), peer);
+    unregister(context);
+  }
+
+  private void register(WorkContext<?> context) {
+    attempts.put(context.identity(), context);
+    // An earlier attempt may only be registered after a later one.
+    latest.merge(
+        context.job().id(),
+        context,
+        (current, added) -> added.claimedAt() - current.claimedAt() >= 0 ? added : current);
+  }
+
+  private void unregister(WorkContext<?> context) {
+    latest.remove(context.job().id(), context);
+    attempts.remove(context.identity());
+    // Refill the freed slot immediately, without waiting for the next tick.
+    wakeQueue(context.job().queue());
+    if (producers.size() > 1) pendingCompletionWake.set(true);
   }
 
   /**
@@ -1060,7 +1117,7 @@ public final class RunHandle implements AutoCloseable {
   private void completeBatches() {
     while (running.get()
         || !producerExecutor.isTerminated()
-        || working.get() > 0
+        || !attempts.isEmpty()
         || !completions.isEmpty()) {
       try {
         var first = completions.poll(20, TimeUnit.MILLISECONDS);
@@ -1158,7 +1215,10 @@ public final class RunHandle implements AutoCloseable {
         int middle = batch.size() / 2;
         completeBatch(batch.subList(0, middle));
         completeBatch(batch.subList(middle, batch.size()));
-      } else for (var completion : batch) completion.done().completeExceptionally(error);
+      } else {
+        var failure = connected.get() ? error : new NoConnectionException(error);
+        for (var completion : batch) completion.done().completeExceptionally(failure);
+      }
       return;
     }
     // As in Go, a row that can't be fully decoded still counts as stored.
@@ -1249,7 +1309,7 @@ public final class RunHandle implements AutoCloseable {
                       id,
                       queue,
                       maxWorkers,
-                      active.values().stream().<Job<?>>map(WorkContext::job).toList(),
+                      latest.values().stream().<Job<?>>map(WorkContext::job).toList(),
                       !running.get() || removed,
                       Instant.now()));
           return null;
@@ -2133,7 +2193,7 @@ public final class RunHandle implements AutoCloseable {
             new Pilot.Rescue(
                 started,
                 horizon,
-                java.util.Set.copyOf(active.keySet()),
+                java.util.Set.copyOf(latest.keySet()),
                 java.util.Set.copyOf(config.handlers.keySet()),
                 this::rescueTimeout,
                 config.retryPolicy))) return;
@@ -2172,7 +2232,7 @@ public final class RunHandle implements AutoCloseable {
         // Timeouts and retry policies may be slow, and their results are useless after the term.
         if (!ownsTerm(term)) return;
         var job = decoded.job();
-        if (active.containsKey(job.id())) continue;
+        if (latest.containsKey(job.id())) continue;
         boolean cancel = false;
         if (job.metadata().path("cancel_attempted_at").isString())
           try {
@@ -2212,7 +2272,7 @@ public final class RunHandle implements AutoCloseable {
               river.transaction(
                   c -> {
                     // Attempts may have started here since, including while waiting to connect.
-                    rescues.removeIf(rescue -> active.containsKey(rescue.id()));
+                    rescues.removeIf(rescue -> latest.containsKey(rescue.id()));
                     return rescueMany(c, rescues, now, horizon);
                   });
           // Only committed rescues may wake fetching; use the database's timestamp precision.
@@ -2319,7 +2379,7 @@ public final class RunHandle implements AutoCloseable {
 
   private void supervise() {
     long nextCompletionWake = System.nanoTime();
-    while (running.get() || !producerExecutor.isTerminated() || !active.isEmpty()) {
+    while (running.get() || !producerExecutor.isTerminated() || !attempts.isEmpty()) {
       // A completion may unblock work in another queue. Coalesce these
       // checks so one busy queue doesn't make every idle queue poll per job.
       long now = System.nanoTime();
@@ -2327,13 +2387,12 @@ public final class RunHandle implements AutoCloseable {
         wakeAll();
         nextCompletionWake = now + TimeUnit.MILLISECONDS.toNanos(100);
       }
-      for (var context : active.values()) {
+      for (var context : attempts.values()) {
         // Attempts retain their deadlines while fetching is blocked or gracefully stopping.
-        if (context.timedOut()) context.requestCancellation(WorkContext.Cancellation.TIMEOUT);
+        context.cancelIfTimedOut();
         if (context.forceIfStuck(config.stuckThreshold)) {
           observe("stuck_job");
-          var thread = activeThreads.get(context.job().id());
-          if (thread != null) thread.interrupt();
+          context.interrupt();
         }
       }
       try {
