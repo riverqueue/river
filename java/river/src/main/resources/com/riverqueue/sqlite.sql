@@ -3,6 +3,9 @@
 -- `{schema}` and `@parameter` markers and the returned columns may differ.
 -- Queries with snake_case names have no equivalent in Go, or haven't been
 -- aligned with it yet.
+--
+-- Notes on how a query works go in a comment above its `-- name:` line, as in Go.
+-- They aren't sent to the database: comments are removed when queries are loaded.
 
 -- name: columns
 id, CASE WHEN typeof(args)='text' AND NOT json_valid(args) THEN args ELSE json(args) END AS args, attempt, attempted_at, CASE WHEN typeof(attempted_by)='text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE json(attempted_by) END AS attempted_by,
@@ -13,6 +16,10 @@ unique_key, unique_states
 -- name: get
 SELECT {columns} FROM {schema}river_job WHERE id = ?
 
+-- Notes on insert:
+--
+-- The existing kind is kept on a conflict because it may differ when uniqueness
+-- excludes kind.
 -- name: insert
 INSERT INTO {schema}river_job
 (args, created_at, kind, max_attempts, metadata, priority, queue, scheduled_at, state, tags, unique_key, unique_states)
@@ -23,7 +30,6 @@ WHEN 'available' THEN unique_states & (1 << 0) WHEN 'cancelled' THEN unique_stat
 WHEN 'completed' THEN unique_states & (1 << 2) WHEN 'discarded' THEN unique_states & (1 << 3)
 WHEN 'pending' THEN unique_states & (1 << 4) WHEN 'retryable' THEN unique_states & (1 << 5)
 WHEN 'running' THEN unique_states & (1 << 6) WHEN 'scheduled' THEN unique_states & (1 << 7) ELSE 0 END >= 1
--- Keep the existing kind, which may differ when uniqueness excludes kind.
 DO UPDATE SET kind = river_job.kind
 RETURNING {columns}
 
@@ -92,10 +98,13 @@ UPDATE river_job SET state=CASE WHEN state='running' THEN state ELSE 'cancelled'
 finalized_at=CASE WHEN state='running' THEN finalized_at ELSE ? END,
 metadata=jsonb_set(metadata,'$.cancel_attempted_at',jsonb(?))
 WHERE id=? AND state NOT IN ('cancelled','completed','discarded') AND finalized_at IS NULL RETURNING {columns}
+-- Notes on update:
+--
+-- Whole top-level values are replaced, which preserves nulls and exact numeric
+-- tokens.
 -- name: update
 WITH updates(doc) AS (SELECT jsonb(?))
 UPDATE river_job SET metadata=CASE WHEN json_type(metadata)='object' THEN (
-  -- Replace whole top-level values, preserving nulls and exact numeric tokens.
   SELECT jsonb_group_object(key,jsonb(doc->fullkey)) FROM (
     SELECT key,fullkey,metadata AS doc FROM json_each(metadata)
       WHERE key NOT IN (SELECT key FROM updates,json_each(doc))
@@ -232,6 +241,10 @@ ORDER BY priority,scheduled_at,id LIMIT ?) RETURNING {columns}
 -- name: checkpoint
 UPDATE river_job SET metadata=jsonb_set(metadata,'$."river:resumable_step"',?,'$."river:resumable_cursor"',jsonb(?))
 WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING {columns}
+-- Notes on complete:
+--
+-- Later sources replace whole top-level values, including null, like `||` in
+-- Postgres.
 -- name: complete
 WITH choice AS (SELECT ? AS target_state, ? AS now, ? AS checkpoint_step, jsonb(?) AS checkpoint_fallback, jsonb(?) AS metadata_updates)
 UPDATE river_job SET
@@ -240,7 +253,6 @@ finalized_at=CASE WHEN state != 'running' THEN finalized_at WHEN (SELECT target_
 scheduled_at=CASE WHEN state != 'running' THEN scheduled_at WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL THEN scheduled_at ELSE ? END,
 attempt=CASE WHEN state != 'running' THEN attempt WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL THEN attempt ELSE ? END,
 metadata=CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE (
-  -- Later sources replace whole top-level values, including null, like Postgres ||.
   WITH sources(priority,doc) AS (
     SELECT 0,metadata
     UNION ALL SELECT 1,checkpoint_fallback FROM choice
@@ -285,13 +297,16 @@ DELETE FROM {schema}river_queue WHERE updated_at<datetime('now','subsec','-' || 
 DELETE FROM {schema}river_notification WHERE id IN (
 SELECT id FROM {schema}river_notification WHERE created_at<? ORDER BY created_at,id LIMIT 1000)
 
+-- Notes on rescue_update:
+--
+-- Each top-level key is replaced, like `||` in Postgres. `jsonb_patch` would merge
+-- nested objects and delete nulls.
 -- name: rescue_update
 UPDATE river_job SET
 state=CASE WHEN state IN ('completed','cancelled','discarded') THEN state ELSE ? END,
 finalized_at=CASE WHEN state IN ('completed','cancelled','discarded') THEN finalized_at ELSE ? END,
 scheduled_at=CASE WHEN state IN ('completed','cancelled','discarded') THEN scheduled_at ELSE ? END,
 attempt=CASE WHEN state IN ('completed','cancelled','discarded') THEN attempt ELSE ? END,
--- Replace each top-level key like Postgres ||. jsonb_patch would merge nested objects and delete nulls.
 metadata=CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE (WITH updates(doc) AS (SELECT jsonb(?))
   SELECT jsonb_group_object(key,jsonb(doc->fullkey)) FROM (
     SELECT key,fullkey,metadata AS doc FROM json_each(metadata)

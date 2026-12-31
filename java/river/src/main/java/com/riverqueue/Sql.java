@@ -7,6 +7,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -16,6 +17,11 @@ final class Sql {
   // Comments and string literals are matched first so that parameter names inside them are ignored.
   private static final Pattern PARAMETER =
       Pattern.compile("--[^\\n]*|/\\*(?s:.*?)\\*/|'(?:[^']|'')*'|@([a-z_]+)");
+
+  // String literals and quoted identifiers are matched first, which leaves comment markers inside
+  // them alone.
+  private static final Pattern COMMENT =
+      Pattern.compile("('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\")|\\s*+--[^\\n]*|/\\*(?s:.*?)\\*/");
 
   private static final Map<Database.Dialect, Map<String, String>> QUERIES =
       Map.of(
@@ -88,13 +94,33 @@ final class Sql {
     }
   }
 
-  private static Map<String, String> load(String name) {
+  static Map<String, String> load(String name) {
+    return parse(resource(name));
+  }
+
+  /** Splits a catalog into its named queries, without the comments that are for developers. */
+  static Map<String, String> parse(String catalog) {
     var result = new HashMap<String, String>();
-    for (String section : resource(name).split("(?m)^-- name: ")) {
+    var sections = catalog.split("(?m)^-- name: ");
+    // The first section is what's above the first query.
+    for (String section : List.of(sections).subList(1, sections.length)) {
       int newline = section.indexOf('\n');
       if (newline > 0)
-        result.put(section.substring(0, newline).trim(), section.substring(newline + 1).strip());
+        result.put(
+            section.substring(0, newline).trim(),
+            withoutComments(section.substring(newline + 1)).strip());
     }
     return Map.copyOf(result);
+  }
+
+  private static String withoutComments(String sql) {
+    return COMMENT
+        .matcher(sql)
+        .replaceAll(
+            match -> {
+              if (match.group(1) != null) return Matcher.quoteReplacement(match.group());
+              // Like a space, a block comment separates what's on either side of it.
+              return match.group().startsWith("/*") ? " " : "";
+            });
   }
 }

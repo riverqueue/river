@@ -3,6 +3,9 @@
 -- `{schema}` and `@parameter` markers and the returned columns may differ.
 -- Queries with snake_case names have no equivalent in Go, or haven't been
 -- aligned with it yet.
+--
+-- Notes on how a query works go in a comment above its `-- name:` line, as in Go.
+-- They aren't sent to the database: comments are removed when queries are loaded.
 
 -- name: columns
 id, args, attempt, attempted_at, array_to_json(attempted_by) AS attempted_by,
@@ -13,13 +16,16 @@ unique_key, unique_states
 -- name: get
 SELECT {columns} FROM {schema}river_job WHERE id = ?
 
+-- Notes on insert:
+--
+-- The existing kind is kept on a conflict because it may differ when uniqueness
+-- excludes kind.
 -- name: insert
 INSERT INTO {schema}river_job
 (args, created_at, kind, max_attempts, metadata, priority, queue, scheduled_at, state, tags, unique_key, unique_states)
 VALUES (?::jsonb, ?, ?, ?, ?::jsonb, ?, ?, ?, ?::{schema}river_job_state, ?, ?, ?::bit(8))
 ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL
 AND {schema}river_job_state_in_bitmask(unique_states, state)
--- Keep the existing kind, which may differ when uniqueness excludes kind.
 DO UPDATE SET kind = river_job.kind
 RETURNING {columns}, {duplicate} AS duplicate
 
