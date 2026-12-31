@@ -1308,9 +1308,7 @@ public final class RunHandle implements AutoCloseable {
           }
           try (var statement =
               Sql.prepare(
-                  c,
-                  Sql.query(river.database(), "clean_queues"),
-                  river.database().timestamp(now.minus(QUEUE_RETENTION)))) {
+                  c, Sql.query(river.database(), "clean_queues"), QUEUE_RETENTION.toSeconds())) {
             statement.executeUpdate();
           }
           return null;

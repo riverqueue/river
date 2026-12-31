@@ -280,7 +280,7 @@ UPDATE {schema}river_job SET state='discarded',finalized_at=?,metadata=jsonb_pat
 DELETE FROM {schema}river_job WHERE id IN (SELECT id FROM {schema}river_job WHERE
 (state='cancelled' AND finalized_at<?) OR (state='completed' AND finalized_at<?) OR (state='discarded' AND finalized_at<?) LIMIT 1000)
 -- name: clean_queues
-DELETE FROM {schema}river_queue WHERE updated_at<?
+DELETE FROM {schema}river_queue WHERE updated_at<datetime('now','subsec','-' || ? || ' seconds')
 -- name: clean_notifications
 DELETE FROM {schema}river_notification WHERE id IN (
 SELECT id FROM {schema}river_notification WHERE created_at<? ORDER BY created_at,id LIMIT 1000)
