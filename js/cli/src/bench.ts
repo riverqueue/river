@@ -5,7 +5,7 @@ import { createInterface } from "node:readline/promises";
 import { PgDriver } from "@riverqueue/driver-pg";
 import { createMigrator } from "@riverqueue/migrate";
 import type pg from "pg";
-import { Client, defineJob, Workers } from "riverqueue";
+import { Client, defineJob, isJsonObject, Workers } from "riverqueue";
 import type { EventSubscription, RunHandle } from "riverqueue";
 
 import { BenchmarkResourceMonitor } from "./benchmark-metrics.js";
@@ -143,7 +143,7 @@ interface BenchmarkCounters {
 // Same kind and args as River's Go benchmark job.
 const benchmarkJob = defineJob({
   decode(value) {
-    const num = value.num;
+    const num = isJsonObject(value) ? value.num : undefined;
     if (typeof num !== "number" || !Number.isSafeInteger(num)) {
       throw new TypeError("benchmark job num must be an integer");
     }

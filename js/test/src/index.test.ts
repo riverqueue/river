@@ -239,6 +239,39 @@ describe("createTestClient", () => {
     ).toThrow(AssertionError);
   });
 
+  test("builds and matches args that aren't objects", async () => {
+    const sum = defineJob({ kind: "sum", schema: z.array(z.number()) });
+    const plain = defineJob({ kind: "plain" });
+    const { client, insertions } = createTestClient();
+    await client.insert(sum, [1, 2, 3]);
+    await client.insert(plain, null);
+
+    const job = await testJob(sum, [1, 2, 3]);
+    expectTypeOf(job.args).toEqualTypeOf<number[]>();
+    expect([job.args, job.rawArgs]).toEqual([
+      [1, 2, 3],
+      [1, 2, 3],
+    ]);
+    requireInserted(insertions, sum, { args: [1, 2, 3] });
+    // A list matches as a whole, unlike an object's fields.
+    requireNotInserted(insertions, sum, { args: [1, 2] });
+    expect(() =>
+      // @ts-expect-error -- Lists match whole, so every item is required.
+      requireInserted(insertions, sum, { args: [undefined] })
+    ).toThrow();
+    const nullable = defineJob({
+      kind: "nullable",
+      schema: z.tuple([z.number(), z.string()]).nullable(),
+    });
+    requireNotInserted(insertions, nullable, { args: null });
+    requireNotInserted(insertions, nullable, { args: [1, "a"] });
+    // @ts-expect-error -- The same is true of a list in a union.
+    requireNotInserted(insertions, nullable, { args: [1] });
+    requireInserted(insertions, plain, { args: null });
+    requireNotInserted(insertions, plain, { args: {} });
+    requireNotInserted(insertions, plain, { args: "null" });
+  });
+
   test("runs insert options, hooks, middleware, and plugins", async () => {
     const seen: string[] = [];
     const { client, insertions } = createTestClient({

@@ -31,6 +31,14 @@ RSpec.describe River::Driver::JobRowDecoder do
     expect(described_class.new.json(:tags, "null", type: Array, strings: true)).to be_nil
   end
 
+  it "distinguishes JSON null from a value that couldn't be decoded" do
+    decoder = described_class.new
+    expect(decoder.json(:args, "null", default: {}, null: nil)).to be_nil
+    expect(decoder.decoded(:args, nil, default: {}, null: nil)).to be_nil
+    expect(decoder.json(:args, "{", default: {}, null: nil)).to eq({})
+    expect(decoder.json(:metadata, "null", type: Hash, default: {})).to eq({})
+  end
+
   it "reports non-string JSON input through the partial row error" do
     decoder = described_class.new
     expect(decoder.json(:metadata, 42, type: Hash, default: {})).to eq({})

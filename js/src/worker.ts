@@ -23,7 +23,7 @@ export type Job<Definition extends JobDefinition = JobDefinition> = Omit<
   "args"
 > & {
   readonly args: JobDefinitionArgs<Definition>;
-  readonly rawArgs: JsonObject;
+  readonly rawArgs: JsonValue;
 };
 
 /** Raw attempt context passed to middleware and pre-work hooks. */

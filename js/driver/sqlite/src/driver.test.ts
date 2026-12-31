@@ -11,6 +11,7 @@ import {
   exactJsonNumber,
   isExactJsonNumber,
   ValidationError,
+  toJsonObject,
 } from "riverqueue";
 import type { JobListParams } from "riverqueue/unstable-driver";
 
@@ -165,8 +166,9 @@ describe("SqliteDriver", () => {
     expect(typeof raw?.id).toBe("bigint");
     const job = (await driver.jobGet(raw!.id as bigint))!;
 
-    expect(isExactJsonNumber(job.args.decimal)).toBe(true);
-    expect(isExactJsonNumber(job.args.integer)).toBe(true);
+    const args = toJsonObject(job.args);
+    expect(isExactJsonNumber(args.decimal)).toBe(true);
+    expect(isExactJsonNumber(args.integer)).toBe(true);
     expect(isExactJsonNumber(job.metadata.underflow)).toBe(true);
     expect(JSON.stringify(job.args)).toBe(
       '{"decimal":0.1234567890123456789,"integer":9223372036854775807}'
@@ -686,9 +688,9 @@ describe("SqliteDriver", () => {
       uniqueKey,
       uniqueStates: ["available"],
     });
-    // Another engine stored array arguments, which Go keeps as raw bytes.
+    // Another engine stored an unpaired surrogate, which River rejects.
     database.exec(
-      "UPDATE river_job SET args = jsonb('[1, 2]') WHERE kind LIKE 'poison_%'"
+      String.raw`UPDATE river_job SET args = jsonb('"\ud800"') WHERE kind LIKE 'poison_%'`
     );
 
     await expect(driver.jobGet(cancelled.id)).rejects.toThrow(
@@ -1957,7 +1959,7 @@ describe("SqliteDriver", () => {
   });
 
   test.each([
-    { column: "args", decoded: {}, value: "[1,2]" },
+    { column: "args", decoded: {}, value: String.raw`"\ud800"` },
     { column: "errors", decoded: [], value: '{"not":"an array"}' },
     { column: "metadata", decoded: {}, value: "[1,2]" },
   ] as const)(

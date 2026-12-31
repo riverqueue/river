@@ -1104,7 +1104,10 @@ describe("SQLite pilot interception", () => {
               encodedArgs: JSON.stringify({ wrapped: encodedArgs }),
             }),
             onRead: ({ args }) =>
-              JSON.parse(args.wrapped as string) as Record<string, number>,
+              JSON.parse((args as { wrapped: string }).wrapped) as Record<
+                string,
+                number
+              >,
           }),
         ],
       }
@@ -1462,7 +1465,7 @@ describe("SQLite prepared insertion", () => {
           name: "wrap",
           // Wraps plain arguments, and keeps arguments it already wrapped.
           onInsert: ({ args, encodedArgs }) =>
-            "wrapped" in args
+            "wrapped" in (args as object)
               ? { args, encodedArgs }
               : {
                   args: { wrapped: args },
@@ -1580,15 +1583,18 @@ describe("SQLite prepared insertion", () => {
       { args: "{}", kind: "stored_pending", state: "pending" },
       { args: "{}", kind: "made_pending", state: "pending" },
     ]);
-    // Argument transforms take only objects; the rest see empty arguments.
-    expect(argsTransformed).toEqual(["stored_pending", "made_pending"]);
+    expect(argsTransformed).toEqual([
+      "array_args",
+      "stored_pending",
+      "made_pending",
+    ]);
     expect(metadataSeen).toEqual([
-      "array_args {} false",
+      'array_args [1,"a"] false',
       "stored_pending {} true",
       "made_pending {} false",
     ]);
     expect(hooked).toEqual([
-      "array_args {}",
+      'array_args [1,"a"]',
       "stored_pending {}",
       "made_pending {}",
     ]);

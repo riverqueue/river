@@ -53,19 +53,22 @@ module River::Driver
       @errors = []
     end
 
-    def json(field, raw, type: nil, strings: false, default: nil)
+    # `default` replaces a missing value or one that can't be decoded. `null`
+    # replaces a JSON null, and differs from `default` only for args, where null
+    # is a value a job can be inserted with.
+    def json(field, raw, type: nil, strings: false, default: nil, null: default)
       return default if raw.nil?
 
-      decoded(field, JSON.parse(raw), type: type, strings: strings, default: default)
+      decoded(field, JSON.parse(raw), type: type, strings: strings, default: default, null: null)
     rescue JSON::ParserError, TypeError => error
       @errors << "#{field}: #{error.message}"
       default
     end
 
-    def decoded(field, value, type: nil, strings: false, default: nil)
+    def decoded(field, value, type: nil, strings: false, default: nil, null: default)
       # Sequel's Postgres JSON and array wrappers delegate to Ruby values.
       value = value.__getobj__ if value.respond_to?(:__getobj__)
-      return default if value.nil?
+      return null if value.nil?
 
       raise TypeError, "expected #{type}" if type && !value.is_a?(type)
       raise TypeError, "expected an array of strings" if strings && !value.all? { |item| item.is_a?(String) }

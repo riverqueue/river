@@ -8,7 +8,6 @@ import { testSqliteMemory } from "../driver/sqlite/src/driver.js";
 import { createMigrator } from "../migrate/src/index.js";
 import { buildUniqueKey, type Client } from "./client.js";
 import { decodeAttemptError, decodeJobState } from "./driver-codecs.js";
-import { ValidationError } from "./errors.js";
 import type { UniqueOptions } from "./insert-options.js";
 import { UNIQUE_INSERT_NONCE_KEY } from "./internal/postgres-capabilities.js";
 import { defineJob } from "./job-definition.js";
@@ -24,6 +23,7 @@ import {
   stringifyJson,
   type ExactJsonNumber,
   type JsonObject,
+  type JsonValue,
 } from "./json.js";
 import { buildPeriodicInsert, periodicJob } from "./periodic.js";
 import { Resumable } from "./resumable.js";
@@ -34,9 +34,8 @@ import {
 } from "./unique-bitmask.js";
 
 interface UniqueKeyCase {
-  readonly args: JsonObject;
-  readonly expected_error?: string;
-  readonly expected_sha256?: string;
+  readonly args: JsonValue;
+  readonly expected_sha256: string;
   readonly expected_state_mask: number;
   readonly kind: string;
   readonly name: string;
@@ -243,39 +242,33 @@ describe("Go unique-key fixtures", () => {
       byQueue: fixture.options.by_queue,
       excludeKind: fixture.options.exclude_kind,
     };
-    const build = () =>
-      buildUniqueKey(
-        {
-          args: fixture.args,
-          kind: fixture.kind,
-          queue: fixture.queue,
-          // Client insertion resolves an absent scheduled time to now.
-          scheduledAt:
-            fixture.scheduled_at === null
-              ? now
-              : Temporal.Instant.from(fixture.scheduled_at),
-        },
-        options
-      );
-
-    if (fixture.expected_error !== undefined) {
-      expect(fixture.expected_error).toBe("rejected");
-      expect(build).toThrow(ValidationError);
-    } else {
-      const [key, states] = build();
-      expect(Buffer.from(key).toString("hex")).toBe(fixture.expected_sha256);
-      expect(Number.parseInt(uniqueBitmaskFromStates(states), 2)).toBe(
-        fixture.expected_state_mask
-      );
-    }
+    const [key, states] = buildUniqueKey(
+      {
+        args: fixture.args,
+        kind: fixture.kind,
+        queue: fixture.queue,
+        // Client insertion resolves an absent scheduled time to now.
+        scheduledAt:
+          fixture.scheduled_at === null
+            ? now
+            : Temporal.Instant.from(fixture.scheduled_at),
+      },
+      options
+    );
+    expect(Buffer.from(key).toString("hex")).toBe(fixture.expected_sha256);
+    expect(Number.parseInt(uniqueBitmaskFromStates(states), 2)).toBe(
+      fixture.expected_state_mask
+    );
   });
 
   it("keeps the unsupported raw JSON cases explicit", () => {
-    // JavaScript objects cannot preserve duplicate keys or insertion order
-    // for integer-like keys. Rust can test these via its raw JSON API.
+    // JavaScript values cannot preserve duplicate keys, insertion order for
+    // integer-like keys, or how a string was escaped. Rust can test these via
+    // its raw JSON API.
     expect(uniqueKeys.typed_only_cases.map(({ name }) => name).sort()).toEqual([
       "typed_duplicate_top_level_keys",
       "typed_integer_like_map_keys",
+      "typed_raw_uppercase_escapes",
     ]);
   });
 });

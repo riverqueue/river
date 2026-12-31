@@ -307,13 +307,18 @@ LIMIT @max;
 --
 -- Something needs to be updated for a row to be returned on a conflict. Keep the
 -- existing kind, which may differ under `ExcludeKind`.
+--
+-- Args may be any JSON value, and are sent as `text[]` instead of `jsonb[]` here
+-- and in the other bulk inserts. With `database/sql`, Pgx decodes each element of
+-- a `jsonb[]` to a Go value and encodes it again, which rounds large integers and
+-- loses the type of strings (e.g. it'd store the string `"5"` as the number `5`).
 ;
 
 -- name: JobInsertFastMany :many
 WITH raw_job_data AS (
     SELECT
         unnest(@id::bigint[]) AS id,
-        unnest(@args::jsonb[]) AS args,
+        unnest(@args::text[])::jsonb AS args,
         unnest(@created_at::timestamptz[]) AS created_at,
         unnest(@kind::text[]) AS kind,
         unnest(@max_attempts::smallint[]) AS max_attempts,
@@ -387,7 +392,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) SELECT
-    unnest(@args::jsonb[]),
+    unnest(@args::text[])::jsonb,
     unnest(@created_at::timestamptz[]),
     unnest(@kind::text[]),
     unnest(@max_attempts::smallint[]),
@@ -463,7 +468,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
 -- name: JobInsertFullMany :many
 WITH raw_job_data AS (
     SELECT
-        unnest(@args::jsonb[]) AS args,
+        unnest(@args::text[])::jsonb AS args,
         unnest(@attempt::smallint[]) AS attempt,
         unnest(@attempted_at::timestamptz[]) AS attempted_at,
         unnest(@created_at::timestamptz[]) AS created_at,

@@ -1,4 +1,4 @@
-import { Client, defineJob } from "riverqueue";
+import { Client, defineJob, isJsonObject } from "riverqueue";
 
 declare const client: Client;
 
@@ -6,7 +6,7 @@ const sort = defineJob({
   defaults: { queue: "sorting" },
   kind: "sort",
   decode(value) {
-    const strings = value.strings;
+    const strings = isJsonObject(value) ? value.strings : undefined;
     if (
       !Array.isArray(strings) ||
       !strings.every((item): item is string => typeof item === "string")

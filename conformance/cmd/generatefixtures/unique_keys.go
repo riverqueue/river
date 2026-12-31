@@ -13,11 +13,6 @@ import (
 	"github.com/riverqueue/river/rivertype"
 )
 
-// errorNameRejected is the error name a port must report instead of a key
-// for a request River rejects, such as all-args uniqueness over arguments
-// that don't encode a JSON object.
-const errorNameRejected = "rejected"
-
 type allArgs struct {
 	Zeta    string `json:"zeta"`
 	Alpha   string `json:"alpha"`
@@ -82,6 +77,11 @@ type escapingArgs struct {
 
 func (escapingArgs) Kind() string { return "conformance_all_args" }
 
+// floatsArgs encodes to an array instead of an object.
+type floatsArgs []float64
+
+func (floatsArgs) Kind() string { return "conformance_all_args" }
+
 type mapOrderArgs struct{}
 
 func (mapOrderArgs) Kind() string { return "conformance_all_args" }
@@ -145,6 +145,11 @@ type selectedNullArgs struct {
 
 func (selectedNullArgs) Kind() string { return "conformance_selected_args" }
 
+// selectedPointerArgs can be nil, which encodes to null instead of an object.
+type selectedPointerArgs selectedArgs
+
+func (*selectedPointerArgs) Kind() string { return "conformance_selected_args" }
+
 type simpleArgs struct {
 	ID int64 `json:"id"`
 }
@@ -155,6 +160,11 @@ type staticClock struct{ now time.Time }
 
 func (clock staticClock) Now() time.Time { return clock.now }
 func (staticClock) NowOrNil() *time.Time { return nil }
+
+// stringArgs encodes to a string instead of an object.
+type stringArgs string
+
+func (stringArgs) Kind() string { return "conformance_all_args" }
 
 // timeArgs exercises encoding/json time formatting, which trims fractional
 // seconds to their shortest form.
@@ -190,12 +200,8 @@ type typedFloatArgs struct {
 func (typedFloatArgs) Kind() string { return "conformance_all_args" }
 
 type uniqueKeyCase struct {
-	Args json.RawMessage `json:"args"`
-	// ExpectedError is the error name a port must report instead of a key, as
-	// Go does for all-args uniqueness over arguments that don't encode a JSON
-	// object. ExpectedSHA256 is empty when it's set.
-	ExpectedError            string           `json:"expected_error,omitempty"`
-	ExpectedSHA256           string           `json:"expected_sha256,omitempty"`
+	Args                     json.RawMessage  `json:"args"`
+	ExpectedSHA256           string           `json:"expected_sha256"`
 	ExpectedStateMask        byte             `json:"expected_state_mask"`
 	Kind                     string           `json:"kind"`
 	Name                     string           `json:"name"`
@@ -217,7 +223,6 @@ type uniqueKeyOptions struct {
 
 type uniqueKeyReference struct {
 	args                rivertype.JobArgs
-	expectedError       string
 	name                string
 	now                 time.Time
 	opts                dbunique.UniqueOpts
@@ -234,7 +239,7 @@ type uniqueKeys struct {
 	// TypedOnlyCases are goldens for typed arguments whose encoded byte order
 	// a producer built on dynamic objects can't reproduce, such as a map with
 	// integer-like keys, which JavaScript objects enumerate first in ascending
-	// numeric order. Ports with typed serializers assert them in their own
+	// numeric order, or an escape that was already in raw JSON. Ports with typed serializers assert them in their own
 	// tests.
 	TypedOnlyCases []uniqueKeyCase `json:"typed_only_cases"`
 }
@@ -329,28 +334,114 @@ func makeUniqueKeys() (uniqueKeys, error) {
 			queue: "default",
 		},
 		{
-			args:          rawAllArgs{`[1]`},
-			expectedError: errorNameRejected,
-			name:          "all_args_array_rejected",
-			now:           now,
-			opts:          dbunique.UniqueOpts{ByArgs: true},
-			queue:         "default",
+			args:  rawAllArgs{`[1]`},
+			name:  "all_args_array",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
 		},
 		{
-			args:          rawAllArgs{`null`},
-			expectedError: errorNameRejected,
-			name:          "all_args_null_rejected",
-			now:           now,
-			opts:          dbunique.UniqueOpts{ByArgs: true},
-			queue:         "default",
+			args:  rawAllArgs{`[{"b":1,"a":2},"x",null,[],{}]`},
+			name:  "all_args_array_of_objects",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
 		},
 		{
-			args:          rawAllArgs{`"args"`},
-			expectedError: errorNameRejected,
-			name:          "all_args_scalar_rejected",
-			now:           now,
-			opts:          dbunique.UniqueOpts{ByArgs: true},
-			queue:         "default",
+			args:  rawAllArgs{`[[]]`},
+			name:  "all_args_array_of_empty_array",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  rawAllArgs{`null`},
+			name:  "all_args_null",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  rawAllArgs{`true`},
+			name:  "all_args_boolean",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  rawAllArgs{`5`},
+			name:  "all_args_integer",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  rawAllArgs{`18446744073709551616`},
+			name:  "all_args_large_integer",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  rawAllArgs{`"args"`},
+			name:  "all_args_string",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  rawAllArgs{`""`},
+			name:  "all_args_string_empty",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  rawAllArgs{`"5"`},
+			name:  "all_args_string_like_integer",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  rawAllArgs{`"[1]"`},
+			name:  "all_args_string_like_array",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			args:  stringArgs("<a href=\"x\">&\u2028\u2029é😀/\\\b\n\x01\x1f\x7f"),
+			name:  "typed_string_escaping",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			// Escapes that were already in raw JSON are kept as written.
+			args:      rawAllArgs{`["\u00E9\u001F"]`},
+			name:      "typed_raw_uppercase_escapes",
+			now:       now,
+			opts:      dbunique.UniqueOpts{ByArgs: true},
+			queue:     "default",
+			typedOnly: true,
+		},
+		{
+			args:  floatsArgs{1.5, 1e21, 1e-7, 100},
+			name:  "typed_array_of_floats",
+			now:   now,
+			opts:  dbunique.UniqueOpts{ByArgs: true},
+			queue: "default",
+		},
+		{
+			// None of the selected fields can be present, so no argument
+			// bytes are hashed, like when they're all omitted.
+			args:                (*selectedPointerArgs)(nil),
+			name:                "selected_fields_of_null",
+			now:                 now,
+			opts:                dbunique.UniqueOpts{ByArgs: true},
+			queue:               "default",
+			selectedUniquePaths: []string{"account.id", "account.region", "label", "path/key"},
 		},
 		{
 			args: numericBoundaryArgs{
@@ -575,16 +666,12 @@ func makeUniqueKeys() (uniqueKeys, error) {
 			ScheduledAt:  reference.scheduledAt,
 			UniqueStates: uniquestates.UniqueStatesToBitmask(states),
 		})
-		switch {
-		case reference.expectedError != "" && err == nil:
-			return uniqueKeys{}, fmt.Errorf("unique key case %s: expected an error", reference.name)
-		case reference.expectedError == "" && err != nil:
+		if err != nil {
 			return uniqueKeys{}, fmt.Errorf("unique key case %s: %w", reference.name, err)
 		}
 
 		uniqueKeyCase := uniqueKeyCase{
 			Args:              encodedArgs,
-			ExpectedError:     reference.expectedError,
 			ExpectedSHA256:    hex.EncodeToString(key),
 			ExpectedStateMask: uniquestates.UniqueStatesToBitmask(states),
 			Kind:              reference.args.Kind(),

@@ -2,7 +2,8 @@ import { describe, expect, expectTypeOf, it } from "vitest";
 
 import { defineJob, type JobDefinition } from "./job-definition.js";
 import { createJobArgsTransformPlugin } from "./job-args-transform.js";
-import type { JsonObject } from "./json.js";
+import type { JsonValue } from "./json.js";
+import { isJsonObject } from "./json.js";
 import {
   cancel,
   complete,
@@ -31,7 +32,7 @@ describe("Workers", () => {
   it("infers validated handler args and stores immutable policy", () => {
     const definition = defineJob({
       decode(value) {
-        if (typeof value.message !== "string") {
+        if (!isJsonObject(value) || typeof value.message !== "string") {
           throw new TypeError("message must be a string");
         }
         return { message: value.message, validated: true as const };
@@ -47,7 +48,7 @@ describe("Workers", () => {
           message: string;
           validated: true;
         }>();
-        expectTypeOf(job.rawArgs).toEqualTypeOf<JsonObject>();
+        expectTypeOf(job.rawArgs).toEqualTypeOf<JsonValue>();
         expectTypeOf(signal).toEqualTypeOf<AbortSignal>();
       },
       { timeout: { milliseconds: 1_000 } }
@@ -65,7 +66,7 @@ describe("Workers", () => {
   it("registers a handler a factory builds for the definition", () => {
     const definition = defineJob({
       decode(value) {
-        if (typeof value.message !== "string") {
+        if (!isJsonObject(value) || typeof value.message !== "string") {
           throw new TypeError("message must be a string");
         }
         return { message: value.message };

@@ -811,7 +811,7 @@ public final class Client {
       Instant scheduledDefault) {
     var resolved = options.resolve(type.defaults());
     validate(resolved);
-    String encodedArgs = Json.encode(args);
+    String encodedArgs = Json.encodeArgs(args);
     try {
       var prepared =
           pilot.prepare(connection, driver(), new Pilot.Insert(type, encodedArgs, resolved));

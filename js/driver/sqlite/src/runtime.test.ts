@@ -8,11 +8,16 @@ import {
   Workers,
   complete,
   defineJob,
+  parseJson,
+  type JobRow,
   type JsonObject,
+  type JsonValue,
+  periodicJob,
 } from "riverqueue";
 import { describe, expect, onTestFinished, test } from "vitest";
 import { z } from "zod";
 
+import { JSON_ARGS } from "../../../src/testdata/json-args.js";
 import {
   SQLITE_DRIVER_TEST_HOOKS,
   type SqliteRuntime,
@@ -55,6 +60,94 @@ describe("SqliteDriver runtime", () => {
     const { value: event } = await events.next();
     expect(event?.kind === "job_completed" && event.job.id).toBe(job.id);
     await run.stop();
+  });
+
+  test("keeps args that are any JSON value through every operation", async () => {
+    const { database, driver } = await setup();
+    const definition = defineJob({ kind: "any_json" });
+    const worked: JsonValue[] = [];
+    const workers = new Workers().add(definition, ({ job }) => {
+      worked.push(job.args);
+      expect(job.rawArgs).toEqual(job.args);
+      if (job.attempt === 1) throw new Error("temporary failure");
+    });
+    const client = new Client(driver, {
+      periodicJobs: [
+        periodicJob({
+          args: ["periodic"],
+          every: { hours: 1 },
+          job: definition,
+          runOnStart: true,
+        }),
+      ],
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 100,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      retryPolicy: (_job, now) => now,
+      workers,
+    });
+
+    const storedArgs = () =>
+      database
+        .prepare("SELECT json(args) AS args FROM river_job ORDER BY id")
+        .all()
+        .map(({ args }) => parseJson(args as string));
+
+    // An empty list is a duplicate of an empty object, so leave it out here.
+    const uniqueArgs = JSON_ARGS.filter(
+      (args) => !Array.isArray(args) || args.length > 0
+    );
+    const uniqueItems = uniqueArgs.map((args) => ({
+      args,
+      job: definition,
+      options: { unique: { byArgs: true as const } },
+    }));
+    const jobs: JobRow[] = [];
+    for (const args of JSON_ARGS) {
+      jobs.push((await client.insert(definition, args)).job);
+    }
+    const bulk = await client.insertMany(
+      JSON_ARGS.map((args) => ({ args, job: definition }))
+    );
+    const unique = await client.insertMany(uniqueItems);
+    const duplicates = await client.insertMany(uniqueItems);
+    jobs.push(...[...bulk, ...unique].map(({ job }) => job));
+    const expected = [...JSON_ARGS, ...JSON_ARGS, ...uniqueArgs];
+    expect(jobs.map(({ args }) => args)).toEqual(expected);
+    expect(storedArgs()).toEqual(expected);
+    expect(
+      duplicates.map(({ job, status }) => [status, job.id, job.args])
+    ).toEqual(
+      unique.map(({ job }, index) => ["duplicate", job.id, uniqueArgs[index]])
+    );
+
+    for (const [index, { id }] of jobs.entries()) {
+      const args = expected[index];
+      expect((await client.jobs.get(id))?.args).toEqual(args);
+      expect((await client.jobs.update(id, { output: 1 }))?.args).toEqual(args);
+      expect((await client.jobs.cancel(id))?.args).toEqual(args);
+      expect((await client.jobs.retry(id))?.args).toEqual(args);
+    }
+    expect(storedArgs()).toEqual(expected);
+    const listed = await client.jobs.list({ orderBy: "id" });
+    expect(listed.jobs.map(({ args }) => args)).toEqual(expected);
+
+    const run = await client.start();
+    try {
+      // Each job fails once, and the periodic job is inserted once.
+      const attempts = 2 * (expected.length + 1);
+      await waitUntil(() => worked.length === attempts);
+    } finally {
+      await run.stop();
+    }
+    const sorted = (args: readonly JsonValue[]) =>
+      args.map((value) => JSON.stringify(value)).sort();
+    const everyJob = [...expected, ["periodic"]];
+    expect(sorted(worked)).toEqual(sorted([...everyJob, ...everyJob]));
   });
 
   test("completes an exact attempt in a caller transaction", async () => {

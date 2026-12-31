@@ -5,6 +5,7 @@ require "riverqueue/testing"
 require_relative "recorded_output_shared_examples"
 require_relative "runtime_draining_shared_examples"
 require_relative "runtime_finishing_shared_examples"
+require_relative "support/json_args"
 require_relative "transactional_completion_shared_examples"
 
 RSpec.shared_examples "Postgres state update races" do
@@ -588,6 +589,42 @@ RSpec.shared_examples "client driver end to end" do
     expect(results.map(&:outcome)).to eq([:completed, :retried])
     expect(results.last.error).to have_attributes(message: "permanent failure")
     expect(client.job_list(River::JobListParams.new(queues: ["default"])).jobs.first.state).to eq("available")
+  end
+
+  it "works jobs whose args are any JSON value, including on a retry and from a periodic job" do
+    worked = Queue.new
+    workers = River::Workers.new
+    workers.add(:any_json) do |job|
+      worked << job.args
+      raise "temporary failure" if job.attempt == 1
+    end
+    retry_policy = Object.new
+    retry_policy.define_singleton_method(:next_retry) { |*, now:| now }
+    periodic = River::PeriodicJob.new(id: :any_json, schedule: River::PeriodicInterval.new(3_600), run_on_start: true) do
+      River::JobArgsHash.new(:any_json, ["periodic"])
+    end
+    any_json_client = River::Client.new(@driver, config: River::Config.new(
+      queues: {default: 20}, workers: workers, periodic_jobs: [periodic], retry_policy: retry_policy,
+      fetch_cooldown: 0.001, fetch_poll_interval: 0.005
+    ))
+    subscription = any_json_client.subscribe(River::EVENT_JOB_COMPLETED)
+    rows = any_json_client.insert_many(JSON_ARGS.map do |encoded|
+      args = Object.new
+      args.define_singleton_method(:kind) { "any_json" }
+      args.define_singleton_method(:to_json) { encoded }
+      args
+    end).map(&:job)
+    any_json_client.start
+
+    completed = (rows.length + 1).times.map { next_event(subscription).job }
+    any_json_client.stop
+    values = [*JSON_ARGS.map { |encoded| JSON.parse(encoded) }, ["periodic"]]
+    expect(completed.map(&:args)).to match_array(values)
+    expect(Array.new(worked.length) { worked.pop }).to match_array(values * 2)
+    expect(rows.map { |row| any_json_client.job_get(row.id).args }).to eq(values.first(rows.length))
+  ensure
+    any_json_client&.stop_and_cancel
+    subscription&.close
   end
 
   it "rolls back enqueues and hides uncommitted jobs from another connection" do

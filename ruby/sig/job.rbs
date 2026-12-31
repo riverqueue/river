@@ -40,7 +40,7 @@ module River
 
   class JobRow
     attr_accessor __decode_error: JobRowDecodeError?
-    attr_accessor args: Hash[String, untyped]
+    attr_accessor args: untyped
     attr_accessor attempt: Integer
     attr_accessor attempted_at: Time?
     attr_accessor attempted_by: Array[String]?
@@ -59,7 +59,7 @@ module River
     attr_accessor unique_key: String?
     attr_accessor unique_states: Array[jobStateAll]?
 
-    def initialize: (id: Integer, args: Hash[String, untyped], attempt: Integer, ?attempted_at: Time?, ?attempted_by: Array[String]?, created_at: Time, ?errors: Array[AttemptError]?, ?finalized_at: Time?, kind: String, max_attempts: Integer, metadata: Hash[String, untyped], priority: Integer, queue: String, scheduled_at: Time, state: jobStateAll, ?tags: Array[String]?, ?unique_key: String?, ?unique_states: Array[jobStateAll]?) -> void
+    def initialize: (id: Integer, args: untyped, attempt: Integer, ?attempted_at: Time?, ?attempted_by: Array[String]?, created_at: Time, ?errors: Array[AttemptError]?, ?finalized_at: Time?, kind: String, max_attempts: Integer, metadata: Hash[String, untyped], priority: Integer, queue: String, scheduled_at: Time, state: jobStateAll, ?tags: Array[String]?, ?unique_key: String?, ?unique_states: Array[jobStateAll]?) -> void
   end
 
   class AttemptError

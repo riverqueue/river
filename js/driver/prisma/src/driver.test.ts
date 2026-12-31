@@ -4,6 +4,7 @@ import {
   defineJob,
   type InsertClient,
   isExactJsonNumber,
+  toJsonObject,
 } from "riverqueue";
 import type { JobInsertParams } from "riverqueue/unstable-driver";
 import { PrismaDriver, testPrismaDriver } from "./driver.js";
@@ -206,7 +207,7 @@ describe("PrismaDriver", () => {
 
     // A lossy decode would round these, and rejecting them would throw
     // after the insert already committed.
-    expect(isExactJsonNumber(job.args.user_id)).toBe(true);
+    expect(isExactJsonNumber(toJsonObject(job.args).user_id)).toBe(true);
     expect(JSON.stringify(job.args)).toBe('{"user_id":9007199254740993}');
     expect(JSON.stringify(job.metadata)).toBe('{"tenant":9007199254740994}');
     expect(job.errors[0]?.error).toBe("x");

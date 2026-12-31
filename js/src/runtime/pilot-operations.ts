@@ -914,7 +914,8 @@ function validatePreparedRow(
   }
   const row = item as Partial<Record<keyof JobInsertParams, unknown>>;
   if (withArgs) {
-    if (!isPlainObject(row.args)) fail("args", "a JSON object");
+    if (["bigint", "function", "symbol", "undefined"].includes(typeof row.args))
+      fail("args", "a JSON value");
   } else if ("args" in row) {
     // Arguments come from `encodedArgs` alone.
     fail("args", "omitted");

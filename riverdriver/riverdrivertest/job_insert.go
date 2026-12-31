@@ -1,7 +1,9 @@
 package riverdrivertest
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
@@ -20,8 +22,52 @@ import (
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/testfactory"
+	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivertype"
 )
+
+// jsonValueArgs are encoded job args of every JSON type, including values that
+// are easily stored as a different one. For example, the bytes of `3333` are also
+// valid in SQLite's binary JSONB format, in which they mean 333. Every River
+// implementation tests the same list in the same order, so keep it matching the
+// others.
+func jsonValueArgs() []string {
+	return []string{
+		`{"id":1}`,
+		`{}`,
+		`[1,"2"]`,
+		`[]`,
+		`3333`,
+		`1.5`,
+		`"hello"`,
+		`""`,
+		`"5"`,
+		`"[1]"`,
+		`"null"`,
+		`"\u003ca\u003e \u0026 \u2028"`,
+		`true`,
+		`false`,
+		`null`,
+		`{"a":[{"b":9007199254740993},null]}`,
+		`9007199254740993`,
+	}
+}
+
+// requireSameJSON requires that actual is the same JSON value as expected.
+// Unlike JSONEq, numbers are compared exactly.
+func requireSameJSON(t *testing.T, expected string, actual []byte) {
+	t.Helper()
+
+	decode := func(encoded []byte) any {
+		decoder := json.NewDecoder(bytes.NewReader(encoded))
+		decoder.UseNumber()
+
+		var value any
+		require.NoError(t, decoder.Decode(&value))
+		return value
+	}
+	require.Equal(t, decode([]byte(expected)), decode(actual))
+}
 
 func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 	driverWithSchema func(ctx context.Context, t *testing.T, opts *riverdbtest.TestSchemaOpts) (riverdriver.Driver[TTx], string),
@@ -117,6 +163,36 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 				require.Equal(t, []string{"tag"}, job.Tags)
 				require.Equal(t, []byte("unique-key-fast-many-"+strconv.Itoa(i)), job.UniqueKey)
 				require.Equal(t, rivertype.JobStates(), job.UniqueStates)
+			}
+		})
+
+		t.Run("ArgsAnyJSONValue", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			jobs := sliceutil.Map(jsonValueArgs(), func(encodedArgs string) *riverdriver.JobInsertFastParams {
+				return &riverdriver.JobInsertFastParams{
+					EncodedArgs: []byte(encodedArgs),
+					Kind:        "test_kind",
+					MaxAttempts: rivercommon.MaxAttemptsDefault,
+					Priority:    rivercommon.PriorityDefault,
+					Queue:       rivercommon.QueueDefault,
+					State:       rivertype.JobStateAvailable,
+					Tags:        []string{},
+				}
+			})
+
+			results, err := exec.JobInsertFastMany(ctx, &riverdriver.JobInsertFastManyParams{Jobs: jobs})
+			require.NoError(t, err)
+			require.Len(t, results, len(jobs))
+
+			for i, encodedArgs := range jsonValueArgs() {
+				requireSameJSON(t, encodedArgs, results[i].Job.EncodedArgs)
+
+				job, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: results[i].Job.ID})
+				require.NoError(t, err)
+				requireSameJSON(t, encodedArgs, job.EncodedArgs)
 			}
 		})
 
@@ -447,6 +523,35 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 				require.Equal(t, rivertype.JobStateAvailable, job.State)
 				require.Equal(t, []string{"tag"}, job.Tags)
 				require.Equal(t, []byte("unique-key-no-returning-"+strconv.Itoa(i)), job.UniqueKey)
+			}
+		})
+
+		t.Run("ArgsAnyJSONValue", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			jobs := sliceutil.Map(jsonValueArgs(), func(encodedArgs string) *riverdriver.JobInsertFastParams {
+				return &riverdriver.JobInsertFastParams{
+					EncodedArgs: []byte(encodedArgs),
+					Kind:        "test_kind",
+					MaxAttempts: rivercommon.MaxAttemptsDefault,
+					Priority:    rivercommon.PriorityDefault,
+					Queue:       rivercommon.QueueDefault,
+					State:       rivertype.JobStateAvailable,
+					Tags:        []string{},
+				}
+			})
+
+			count, err := exec.JobInsertFastManyNoReturning(ctx, &riverdriver.JobInsertFastManyParams{Jobs: jobs})
+			require.NoError(t, err)
+			require.Equal(t, len(jobs), count)
+
+			insertedJobs, err := exec.JobGetByKindMany(ctx, &riverdriver.JobGetByKindManyParams{Kind: []string{"test_kind"}})
+			require.NoError(t, err)
+			require.Len(t, insertedJobs, len(jobs))
+			for i, encodedArgs := range jsonValueArgs() {
+				requireSameJSON(t, encodedArgs, insertedJobs[i].EncodedArgs)
 			}
 		})
 
@@ -816,6 +921,20 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 			require.Equal(t, []byte("unique-key"), job.UniqueKey)
 		})
 
+		t.Run("ArgsAnyJSONValue", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			for _, encodedArgs := range jsonValueArgs() {
+				job, err := exec.JobInsertFull(ctx, testfactory.Job_Build(t, &testfactory.JobOpts{
+					EncodedArgs: []byte(encodedArgs),
+				}))
+				require.NoError(t, err)
+				requireSameJSON(t, encodedArgs, job.EncodedArgs)
+			}
+		})
+
 		t.Run("JobFinalizedAtConstraint", func(t *testing.T) {
 			t.Parallel()
 
@@ -956,6 +1075,23 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 
 		assertJobEqualsInput(t, results[0], jobParams1)
 		assertJobEqualsInput(t, results[1], jobParams2)
+	})
+
+	t.Run("JobInsertFullManyArgsAnyJSONValue", func(t *testing.T) {
+		t.Parallel()
+
+		exec, _ := setup(ctx, t)
+
+		jobs, err := exec.JobInsertFullMany(ctx, &riverdriver.JobInsertFullManyParams{
+			Jobs: sliceutil.Map(jsonValueArgs(), func(encodedArgs string) *riverdriver.JobInsertFullParams {
+				return testfactory.Job_Build(t, &testfactory.JobOpts{EncodedArgs: []byte(encodedArgs)})
+			}),
+		})
+		require.NoError(t, err)
+		require.Len(t, jobs, len(jsonValueArgs()))
+		for i, encodedArgs := range jsonValueArgs() {
+			requireSameJSON(t, encodedArgs, jobs[i].EncodedArgs)
+		}
 	})
 
 	t.Run("SQLiteStoresJobJSONAsJSONB", func(t *testing.T) {

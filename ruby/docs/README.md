@@ -107,6 +107,8 @@ client.stop
 
 Job arguments must respond to `#kind` and `#to_json`. They may also return default options from `#insert_opts`; options passed directly to `#insert` take precedence. Workers receive a `River::Job`, which delegates persisted attributes like `id`, `args`, `attempt`, and `metadata` to its `River::JobRow`.
 
+Arguments usually encode to a JSON object, which workers read as a hash with string keys. They can also be any other JSON value: an array, string, number, boolean, or `null`, which `job.args` returns as `nil`.
+
 Use strings for `#kind` definitions, and symbols for identifiers such as queues,
 states, periodic job IDs, and resumable step names. Both forms are accepted.
 Persisted job attributes and JSON object keys remain strings, preserving
@@ -308,6 +310,11 @@ Use nested arrays to select nested unique fields, for example
 literal top-level key. For cross-language deduplication, producers must agree
 on encoded argument values: escaping, number representations, and nested key
 order affect the hash even when the decoded JSON is equivalent.
+
+`by_args: true` also works for arguments that aren't a JSON object, such as an
+array or a string. They're hashed whole, except that an empty array is hashed
+as an empty object. Selecting fields has no effect on them, so every such job of
+a kind has the same key.
 
 ### [Reliable execution and stuck jobs](https://riverqueue.com/docs/reliable-workers)
 

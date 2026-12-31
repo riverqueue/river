@@ -46,6 +46,10 @@ describe("job JSON helpers", () => {
     expect(decoded.createdAt.epochNanoseconds).toBe(
       job.createdAt.epochNanoseconds
     );
+    for (const args of [[1, "2"], 5, "5", "[1]", true, null]) {
+      const wire = JSON.stringify(jobToJsonValue({ ...job, args }));
+      expect(jobFromJsonValue(JSON.parse(wire)).args).toEqual(args);
+    }
   });
 
   it("rejects lossy or unknown wire values", () => {

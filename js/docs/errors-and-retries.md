@@ -130,10 +130,10 @@ by default) or `timeout` on the worker registration, which takes precedence.
 `null` disables it.
 
 <!-- ts-setup
-import { Workers, defineJob } from "riverqueue";
+import { type JsonValue, Workers, defineJob } from "riverqueue";
 const buildReport = defineJob({ kind: "build_report" });
 declare function renderReport(
-  args: object,
+  args: JsonValue,
   options: { signal: AbortSignal }
 ): Promise<void>;
 -->

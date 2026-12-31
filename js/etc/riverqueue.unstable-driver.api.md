@@ -331,19 +331,19 @@ export declare function encodeJobListCursor(
  * their unescaped field names. Keys are written the way Go's `sjson` writes
  * them, and nested values keep their own order.
  *
- * Arguments must be a JSON object. Like River for Go, `byArgs: true` hashes
- * an empty array as `{}`.
+ * Arguments that aren't a JSON object have no keys to sort, so `byArgs: true`
+ * hashes them as Go encodes them, except that an empty array is hashed as
+ * `{}`. A list of paths selects nothing from them.
  *
  * Extensions that derive other keys from job arguments use this so they
  * hash arguments identically to River's unique keys.
  *
- * @throws {ValidationError} for arguments that aren't a JSON object (other
- * than an empty array with `byArgs: true`), an invalid selected path,
- * including one with a segment River for Go reads as an array index (an
- * unsigned integer or `-1`), or an empty path list.
+ * @throws {ValidationError} for arguments that aren't a JSON value, an
+ * invalid selected path, including one with a segment River for Go reads as
+ * an array index (an unsigned integer or `-1`), or an empty path list.
  */
 export declare function encodeUniqueArgs(
-  args: JsonObject,
+  args: JsonValue,
   byArgs: true | readonly string[]
 ): string;
 ```
@@ -471,7 +471,7 @@ export declare function interruptibleDelay(
 ```ts
 /** Immutable insertion input for an exact-version argument transformer. */
 export interface JobArgsInsertTransformInput {
-  readonly args: ReadonlyJsonObject;
+  readonly args: ReadonlyJsonValue;
   /**
    * The job definition the caller inserted (the same object identity), or
    * undefined for an insertion without one.
@@ -487,7 +487,7 @@ export interface JobArgsInsertTransformInput {
 ```ts
 /** Validated insertion output from an exact-version argument transformer. */
 export interface JobArgsInsertTransformOutput {
-  readonly args: ReadonlyJsonObject;
+  readonly args: ReadonlyJsonValue;
   readonly encodedArgs: string;
 }
 ```
@@ -497,7 +497,7 @@ export interface JobArgsInsertTransformOutput {
 ```ts
 /** Immutable persisted input for an exact-version argument transformer. */
 export interface JobArgsReadTransformInput {
-  readonly args: ReadonlyJsonObject;
+  readonly args: ReadonlyJsonValue;
   readonly kind: string;
 }
 ```
@@ -523,7 +523,7 @@ export interface JobArgsTransformer {
   readonly onInsert?: (
     input: JobArgsInsertTransformInput
   ) => JobArgsInsertTransformOutput;
-  readonly onRead: (input: JobArgsReadTransformInput) => ReadonlyJsonObject;
+  readonly onRead: (input: JobArgsReadTransformInput) => ReadonlyJsonValue;
 }
 ```
 
@@ -720,7 +720,7 @@ export interface JobInsertMetadataTransformer {
 ```ts
 /** Plaintext insertion input for a matched-version metadata transformer. */
 export interface JobInsertMetadataTransformInput {
-  readonly args: ReadonlyJsonObject;
+  readonly args: ReadonlyJsonValue;
   /**
    * The job definition the caller inserted (the same object identity), or
    * undefined for an insertion without one. Extensions may key per-definition
@@ -764,7 +764,7 @@ export interface JobInsertMetadataTransformResult {
 ```ts
 /** Internal exact insertion parameters sent to a first-party adapter. */
 export interface JobInsertParams {
-  readonly args: JsonObject;
+  readonly args: JsonValue;
   /**
    * The row's creation time. Omit it, as River's own inserts do, to use the
    * current time. A caller that reinserts a job it took out of River sets it
@@ -1574,12 +1574,9 @@ export interface PilotHost<
    * `encodedArgs`, and no job definition. What they return is stored, so a
    * transform keeps a row as it is by returning it unchanged, such as
    * arguments it already transformed on an earlier insertion:
-   * `encodedArgs` passes through them byte for byte. Stored arguments that
-   * aren't a JSON object, which other River clients may insert, are kept
-   * as they are: argument transforms don't run for them, and metadata
-   * transforms, middleware, and hooks see empty arguments in their place.
-   * The unique key and states, creation time, and schedule are kept, and
-   * no unique key is computed.
+   * `encodedArgs` passes through them byte for byte. The unique key and
+   * states, creation time, and schedule are kept, and no unique key is
+   * computed.
    */
   insertPrepared(
     params: readonly PreparedInsertParams[],

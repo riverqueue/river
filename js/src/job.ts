@@ -1,7 +1,7 @@
 import { ValidationError } from "./errors.js";
 import { bytesToHex } from "./internal/hex.js";
 import type { JsonObject, JsonValue } from "./json.js";
-import { toJsonObject } from "./json.js";
+import { toJsonObject, toJsonValue } from "./json.js";
 
 /** Persisted River job states. */
 export const JOB_STATE = {
@@ -35,7 +35,7 @@ export interface AttemptError {
 }
 
 /** Exact properties of a persisted River job. */
-export interface JobRow<TArgs extends object = JsonObject> {
+export interface JobRow<TArgs = JsonValue> {
   readonly args: TArgs;
   readonly attempt: number;
   readonly attemptedAt: Temporal.Instant | null;
@@ -66,7 +66,7 @@ export interface AttemptErrorJson extends JsonObject {
 
 /** JSON-safe form of {@link JobRow}. */
 export interface JobRowJson extends JsonObject {
-  args: JsonObject;
+  args: JsonValue;
   attempt: number;
   attemptedAt: string | null;
   attemptedBy: string[];
@@ -89,7 +89,7 @@ export interface JobRowJson extends JsonObject {
 /** Convert a job to a form that is safe to pass to JSON.stringify. */
 export function jobToJsonValue(job: JobRow): JobRowJson {
   return {
-    args: toJsonObject(job.args),
+    args: toJsonValue(job.args),
     attempt: job.attempt,
     attemptedAt: job.attemptedAt?.toString() ?? null,
     attemptedBy: [...job.attemptedBy],
@@ -123,7 +123,7 @@ export function jobFromJsonValue(value: unknown): JobRow {
   const uniqueKey = nullableString(object, "uniqueKey");
 
   return {
-    args: toJsonObject(object.args),
+    args: toJsonValue(object.args),
     attempt: integer(object, "attempt", { min: 0 }),
     attemptedAt: attemptedAt === null ? null : parseInstant(attemptedAt),
     attemptedBy: stringArray(object, "attemptedBy"),

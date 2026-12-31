@@ -13,6 +13,7 @@ import {
   periodicJob,
   ValidationError,
   Workers,
+  toJsonObject,
 } from "riverqueue";
 import type {
   JobInsertParams,
@@ -241,8 +242,9 @@ describe("PgDriver integration", () => {
     );
     const fetched = await driver.jobGet(BigInt(result.rows[0]!.id));
 
-    expect(isExactJsonNumber(fetched!.args.decimal)).toBe(true);
-    expect(isExactJsonNumber(fetched!.args.integer)).toBe(true);
+    const args = toJsonObject(fetched!.args);
+    expect(isExactJsonNumber(args.decimal)).toBe(true);
+    expect(isExactJsonNumber(args.integer)).toBe(true);
     expect(isExactJsonNumber(fetched!.metadata.underflow)).toBe(true);
     expect(JSON.stringify(fetched!.args)).toBe(
       '{"decimal":0.1234567890123456789,"integer":9223372036854775807}'
@@ -662,13 +664,13 @@ describe("PgDriver integration", () => {
     const duplicate = await driver.jobInsert(
       insertParams(kind, { uniqueKey, uniqueStates: ["available"] })
     );
-    // Another engine stored array arguments, which Go keeps as raw bytes.
+    // Another engine stored a null error.
     await pool.query(
-      "UPDATE river_job SET args = '[1, 2]'::jsonb WHERE kind = $1",
+      "UPDATE river_job SET errors = ARRAY[NULL]::jsonb[] WHERE kind = $1",
       [kind]
     );
 
-    await expect(driver.jobGet(cancelled.job.id)).rejects.toThrow("args");
+    await expect(driver.jobGet(cancelled.job.id)).rejects.toThrow("errors");
     const listed = await driver.jobList({
       after: null,
       ids: [cancelled.job.id, deleted.job.id],
@@ -683,9 +685,9 @@ describe("PgDriver integration", () => {
       tagsAll: [],
       tagsAny: [],
     });
-    expect(listed.map(({ args, id }) => [id, args])).toEqual([
-      [cancelled.job.id, {}],
-      [deleted.job.id, {}],
+    expect(listed.map(({ errors, id }) => [id, errors])).toEqual([
+      [cancelled.job.id, []],
+      [deleted.job.id, []],
     ]);
     expect((await driver.jobCancel(cancelled.job.id))?.state).toBe("cancelled");
     expect((await driver.jobRetry(retried.job.id))?.state).toBe("available");
@@ -2935,7 +2937,6 @@ describe("PgDriver integration", () => {
   });
 
   it.each([
-    { column: "args", decoded: {}, value: `'[1, 2]'::jsonb` },
     { column: "errors", decoded: [], value: "ARRAY[NULL]::jsonb[]" },
     { column: "metadata", decoded: {}, value: `'[1, 2]'::jsonb` },
   ] as const)(

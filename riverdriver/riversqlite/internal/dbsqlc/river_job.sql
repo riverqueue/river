@@ -262,7 +262,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_states
 ) VALUES (
     cast(sqlc.narg('id') AS integer),
-    jsonb(@args),
+    jsonb(cast(@args AS text)),
     coalesce(cast(sqlc.narg('created_at') AS text), datetime('now', 'subsec')),
     @kind,
     @max_attempts,
@@ -294,6 +294,11 @@ ON CONFLICT (unique_key)
     DO UPDATE SET kind = river_job.kind
 RETURNING *;
 
+-- Notes on JobInsertFastMany:
+--
+-- Args may be any JSON value, so they're read with `->` here and in the other bulk
+-- inserts. `json_extract` converts scalars to SQL values, losing their JSON type.
+-- For example, the string `"5"` would be stored as the number `5`.
 -- name: JobInsertFastMany :many
 INSERT INTO /* TEMPLATE: schema */river_job(
     id,
@@ -312,7 +317,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
 )
 SELECT
     cast(json_extract(value, '$.id') AS integer),
-    jsonb(json_extract(value, '$.args')),
+    jsonb(value -> '$.args'),
     coalesce(cast(json_extract(value, '$.created_at') AS text), datetime('now', 'subsec')),
     cast(json_extract(value, '$.kind') AS text),
     cast(json_extract(value, '$.max_attempts') AS integer),
@@ -360,7 +365,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) VALUES (
-    jsonb(@args),
+    jsonb(cast(@args AS text)),
     coalesce(cast(sqlc.narg('created_at') AS text), datetime('now', 'subsec')),
     @kind,
     @max_attempts,
@@ -405,7 +410,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_states
 )
 SELECT
-    jsonb(json_extract(value, '$.args')),
+    jsonb(value -> '$.args'),
     coalesce(cast(json_extract(value, '$.created_at') AS text), datetime('now', 'subsec')),
     cast(json_extract(value, '$.kind') AS text),
     cast(json_extract(value, '$.max_attempts') AS integer),
@@ -435,6 +440,10 @@ ON CONFLICT (unique_key)
             END >= 1
 DO NOTHING;
 
+-- Notes on JobInsertFull:
+--
+-- Args are cast to text because SQLite may otherwise take args sent as bytes for
+-- its binary JSONB format. For example, the number `3333` would be stored as `333`.
 -- name: JobInsertFull :one
 INSERT INTO /* TEMPLATE: schema */river_job(
     args,
@@ -455,7 +464,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) VALUES (
-    jsonb(@args),
+    jsonb(cast(@args AS text)),
     @attempt,
     cast(sqlc.narg('attempted_at') as text),
     CASE WHEN length(cast(@attempted_by AS blob)) = 0 THEN NULL ELSE jsonb(@attempted_by) END,
@@ -495,7 +504,7 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_states
 )
 SELECT
-    jsonb(json_extract(value, '$.args')),
+    jsonb(value -> '$.args'),
     cast(json_extract(value, '$.attempt') AS integer),
     cast(json_extract(value, '$.attempted_at') AS text),
     CASE WHEN json_type(value, '$.attempted_by') IS NULL THEN NULL ELSE jsonb(json_extract(value, '$.attempted_by')) END,

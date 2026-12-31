@@ -22,7 +22,8 @@ import {
   QUEUE_DEFAULT,
 } from "./job.js";
 import type { JobRow } from "./job.js";
-import type { JsonObject } from "./json.js";
+import { isJsonObject } from "./json.js";
+import type { JsonObject, JsonValue } from "./json.js";
 import { createJobArgsTransformPlugin } from "./job-args-transform.js";
 import type { JobArgsInsertTransformInput } from "./job-args-transform.js";
 import { createJobInsertMetadataTransformPlugin } from "./job-insert-metadata-transform.js";
@@ -811,13 +812,13 @@ describe("Client", () => {
         order.push("first:insert");
         expect(Object.isFrozen(input)).toBe(true);
         expect(Object.isFrozen(input.args)).toBe(true);
-        expect(Object.isFrozen(input.args.strings)).toBe(true);
+        expect(Object.isFrozen((input.args as JsonObject).strings)).toBe(true);
         const args = { first: input.args };
         return { args, encodedArgs: JSON.stringify(args) };
       },
       onRead: ({ args }) => {
         order.push("first:read");
-        return args.first as JsonObject;
+        return (args as JsonObject).first as JsonObject;
       },
     });
     const second = createJobArgsTransformPlugin({
@@ -829,12 +830,12 @@ describe("Client", () => {
       },
       onRead: ({ args }) => {
         order.push("second:read");
-        return args.second as JsonObject;
+        return (args as JsonObject).second as JsonObject;
       },
     });
     const operations: string[] = [];
-    let beforeArgs: JsonObject | undefined;
-    let afterArgs: JsonObject | undefined;
+    let beforeArgs: JsonValue | undefined;
+    let afterArgs: JsonValue | undefined;
     const transformedClient = new Client(driver, {
       hooks: {
         afterInsert: (context, results) => {
@@ -899,6 +900,72 @@ describe("Client", () => {
     ]);
   });
 
+  it.each([[[1, "2"]], [[]], [5], ["[1]"], [true], [null]])(
+    "transforms and inserts the args %j",
+    async (args) => {
+      const seen: unknown[] = [];
+      const anyJob = defineJob({ kind: "any_json" });
+      const transformedClient = new Client(driver, {
+        plugins: [
+          createJobInsertMetadataTransformPlugin({
+            name: "metadata",
+            onInsert: (input) => {
+              seen.push(input.args);
+              return { metadata: input.metadata };
+            },
+          }),
+          createJobArgsTransformPlugin({
+            name: "envelope",
+            onInsert: (input) => {
+              seen.push(input.args);
+              const wrapped = { envelope: input.args };
+              return { args: wrapped, encodedArgs: JSON.stringify(wrapped) };
+            },
+            onRead: (input) =>
+              isJsonObject(input.args) ? (input.args.envelope ?? null) : null,
+          }),
+          // Stores a list, so transforms can also return other values.
+          createJobArgsTransformPlugin({
+            name: "list",
+            onInsert: (input) => ({
+              args: [input.args],
+              encodedArgs: `[${input.encodedArgs}]`,
+            }),
+            onRead: (input) => (input.args as readonly JsonValue[])[0] ?? null,
+          }),
+        ],
+      });
+
+      const one = await transformedClient.insert(anyJob, args);
+      const [many] = await transformedClient.insertMany([
+        { args, job: anyJob },
+      ]);
+      expect(one.job.args).toEqual(args);
+      expect(many.job.args).toEqual(args);
+      expect(seen).toEqual([args, args, args, args]);
+      expect(driver.insertedParams.map((params) => params.encodedArgs)).toEqual(
+        Array(driver.insertedParams.length).fill(
+          `[{"envelope":${JSON.stringify(args)}}]`
+        )
+      );
+    }
+  );
+
+  it("checks bulk args that aren't objects against each definition", async () => {
+    const names = defineJob<readonly string[]>()({ kind: "names" });
+    const count = defineJob<number>()({ kind: "count" });
+    const results = await client.insertMany([
+      { args: ["one"], job: names },
+      { args: 2, job: count },
+    ]);
+    expect(results.map(({ job }) => job.args)).toEqual([["one"], 2]);
+
+    await client.insertMany([
+      // @ts-expect-error -- The job takes a list of strings.
+      { args: 2, job: names },
+    ]);
+  });
+
   it("derives unique keys before transforming persisted arguments", async () => {
     const plainDriver = new FakeDriver();
     const transformedDriver = new FakeDriver();
@@ -911,7 +978,7 @@ describe("Client", () => {
             const wrapped = { envelope: args };
             return { args: wrapped, encodedArgs: JSON.stringify(wrapped) };
           },
-          onRead: ({ args }) => args.envelope as JsonObject,
+          onRead: ({ args }) => (args as JsonObject).envelope as JsonObject,
         }),
       ],
     });
@@ -948,7 +1015,7 @@ describe("Client", () => {
             expect(Object.isFrozen(input.args)).toBe(true);
             expect(Object.isFrozen(input.metadata)).toBe(true);
             seenDefinitions.push(input.definition);
-            const strings = input.args.strings as readonly string[];
+            const { strings } = input.args as { strings: readonly string[] };
             return {
               metadata: {
                 ...input.metadata,
@@ -968,7 +1035,7 @@ describe("Client", () => {
               encodedArgs: JSON.stringify(wrapped),
             };
           },
-          onRead: ({ args }) => args.envelope as JsonObject,
+          onRead: ({ args }) => (args as JsonObject).envelope as JsonObject,
         }),
       ],
     });

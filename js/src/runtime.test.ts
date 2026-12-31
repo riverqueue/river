@@ -32,7 +32,8 @@ import type { RiverEvent } from "./events.js";
 import type { WorkMiddleware } from "./extensions.js";
 import type { JobRow } from "./job.js";
 import { createJobArgsTransformPlugin } from "./job-args-transform.js";
-import type { JsonObject } from "./json.js";
+import type { JsonObject, JsonValue } from "./json.js";
+import { toJsonObject } from "./json.js";
 import type { OperationTimeout, RuntimeTimer } from "./internal/backoff.js";
 import type { RiverMetric } from "./metrics.js";
 import type { MaintenanceOptions } from "./options.js";
@@ -526,7 +527,7 @@ describe("Client runtime", () => {
       plugins: [
         createJobArgsTransformPlugin({
           name: "envelope",
-          onRead: ({ args }) => args.envelope as JsonObject,
+          onRead: ({ args }) => (args as JsonObject).envelope as JsonObject,
         }),
       ],
       queues: {
@@ -1750,13 +1751,14 @@ describe("Client runtime", () => {
       maintenanceSchedule: () => 0,
     });
     const definition = defineJob({
-      decode: (value: { invalid?: boolean; value?: string }) => {
-        if (value.invalid === true) throw new Error("invalid payload");
-        return value;
+      decode: (value): { invalid?: boolean; value?: string } => {
+        const args = toJsonObject(value);
+        if (args.invalid === true) throw new Error("invalid payload");
+        return args;
       },
       kind: "known",
     });
-    const retryPolicyArgs = new Map<bigint, JsonObject>();
+    const retryPolicyArgs = new Map<bigint, JsonValue>();
     const client = new Client(driver, {
       clientId: "runtime-test",
       jobTimeout: { milliseconds: 10 },
@@ -1771,7 +1773,7 @@ describe("Client runtime", () => {
       plugins: [
         createJobArgsTransformPlugin({
           name: "envelope",
-          onRead: ({ args }) => args.envelope as JsonObject,
+          onRead: ({ args }) => (args as JsonObject).envelope as JsonObject,
         }),
       ],
       queues: {
@@ -1790,9 +1792,10 @@ describe("Client runtime", () => {
         })
         .add(
           defineJob({
-            decode: (value: { invalid?: boolean }) => {
-              if (value.invalid === true) throw new Error("invalid payload");
-              return value;
+            decode: (value): { invalid?: boolean } => {
+              const args = toJsonObject(value);
+              if (args.invalid === true) throw new Error("invalid payload");
+              return args;
             },
             kind: "unbounded",
           }),
@@ -2455,10 +2458,10 @@ describe("Client runtime", () => {
       maintenanceSchedule: () => 0,
     });
     const definition = defineJob({
-      decode: async (value: { value?: string }) => {
+      decode: async (value): Promise<{ value?: string }> => {
         decodeStarted = true;
         await new Promise(() => undefined);
-        return value;
+        return toJsonObject(value);
       },
       kind: "known",
     });

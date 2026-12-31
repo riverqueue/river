@@ -1,8 +1,8 @@
 /** Raw node-postgres row shapes and their exact River decoders. */
 import type { Buffer } from "node:buffer";
 import type { QueryResult, QueryResultRow } from "pg";
-import type { JobRow } from "riverqueue";
-import { toJsonObject } from "riverqueue";
+import type { JobRow, JsonValue } from "riverqueue";
+import { toJsonObject, toJsonValue } from "riverqueue";
 import {
   decodeAttemptError,
   decodeJobState,
@@ -118,7 +118,7 @@ export function toJobRowPartial(row: PgJobRow): {
     }
   };
   const job: JobRow = {
-    args: decode("args", {}, () => toJsonObject(row.args)),
+    args: decode<JsonValue>("args", {}, () => toJsonValue(row.args)),
     attempt: row.attempt,
     attemptedAt: row.attempted_at,
     attemptedBy: row.attempted_by ?? [],

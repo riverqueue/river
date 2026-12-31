@@ -545,7 +545,7 @@ module River::Driver
       row = row.transform_keys(&:to_sym)
       decoder = JobRowDecoder.new
       decoder.finish(River::JobRow.new(
-        id: row[:id], args: decoder.decoded(:args, row[:args], default: {}),
+        id: row[:id], args: decoder.decoded(:args, row[:args], default: {}, null: nil),
         attempt: row[:attempt], attempted_at: row[:attempted_at]&.getutc,
         attempted_by: decoder.decoded(:attempted_by, row[:attempted_by], type: Array, strings: true),
         created_at: row[:created_at].getutc,
@@ -564,7 +564,7 @@ module River::Driver
       decoder = JobRowDecoder.new
       errors = decoder.json(:errors, row[:errors], type: Array, default: [])
       decoder.finish(River::JobRow.new(
-        id: row[:id], args: decoder.json(:args, row[:args], default: {}),
+        id: row[:id], args: decoder.json(:args, row[:args], default: {}, null: nil),
         attempt: row[:attempt], attempted_at: runtime_parse_time(row[:attempted_at]),
         attempted_by: decoder.json(:attempted_by, row[:attempted_by], type: Array, strings: true),
         created_at: runtime_parse_time(row[:created_at]),

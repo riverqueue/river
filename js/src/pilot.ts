@@ -700,12 +700,9 @@ export interface PilotHost<
    * `encodedArgs`, and no job definition. What they return is stored, so a
    * transform keeps a row as it is by returning it unchanged, such as
    * arguments it already transformed on an earlier insertion:
-   * `encodedArgs` passes through them byte for byte. Stored arguments that
-   * aren't a JSON object, which other River clients may insert, are kept
-   * as they are: argument transforms don't run for them, and metadata
-   * transforms, middleware, and hooks see empty arguments in their place.
-   * The unique key and states, creation time, and schedule are kept, and
-   * no unique key is computed.
+   * `encodedArgs` passes through them byte for byte. The unique key and
+   * states, creation time, and schedule are kept, and no unique key is
+   * computed.
    */
   insertPrepared(
     params: readonly PreparedInsertParams[],

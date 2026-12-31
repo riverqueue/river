@@ -24,7 +24,7 @@ export interface InsertContext {
 
 /** Immutable application-level view of an insertion request. */
 export interface InsertRequest {
-  readonly args: JsonObject;
+  readonly args: JsonValue;
   /**
    * The job definition the caller inserted (the same object identity), or
    * undefined for an insertion without one.

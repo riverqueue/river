@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
 import type { JobRow } from "../job.js";
-import { parseJsonObject } from "../json.js";
+import { parseJson, parseJsonObject } from "../json.js";
 import type {
   DriverInsertResult,
   InsertDriver,
@@ -362,7 +362,7 @@ function toJobRow(row: PostgresInsertRow): JobRow {
   }
 
   return {
-    args: parseJsonObject(row.args),
+    args: parseJson(row.args),
     attempt: row.attempt,
     attemptedAt:
       row.attempted_at === null ? null : parseUtcInstant(row.attempted_at),

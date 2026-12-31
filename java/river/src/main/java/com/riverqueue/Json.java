@@ -1,13 +1,19 @@
 package com.riverqueue;
 
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeFormatterBuilder;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 import tools.jackson.core.JsonGenerator;
 import tools.jackson.core.JsonToken;
+import tools.jackson.core.SerializableString;
+import tools.jackson.core.io.CharacterEscapes;
+import tools.jackson.core.io.SerializedString;
+import tools.jackson.core.util.JsonGeneratorDelegate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.PropertyNamingStrategies;
 import tools.jackson.databind.SerializationContext;
@@ -45,6 +51,8 @@ public final class Json {
           java.util.Arrays.compareUnsigned(
               a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
 
+  private static final Pattern CONTROL = Pattern.compile("[\\x00-\\x07\\x0b\\x0e-\\x1f]");
+
   private Json() {}
 
   public static <T> T decode(JsonNode value, Class<T> type) {
@@ -53,6 +61,60 @@ public final class Json {
 
   public static String encode(Object value) {
     return goEscapes(MAPPER.writeValueAsString(value));
+  }
+
+  /**
+   * Encodes job args. Go escapes control characters in lowercase, like \\u001f, but Jackson's
+   * default is uppercase. Objects keep the default so that the unique keys of existing jobs don't
+   * change. Args are only serialized once because they may hold an iterator or stream.
+   */
+  static String encodeArgs(Object args) {
+    var output = new StringWriter();
+    var writer = MAPPER.writer(new UnescapedControls());
+    // Jackson escapes the names of properties and enum values ahead of time, so write them as plain
+    // strings for them to be escaped here too.
+    try (var generator =
+        new JsonGeneratorDelegate(writer.createGenerator(output), false) {
+          @Override
+          public JsonGenerator writeName(SerializableString name) {
+            return writeName(name.getValue());
+          }
+
+          @Override
+          public JsonGenerator writeString(SerializableString value) {
+            return writeString(value.getValue());
+          }
+        }) {
+      writer.writeValue(generator, args);
+    }
+    String encoded = goEscapes(output.toString());
+    String format = encoded.stripLeading().startsWith("{") ? "\\\\u%04X" : "\\\\u%04x";
+    return CONTROL
+        .matcher(encoded)
+        .replaceAll(match -> format.formatted((int) match.group().charAt(0)));
+  }
+
+  /**
+   * Leaves control characters without a short escape like \\n as they are, for {@link #encodeArgs}
+   * to escape. JSON can't otherwise contain them, so any escapes in raw JSON are kept.
+   */
+  private static final class UnescapedControls extends CharacterEscapes {
+    private static final long serialVersionUID = 1L;
+    private static final int[] ESCAPES = standardAsciiEscapesForJSON();
+
+    static {
+      for (int c = 0; c < 32; c++) if (ESCAPES[c] == ESCAPE_STANDARD) ESCAPES[c] = ESCAPE_CUSTOM;
+    }
+
+    @Override
+    public int[] getEscapeCodesForAscii() {
+      return ESCAPES;
+    }
+
+    @Override
+    public SerializableString getEscapeSequence(int c) {
+      return c < 32 ? new SerializedString(Character.toString(c)) : null;
+    }
   }
 
   public static ObjectNode object() {
@@ -80,7 +142,7 @@ public final class Json {
     var result = new LinkedHashMap<String, String>();
     try (var parser = MAPPER.createParser(source)) {
       if (parser.nextToken() != JsonToken.START_OBJECT)
-        throw new IllegalArgumentException("Unique args must encode a JSON object");
+        throw new IllegalArgumentException("Expected a JSON object");
       while (parser.nextToken() != JsonToken.END_OBJECT) {
         String key = parser.currentName();
         parser.nextToken();

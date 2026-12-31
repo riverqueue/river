@@ -123,6 +123,10 @@ type UniqueOpts struct {
 	// All keys are sorted alphabetically before hashing to ensure consistent
 	// results.
 	//
+	// Args that don't encode to a JSON object, such as a slice or string, are
+	// hashed whole as encoded, except that an empty list is hashed as an empty
+	// object.
+	//
 	// River recurses into embedded structs and fields with struct values and
 	// looks for `river:"unique"` annotations on them as well:
 	//

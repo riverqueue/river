@@ -102,6 +102,7 @@ import type {
   SqliteInsertResult,
   SqliteJobRow,
   SqliteJsonObject,
+  SqliteJsonValue,
   SqliteLeader,
   SqliteNotification,
   SqliteOperationOptions,
@@ -908,11 +909,11 @@ export class SqliteRuntime implements RuntimeDriver<
     options?: InsertDriverOptions<DatabaseSync | SqliteRiverScope>
   ): Promise<DriverInsertResult>;
   /** @internal */
-  jobInsert<TArgs extends SqliteJsonObject>(
+  jobInsert<TArgs extends SqliteJsonValue>(
     params: SqliteInsertJobParams<TArgs>,
     options?: SqliteOperationOptions
   ): Promise<SqliteInsertResult<TArgs>>;
-  async jobInsert<TArgs extends SqliteJsonObject>(
+  async jobInsert<TArgs extends SqliteJsonValue>(
     params: SqliteInsertJobParams<TArgs>,
     options: SqliteOperationOptions = {}
   ): Promise<SqliteInsertResult<TArgs>> {
@@ -937,7 +938,7 @@ export class SqliteRuntime implements RuntimeDriver<
     options?: InsertDriverOptions<DatabaseSync | SqliteRiverScope>
   ): Promise<readonly DriverInsertResult[]>;
   /** @internal */
-  jobInsertMany<TArgs extends SqliteJsonObject>(
+  jobInsertMany<TArgs extends SqliteJsonValue>(
     params: readonly SqliteInsertJobParams<TArgs>[],
     options?: SqliteOperationOptions
   ): Promise<readonly SqliteInsertResult<TArgs>[]>;
@@ -1757,7 +1758,7 @@ export class SqliteRuntime implements RuntimeDriver<
     return this.#databaseOperation(operation, () => callback(this.#connection));
   }
 
-  #insertRow<TArgs extends SqliteJsonObject>(
+  #insertRow<TArgs extends SqliteJsonValue>(
     database: DatabaseSync,
     values: InsertValues
   ): SqliteInsertResult<TArgs> {
@@ -1795,7 +1796,7 @@ export class SqliteRuntime implements RuntimeDriver<
     return sameDatabase(databaseKey(database), this.#key);
   }
 
-  #normalizeInsert<TArgs extends SqliteJsonObject>(
+  #normalizeInsert<TArgs extends SqliteJsonValue>(
     params: SqliteInsertJobParams<TArgs>
   ): InsertValues {
     const state =

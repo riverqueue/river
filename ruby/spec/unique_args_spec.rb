@@ -30,6 +30,27 @@ RSpec.describe River::UniqueArgs do
     expect(described_class.encode('{"z":0,"a":1}', [])).to eq('{"a":1,"z":0}')
   end
 
+  it "hashes values other than objects as Go encodes them" do
+    {
+      ' [ 1, "a  b", { "b": 1, "a": 2 } ] ' => '[1,"a  b",{"b":1,"a":2}]',
+      " [ ] " => "{}",
+      " null " => "null",
+      "true" => "true",
+      "9007199254740993" => "9007199254740993",
+      '"5"' => '"5"',
+      '"[1]"' => '"[1]"',
+      '"<a \\"b\\" & \u2028>"' => '"\\u003ca \\"b\\" \\u0026 \\u2028\\u003e"'
+    }.each do |json, expected|
+      expect(described_class.encode(json, true)).to eq(expected)
+    end
+  end
+
+  it "selects nothing from values other than objects" do
+    ["[1]", "null", '"account_id"', "5"].each do |json|
+      expect(described_class.encode(json, [:account_id])).to eq("")
+    end
+  end
+
   it "distinguishes literal field names from nested paths" do
     expect(described_class.encode('{"user.id":1,"user":{"id":2}}', ["user.id", [:user, :id]]))
       .to eq('{"user":{"id":2},"user.id":1}')

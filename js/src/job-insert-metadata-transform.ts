@@ -2,15 +2,19 @@ import { ValidationError } from "./errors.js";
 import { PluginPayloads } from "./internal/plugin-payloads.js";
 import type { RiverPlugin } from "./extensions.js";
 import type { JobDefinition } from "./job-definition.js";
-import type { ReadonlyJsonObject } from "./job-args-transform.js";
-import type { JsonObject } from "./json.js";
-import { deepFreezeJson, toJsonObject } from "./json.js";
+import type {
+  JsonObject,
+  JsonValue,
+  ReadonlyJsonObject,
+  ReadonlyJsonValue,
+} from "./json.js";
+import { deepFreezeJson, toJsonObject, toJsonValue } from "./json.js";
 
 declare const jobInsertMetadataTransformPluginBrand: unique symbol;
 
 /** Plaintext insertion input for a matched-version metadata transformer. */
 export interface JobInsertMetadataTransformInput {
-  readonly args: ReadonlyJsonObject;
+  readonly args: ReadonlyJsonValue;
   /**
    * The job definition the caller inserted (the same object identity), or
    * undefined for an insertion without one. Extensions may key per-definition
@@ -102,7 +106,7 @@ export function transformJobInsertMetadata(
   configured: readonly Readonly<JobInsertMetadataTransformer>[],
   definition: JobDefinition | undefined,
   kind: string,
-  args: JsonObject,
+  args: JsonValue,
   metadata: JsonObject,
   queue: string,
   pending: boolean
@@ -111,7 +115,7 @@ export function transformJobInsertMetadata(
   let currentPending = pending;
   for (const transformer of configured) {
     const input = Object.freeze({
-      args: immutableJsonObject(args),
+      args: deepFreezeJson(toJsonValue(args)),
       definition,
       kind,
       metadata: immutableJsonObject(current),

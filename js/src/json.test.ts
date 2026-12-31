@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
 import {
   exactJsonNumber,
   isExactJsonNumber,
   isJsonNumber,
+  isJsonObject,
   jsonNumberToBigInt,
   JsonValueError,
   jsonValuesEqual,
@@ -13,7 +14,7 @@ import {
   stringifyUniqueJson,
   toJsonObject,
 } from "./json.js";
-import type { ExactJsonNumber } from "./json.js";
+import type { ExactJsonNumber, JsonObject, JsonValue } from "./json.js";
 
 describe("River JSON", () => {
   it("compares exact JSON with database value semantics", () => {
@@ -69,6 +70,30 @@ describe("River JSON", () => {
     ["unpaired surrogate", { value: "\ud800" }],
   ])("rejects %s instead of coercing it", (_name, value) => {
     expect(() => stringifyJson(value)).toThrow(JsonValueError);
+  });
+
+  it("tells JSON objects from every other value", () => {
+    expect(isJsonObject({})).toBe(true);
+    expect(isJsonObject(parseJson('{"rawJSON":"1"}'))).toBe(true);
+    for (const value of [
+      [],
+      [{}],
+      1,
+      exactJsonNumber("9007199254740993"),
+      "{}",
+      true,
+      null,
+      undefined,
+    ]) {
+      expect(isJsonObject(value)).toBe(false);
+    }
+
+    const values: JsonValue[] = [{ id: 1 }, [2], null];
+    const objects = values.filter(isJsonObject);
+    expectTypeOf(objects).toEqualTypeOf<JsonObject[]>();
+    expect(objects).toEqual([{ id: 1 }]);
+    const [first] = values;
+    if (isJsonObject(first)) expectTypeOf(first).toEqualTypeOf<JsonObject>();
   });
 
   it("reads ordinary and exact integers as bigint", () => {

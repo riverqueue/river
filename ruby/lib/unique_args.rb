@@ -8,10 +8,16 @@ module River
     def self.encode(json, fields)
       value = JSON.parse(json)
       if !fields.is_a?(Array) || fields.empty?
+        # River has always hashed an empty array as an empty object, even when
+        # it rejected other arrays. Hashing it as written would change the
+        # unique keys of existing jobs.
         return "{}" if value.is_a?(Array) && value.empty?
-        raise ArgumentError, "unique args must encode a JSON object" unless value.is_a?(Hash)
+        return encode_object(members(json).sort.to_h) if value.is_a?(Hash)
 
-        return encode_object(members(json).sort.to_h)
+        # Only an object has keys to sort. Hash any other value as Go encodes
+        # it: without whitespace, and with HTML characters escaped. Anchoring
+        # prevents repeated searches through an unterminated string.
+        return escape_html(json.gsub(/\G(?:"(?:[^"\\]|\\.)*"|\s+|[^\s"]+)/) { |token| token.match?(/\A\s/) ? "" : token })
       end
 
       paths = fields.map do |field|
@@ -89,9 +95,13 @@ module River
     def self.encode_key(key)
       return '"' + key + '"' unless key.match?(/[\x00-\x1f\u0080-\u{10ffff}"\\]/)
 
-      JSON.generate(key).gsub(/[<>&\u2028\u2029]/) { |char| "\\u%04x" % char.ord }
+      escape_html(JSON.generate(key))
     end
 
-    private_class_method :encode_object, :encode_key
+    def self.escape_html(json)
+      json.gsub(/[<>&\u2028\u2029]/) { |char| "\\u%04x" % char.ord }
+    end
+
+    private_class_method :encode_object, :encode_key, :escape_html
   end
 end

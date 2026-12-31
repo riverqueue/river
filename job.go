@@ -18,6 +18,9 @@ type Job[T JobArgs] struct {
 //
 // The struct is serialized using `encoding/json`. All exported fields are
 // serialized, unless skipped with a struct field tag.
+//
+// Args are usually a struct, which encodes to a JSON object, but may be any type
+// that encodes to valid JSON, such as a slice, string, or number.
 type JobArgs interface {
 	// Kind is a string that uniquely identifies the type of job. This must be
 	// provided on your job arguments struct. Jobs are identified by a string

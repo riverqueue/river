@@ -7,6 +7,7 @@ import {
   defineJob,
   exactJsonNumber,
   parseJson,
+  toJsonObject,
 } from "riverqueue";
 import type { JsonObject, JsonValue } from "riverqueue";
 import type {
@@ -533,8 +534,9 @@ describe("SqliteDriver compatibility with Go's riversqlite", () => {
       uniqueNonce(database, "golden_reinsert")
     );
     expect(reinserted?.job.createdAt).toEqual(createdAt);
-    expect(Object.keys(reinserted!.job.args)).toEqual(["z", "a", "u"]);
-    expect(reinserted?.job.args.a).toEqual([
+    const reinsertedArgs = toJsonObject(reinserted!.job.args);
+    expect(Object.keys(reinsertedArgs)).toEqual(["z", "a", "u"]);
+    expect(reinsertedArgs.a).toEqual([
       1,
       2.5,
       exactJsonNumber("123456789012345678901234567890"),
