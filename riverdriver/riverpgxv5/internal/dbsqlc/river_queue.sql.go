@@ -61,20 +61,21 @@ DELETE FROM /* TEMPLATE: schema */river_queue
 WHERE name IN (
     SELECT name
     FROM /* TEMPLATE: schema */river_queue
-    WHERE river_queue.updated_at < $1
+    WHERE river_queue.updated_at < coalesce($1::timestamptz, now()) - make_interval(secs => $2)
     ORDER BY name ASC
-    LIMIT $2::bigint
+    LIMIT $3::bigint
 )
 RETURNING name, created_at, metadata, paused_at, updated_at
 `
 
 type QueueDeleteExpiredParams struct {
-	UpdatedAtHorizon time.Time
-	Max              int64
+	Now             *time.Time
+	RetentionPeriod float64
+	Max             int64
 }
 
 func (q *Queries) QueueDeleteExpired(ctx context.Context, db DBTX, arg *QueueDeleteExpiredParams) ([]*RiverQueue, error) {
-	rows, err := db.Query(ctx, queueDeleteExpired, arg.UpdatedAtHorizon, arg.Max)
+	rows, err := db.Query(ctx, queueDeleteExpired, arg.Now, arg.RetentionPeriod, arg.Max)
 	if err != nil {
 		return nil, err
 	}

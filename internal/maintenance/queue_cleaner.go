@@ -163,9 +163,10 @@ func (s *QueueCleaner) runOnce(ctx context.Context) (*queueCleanerRunOnceResult,
 	for {
 		queuesDeleted, err := timeoututil.WithTimeoutV(ctx, riversharedmaintenance.TimeoutDefault, s.Name+".runOnce", func(ctx context.Context) ([]string, error) {
 			queuesDeleted, err := s.exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{
-				Max:              s.batchSize(),
-				Schema:           s.Config.Schema,
-				UpdatedAtHorizon: time.Now().Add(-s.Config.RetentionPeriod),
+				Max:             s.batchSize(),
+				Now:             s.Time.NowOrNil(),
+				RetentionPeriod: s.Config.RetentionPeriod,
+				Schema:          s.Config.Schema,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("error deleting expired queues: %w", err)

@@ -30,6 +30,7 @@ import type {
   RuntimeLeader,
   RuntimeMaintenanceBatch,
   RuntimeNotification,
+  RuntimeQueueCleanupParams,
   RuntimeScheduleParams,
   RuntimeWaitOptions,
   PilotDatabase,
@@ -1102,7 +1103,11 @@ export class SqliteRuntime implements RuntimeDriver<
 
   /** @internal */
   async queueCleanup(
-    params: { limit?: number; updatedBefore: Temporal.Instant },
+    params: {
+      limit?: number;
+      now?: Temporal.Instant | null;
+      retentionMs: number;
+    },
     options: SqliteOperationOptions = {}
   ): Promise<readonly string[]> {
     return this.#write("queue_cleanup", options, (database) =>
@@ -1385,16 +1390,14 @@ export class SqliteRuntime implements RuntimeDriver<
   /** @internal */
   async maintenanceCleanQueues(
     leader: RuntimeLeader,
-    updatedBefore: Temporal.Instant,
-    limit: number,
+    params: RuntimeQueueCleanupParams,
     batch?: RuntimeMaintenanceBatch
   ): Promise<number> {
     return (
       (await this.#withMaintenanceLeader(
         leader,
         "maintenance_clean_queues",
-        (database) =>
-          queueDeleteExpired(database, { limit, updatedBefore }).length,
+        (database) => queueDeleteExpired(database, params).length,
         batch
       )) ?? 0
     );

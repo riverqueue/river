@@ -123,18 +123,32 @@ func exerciseQueue[TTx any](ctx context.Context, t *testing.T, executorWithTx fu
 		queue4 := testfactory.Queue(ctx, t, exec, &testfactory.QueueOpts{UpdatedAt: new(now.Add(-48 * time.Hour))})
 		_ = testfactory.Queue(ctx, t, exec, &testfactory.QueueOpts{UpdatedAt: new(now.Add(-23 * time.Hour))})
 
-		horizon := now.Add(-24 * time.Hour)
-		deletedQueueNames, err := exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{Max: 2, UpdatedAtHorizon: horizon})
+		params := &riverdriver.QueueDeleteExpiredParams{Max: 2, Now: &now, RetentionPeriod: 24 * time.Hour}
+		deletedQueueNames, err := exec.QueueDeleteExpired(ctx, params)
 		require.NoError(t, err)
 
 		// queue2 and queue3 should be deleted, with queue4 being skipped due to max of 2:
 		require.Equal(t, []string{queue2.Name, queue3.Name}, deletedQueueNames)
 
 		// Try again, make sure queue4 gets deleted this time:
-		deletedQueueNames, err = exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{Max: 2, UpdatedAtHorizon: horizon})
+		deletedQueueNames, err = exec.QueueDeleteExpired(ctx, params)
 		require.NoError(t, err)
 
 		require.Equal(t, []string{queue4.Name}, deletedQueueNames)
+	})
+
+	t.Run("QueueDeleteExpiredWithoutNow", func(t *testing.T) {
+		t.Parallel()
+
+		exec, _ := setup(ctx, t)
+
+		// Without an injected time, the database's current time is used.
+		_ = testfactory.Queue(ctx, t, exec, &testfactory.QueueOpts{UpdatedAt: new(time.Now().Add(-23 * time.Hour))})
+		expiredQueue := testfactory.Queue(ctx, t, exec, &testfactory.QueueOpts{UpdatedAt: new(time.Now().Add(-25 * time.Hour))})
+
+		deletedQueueNames, err := exec.QueueDeleteExpired(ctx, &riverdriver.QueueDeleteExpiredParams{Max: 10, RetentionPeriod: 24 * time.Hour})
+		require.NoError(t, err)
+		require.Equal(t, []string{expiredQueue.Name}, deletedQueueNames)
 	})
 
 	t.Run("QueueGet", func(t *testing.T) {

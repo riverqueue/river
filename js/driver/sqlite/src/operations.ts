@@ -961,18 +961,25 @@ export function notificationCleanup(
 /** Delete inactive queues in bounded deterministic order. */
 export function queueDeleteExpired(
   database: DatabaseSync,
-  params: { limit?: number; updatedBefore: Temporal.Instant }
+  params: { limit?: number; now?: Temporal.Instant | null; retentionMs: number }
 ): readonly string[] {
   const limit = validateSmallInteger(params.limit ?? 1_000, "limit", 0, 10_000);
   if (limit === 0) return [];
   return resultStatement(
     database,
     `DELETE FROM river_queue WHERE name IN (
-       SELECT name FROM river_queue WHERE updated_at < ?
+       SELECT name FROM river_queue
+       WHERE updated_at < datetime(
+         coalesce(?, datetime('now', 'subsec')), 'subsec', '-' || ?
+       )
        ORDER BY name ASC LIMIT ?
      ) RETURNING name`
   )
-    .all(sqliteTimestamp(params.updatedBefore), limit)
+    .all(
+      sqliteTimestampOrNull(params.now),
+      `${(params.retentionMs / 1_000).toFixed(3)} seconds`,
+      limit
+    )
     .map((row) => row.name as string);
 }
 

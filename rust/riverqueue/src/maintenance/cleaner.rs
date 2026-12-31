@@ -249,16 +249,12 @@ pub(crate) async fn sqlite_delete_finalized_jobs(
 }
 
 /// Deletes queue records that no client has touched within the retention.
-/// Active producers refresh `updated_at`, so their queues survive.
+/// Active producers refresh `updated_at`, so their queues survive. Ages are
+/// measured with the database's clock, like Go.
 pub(super) async fn clean_queues(context: &ServiceContext) -> Result<(), MaintenanceError> {
     loop {
-        let updated_before = horizon(
-            Timestamp::now(),
-            Some(context.inner.maintenance.queue_retention),
-        )?
-        .expect("queue retention is set");
         let limit = batch_size(&context.breakers.queue_cleaner);
-        let result = clean_queues_batch(context, updated_before, limit).await;
+        let result = clean_queues_batch(context, limit).await;
         record_batch(&context.breakers.queue_cleaner, &result);
         if i64::try_from(result?).unwrap_or(i64::MAX) < limit {
             return Ok(());
@@ -269,9 +265,9 @@ pub(super) async fn clean_queues(context: &ServiceContext) -> Result<(), Mainten
 
 async fn clean_queues_batch(
     context: &ServiceContext,
-    updated_before: Timestamp,
     limit: i64,
 ) -> Result<usize, MaintenanceError> {
+    let retention = context.inner.maintenance.queue_retention;
     match context.inner.database.pool() {
         #[cfg(feature = "sqlite")]
         DatabasePool::Sqlite(pool) => {
@@ -279,7 +275,7 @@ async fn clean_queues_batch(
                 let mut transaction = crate::database::begin_sqlite_write(pool).await?;
                 let deleted = sqlite::queue_delete_expired(
                     &mut transaction,
-                    updated_before,
+                    retention,
                     i32::try_from(limit).unwrap_or(i32::MAX),
                 )
                 .await?;
@@ -303,10 +299,11 @@ async fn clean_queues_batch(
                 TIMEOUT_DEFAULT,
                 sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
                     "DELETE FROM {table} WHERE name IN (\
-                        SELECT name FROM {table} WHERE updated_at < $1 ORDER BY name LIMIT $2\
+                        SELECT name FROM {table} WHERE updated_at < now() - make_interval(secs => $1) \
+                        ORDER BY name LIMIT $2\
                      ) RETURNING name"
                 )))
-                .bind(jiff_sqlx::Timestamp::from(updated_before))
+                .bind(retention.as_secs_f64())
                 .bind(limit)
                 .fetch_all(&mut *transaction.transaction),
             )

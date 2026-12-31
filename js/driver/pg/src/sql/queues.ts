@@ -76,7 +76,11 @@ export async function queueUpsert(
 /** Delete stale queue rows, returning the deleted names in order. */
 export async function queueDeleteExpired(
   db: PgDatabase,
-  params: { max: number; updatedAtHorizon: Temporal.Instant },
+  params: {
+    max: number;
+    now?: Temporal.Instant | null;
+    retentionSeconds: number;
+  },
   options?: PgOperationOptions
 ): Promise<readonly string[]> {
   validateLimit(params.max, "expired queue maximum");
@@ -88,13 +92,14 @@ export async function queueDeleteExpired(
       DELETE FROM ${db.table("river_queue")}
       WHERE name IN (
         SELECT name FROM ${db.table("river_queue")}
-        WHERE updated_at < $1::timestamptz
+        WHERE updated_at < coalesce($1::timestamptz, now())
+          - make_interval(secs => $2::double precision)
         ORDER BY name ASC
-        LIMIT $2::int
+        LIMIT $3::int
       )
       RETURNING name
     `,
-    [instantParameter(params.updatedAtHorizon), params.max],
+    [instantParameter(params.now), params.retentionSeconds, params.max],
     options
   );
   return result.rows

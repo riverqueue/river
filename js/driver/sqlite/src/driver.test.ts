@@ -1541,14 +1541,14 @@ describe("SqliteDriver", () => {
 
   test("cleans expired queues whose metadata can't be decoded alongside others", async () => {
     const { database, driver } = await setup();
-    const horizon = Temporal.Instant.from("2026-08-30T12:00:00Z");
     const insert = database.prepare(
       `INSERT INTO river_queue (name, metadata, updated_at)
-       VALUES (?, jsonb(?), '2026-08-30 11:00:00.000')`
+       VALUES (?, jsonb(?), datetime('now', 'subsec', '-2 hours'))`
     );
     insert.run("a", "{}");
     insert.run("b", "[1,2]");
     insert.run("c", "{}");
+    database.exec("INSERT INTO river_queue (name) VALUES ('recent')");
     const leader = (await driver.maintenanceLeaderAcquire(
       "leader",
       Temporal.Now.instant(),
@@ -1556,8 +1556,15 @@ describe("SqliteDriver", () => {
       null
     ))!;
 
-    expect(await driver.maintenanceCleanQueues(leader, horizon, 100)).toBe(3);
-    expect(database.prepare("SELECT name FROM river_queue").all()).toEqual([]);
+    expect(
+      await driver.maintenanceCleanQueues(leader, {
+        limit: 100,
+        retentionMs: 3_600_000,
+      })
+    ).toBe(3);
+    expect(database.prepare("SELECT name FROM river_queue").all()).toEqual([
+      { name: "recent" },
+    ]);
   });
 
   test("cleans finalized jobs except in excluded queues", async () => {

@@ -234,6 +234,18 @@ export interface RuntimeMaintenanceBatch {
   readonly timeoutMs: number | null;
 }
 
+/** Retention for one bounded leader-owned queue cleaner pass. */
+export interface RuntimeQueueCleanupParams {
+  readonly limit: number;
+  /**
+   * The time a queue's age is measured from. When null or omitted, the
+   * database's current time, like River for Go. Set it only to fix the time
+   * in tests.
+   */
+  readonly now?: Temporal.Instant | null;
+  readonly retentionMs: number;
+}
+
 /** Exact horizons for one leader-owned scheduler pass. */
 export interface RuntimeScheduleParams {
   /**
@@ -644,8 +656,7 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
   /** Delete one bounded page of inactive queue records. */
   maintenanceCleanQueues?(
     leader: RuntimeLeader,
-    updatedBefore: Temporal.Instant,
-    limit: number,
+    params: RuntimeQueueCleanupParams,
     batch?: RuntimeMaintenanceBatch
   ): BackendResult<number>;
   /**

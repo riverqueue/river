@@ -1341,7 +1341,7 @@ pub(crate) async fn queue_update(
 
 pub(crate) async fn queue_delete_expired(
     connection: &mut SqliteConnection,
-    updated_before: Timestamp,
+    retention: Duration,
     limit: i32,
 ) -> Result<Vec<String>, BackendError> {
     if limit <= 0 {
@@ -1353,14 +1353,14 @@ pub(crate) async fn queue_delete_expired(
         WHERE name IN (
             SELECT name
             FROM river_queue
-            WHERE updated_at < ?
+            WHERE updated_at < datetime('now', 'subsec', '-' || ?)
             ORDER BY name ASC
             LIMIT ?
         )
         RETURNING name
         "#,
     )
-    .bind(sqlite_time(updated_before))
+    .bind(sqlite_ttl(retention))
     .bind(limit)
     .fetch_all(&mut *connection)
     .await?;
@@ -2350,6 +2350,25 @@ mod tests {
         let mut listener = NotificationListener::default();
         listener.connect(connection).await.unwrap();
         listener
+    }
+
+    #[tokio::test]
+    async fn queue_delete_expired_uses_database_clock() {
+        let pool = setup().await;
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::query(
+            "INSERT INTO river_queue (name, updated_at) VALUES \
+             ('expired', datetime('now', 'subsec', '-25 hours')), \
+             ('recent', datetime('now', 'subsec', '-23 hours'))",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+
+        let deleted = queue_delete_expired(&mut connection, Duration::from_hours(24), 10)
+            .await
+            .unwrap();
+        assert_eq!(deleted, ["expired"]);
     }
 
     #[tokio::test]
