@@ -156,6 +156,7 @@ type JobExecutor struct {
 	WorkUnit               workunit.WorkUnit
 
 	// Meant to be used from within the job executor only.
+	cancelled   atomic.Bool                 // set by Cancel
 	claimed     *rivertype.JobRow           // identifies the job's attempt; see copyClaimed
 	claimedByID map[int64]*rivertype.JobRow // like claimed, for all jobs in a multi-job result
 	slotClosed  atomic.Bool
@@ -171,7 +172,13 @@ func (e *JobExecutor) TryCloseSlot() bool {
 	return e.slotClosed.CompareAndSwap(false, true)
 }
 
+// Cancel cancels the job's context because of a remote cancellation request.
+// Only the first call has an effect, so callers that find the same request again
+// while the job is finishing don't log it each time.
 func (e *JobExecutor) Cancel(ctx context.Context) {
+	if !e.cancelled.CompareAndSwap(false, true) {
+		return
+	}
 	e.Logger.WarnContext(ctx, e.Name+": job cancelled remotely", slog.Int64("job_id", e.JobRow.ID))
 	e.CancelFunc(rivertype.ErrJobCancelledRemotely)
 }

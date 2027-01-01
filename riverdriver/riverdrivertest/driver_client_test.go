@@ -384,6 +384,14 @@ func ExerciseClient[TTx any](ctx context.Context, t *testing.T,
 		})
 	}
 
+	t.Run("CancelRunningJobWhileStopping", func(t *testing.T) {
+		t.Parallel()
+
+		_, bundle := setupConfig(t)
+
+		exerciseClientCancelRunningJobWhileStopping(ctx, t, bundle.driver, bundle.schema)
+	})
+
 	// Args can be any JSON value.
 	t.Run("InsertAndWorkArgsAnyJSONValue", func(t *testing.T) {
 		t.Parallel()

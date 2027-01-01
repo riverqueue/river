@@ -103,7 +103,8 @@ type producerConfig struct {
 	// NotificationPollInterval is the fallback interval for job cancellations
 	// and queue settings when a notifier is configured. Notifications normally
 	// deliver these changes immediately, but may be lost while disconnected.
-	// In poll-only mode, QueuePollInterval is used instead.
+	// In poll-only mode, QueuePollInterval is used instead. It's also used for
+	// job cancellations once fetching stops, as does the notifier.
 	NotificationPollInterval time.Duration
 
 	// Notifier is a notifier for subscribing to new job inserts and job
@@ -462,7 +463,7 @@ func (p *producer) startWorkContext(fetchCtx, workCtx context.Context, tolerateC
 
 		// Both run with a notifier too, in case a notification is lost.
 		subroutineWG.Add(1)
-		go p.pollForJobCancellations(subroutineCtx, &subroutineWG)
+		go p.pollForJobCancellations(subroutineCtx, fetchCtx, &subroutineWG)
 
 		subroutineWG.Add(1)
 		go p.pollForSettingChanges(fetchCtx, &subroutineWG)
@@ -1067,12 +1068,16 @@ func (p *producer) handleWorkerDone(job *rivertype.JobRow) {
 //
 // Without a notifier, polling is the only way to learn about cancellations.
 // With one, it's a slower fallback because a notification is lost if it's sent
-// while the notifier isn't listening, like while it's reconnecting.
-func (p *producer) pollForJobCancellations(ctx context.Context, wg *sync.WaitGroup) {
+// while the notifier isn't listening, like while it's reconnecting. A client
+// stops its notifier as soon as it starts to stop, so polling is the only way
+// again once fetchCtx is done.
+func (p *producer) pollForJobCancellations(ctx, fetchCtx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
 
+	var fetchDone <-chan struct{} // nil when stopping doesn't change the interval
 	interval := p.config.QueuePollInterval
 	if p.config.Notifier != nil {
+		fetchDone = fetchCtx.Done()
 		interval = p.config.NotificationPollInterval
 	}
 
@@ -1082,6 +1087,9 @@ func (p *producer) pollForJobCancellations(ctx context.Context, wg *sync.WaitGro
 		select {
 		case <-ctx.Done():
 			return
+		case <-fetchDone:
+			fetchDone = nil
+			ticker.Reset(p.config.QueuePollInterval)
 		case <-ticker.C:
 			if err := p.pollForJobCancellationsOnce(ctx); err != nil {
 				if !errors.Is(context.Cause(ctx), startstop.ErrStop) {
