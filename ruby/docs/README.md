@@ -551,6 +551,10 @@ progress. Do not swallow rollback errors or wrap an entire completed step in a
 transaction that may subsequently roll back. As with ordinary jobs, steps must
 remain idempotent.
 
+A checkpoint raises `River::Error` when a later attempt of the job has already
+started, so an attempt that kept running after it was rescued can't overwrite the
+later one's progress.
+
 ### [Recorded output and metadata](https://riverqueue.com/docs/recorded-output)
 
 Assign `job.output` to buffer JSON-compatible output under `metadata["output"]` until the attempt finishes. Use `job.update_metadata` for other metadata that should be committed with the attempt's final transition.

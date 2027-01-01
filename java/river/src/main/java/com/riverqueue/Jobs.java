@@ -74,12 +74,11 @@ public final class Jobs {
                       null,
                       "{}",
                       Json.encode(updates),
+                      null,
                       "completed",
                       river.database().timestamp(clock.instant()),
                       river.database().timestamp(job.scheduledAt()),
                       job.attempt(),
-                      null,
-                      null,
                       job.id(),
                       job.attempt(),
                       river.database().timestamp(job.attemptedAt()));

@@ -59,9 +59,9 @@ class RactorTestDriver
     job_set_state_if_running(**attributes, state: River::JOB_STATE_COMPLETED)
   end
 
-  def job_metadata_merge(id, metadata)
+  def job_metadata_merge_for_attempt(row, metadata)
     @mutex.synchronize do
-      @rows.fetch(id).tap { |row| row.metadata.merge!(metadata) }
+      @rows.fetch(row.id).tap { |current| current.metadata.merge!(metadata) }
     end
   end
 

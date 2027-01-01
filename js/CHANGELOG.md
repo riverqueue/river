@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ```
 
   Before any client, in any language, stores arguments that aren't an object, upgrade every JavaScript client that uses that database. Older versions fail those jobs. See [upgrading to 0.4.0](docs/README.md#upgrading-to-040).
+- Calling `completeTx` again after the same attempt has already completed its job now returns the job instead of rejecting, like in River for Go. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
 - ⚠️ **Breaking:** For clients with a plugin that transforms job arguments, `@riverqueue/test` assertions like `requireInserted` now match and return the arguments the producer passed, not the stored form. [PR #1670](https://github.com/riverqueue/river/pull/1670).
 
@@ -42,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed large batches of completed jobs being slow to save on Postgres. The time grew with the square of the batch size, so it mostly affected clients that set `completionBatchSize` far above its default of 100. Saving 5,000 jobs now takes about 50 ms instead of 670 ms in our benchmark. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+- Fixed a job's output and metadata being lost on Postgres when the job was rescued at the same moment as its result was being saved. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+- Fixed a job's earlier attempt changing the job when it finished after the same client had started a later attempt with the same number. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+
+  A snoozed or interrupted attempt gives its number back, so a later attempt can have the same one. Completions now also compare when the attempt was claimed.
+- Fixed a duplicate event when a job's earlier attempt finished after a later attempt had already finished. The earlier attempt is now reported as `job_race`. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+- Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+
+  This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The job could then resume from the wrong step or cursor. `resumable.checkpoint` now rejects with a `LifecycleError` when a later attempt has started.
 - Fixed the job cleaner on Postgres deleting a finished job that was being retried at the same time, so that the retry never ran. [PR #1662](https://github.com/riverqueue/river/pull/1662).
 
   If a cancelled, completed, or discarded job was past its retention period and was retried just as the cleaner selected it, the cleaner waited for the retry to commit and then deleted the job even though it was available again. In the same way, a queue that became active again while expired queues were being cleaned could lose its row in `river_queue`, along with its metadata and whether it was paused. The cleaner now locks the rows it selects, and leaves any that another transaction has locked for a later run. No migration or configuration change is needed.

@@ -119,10 +119,12 @@ pub(crate) trait Backend {
     /// current row. `None` means the job doesn't exist.
     async fn job_retry(&mut self, id: i64) -> Result<Option<JobRow>, Error>;
 
-    /// Merges metadata into a job. `None` means the job doesn't exist.
+    /// Merges metadata into a job that's on the expected attempt, in any
+    /// state. `None` means the job doesn't exist or is on another attempt.
     async fn job_update(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata: &Map<String, Value>,
     ) -> Result<Option<JobRow>, Error>;
 
@@ -226,9 +228,10 @@ impl Backend for AnyBackend<'_> {
     async fn job_update(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata: &Map<String, Value>,
     ) -> Result<Option<JobRow>, Error> {
-        dispatch!(self, backend => backend.job_update(id, metadata).await)
+        dispatch!(self, backend => backend.job_update(id, expected_attempt, metadata).await)
     }
 
     async fn notify(&mut self, topic: &str, payload: &str) -> Result<(), Error> {
@@ -420,9 +423,30 @@ impl<'c> Storage<'c> {
             metadata.insert(crate::METADATA_KEY_OUTPUT.to_owned(), output);
         }
         self.backend
-            .job_update(id, &metadata)
+            .job_update(id, AttemptIdentity::default(), &metadata)
             .await?
             .ok_or(Error::NotFound(crate::Record::Job(id)))
+    }
+
+    /// Merges an attempt's metadata into its job, unless the job is already on
+    /// another attempt.
+    pub(crate) async fn job_attempt_checkpoint(
+        &mut self,
+        id: i64,
+        expected_attempt: AttemptIdentity,
+        metadata: &Map<String, Value>,
+    ) -> Result<JobRow, Error> {
+        if let Some(row) = self
+            .backend
+            .job_update(id, expected_attempt, metadata)
+            .await?
+        {
+            return Ok(row);
+        }
+        Err(match self.backend.job_get(id).await? {
+            Some(_) => Error::JobAttemptNotCurrent,
+            None => Error::NotFound(crate::Record::Job(id)),
+        })
     }
 
     /// Asks the current leader to resign once the transaction commits, with
@@ -726,19 +750,21 @@ impl crate::Client {
         .await
     }
 
-    /// Updates a job in a caller-managed transaction.
-    pub(crate) async fn job_update_tx<'executor, E>(
+    /// Merges an attempt's metadata into its job in a caller-managed
+    /// transaction.
+    pub(crate) async fn job_attempt_checkpoint_tx<'executor, E>(
         &self,
         executor: E,
         id: i64,
-        params: JobUpdateParams,
+        expected_attempt: AttemptIdentity,
+        metadata: &Map<String, Value>,
     ) -> Result<JobRow, Error>
     where
         E: crate::database::DatabaseTransactionExecutor<'executor>,
     {
         let connection = self.inner.transaction_connection(executor)?;
         Storage::new(&self.inner, connection)
-            .job_update(id, params)
+            .job_attempt_checkpoint(id, expected_attempt, metadata)
             .await
     }
 }

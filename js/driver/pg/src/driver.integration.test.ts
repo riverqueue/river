@@ -16,6 +16,7 @@ import {
   toJsonObject,
 } from "riverqueue";
 import type {
+  JobCompletionCommand,
   JobInsertParams,
   JobListCursorValue,
 } from "riverqueue/unstable-driver";
@@ -73,6 +74,27 @@ function insertParams(
     uniqueStates: null,
     ...overrides,
   };
+}
+
+/** The parts of a JSON `EXPLAIN ANALYZE` plan node these tests read. */
+interface PlanNode {
+  readonly "Actual Loops": number;
+  readonly "Actual Rows": number;
+  readonly Plans?: readonly PlanNode[];
+  readonly "Rows Removed by Join Filter"?: number;
+}
+
+/**
+ * The most rows that one node of a plan produced by running more than once, or
+ * that one join compared and rejected.
+ */
+function mostRepeatedRows(node: PlanNode): number {
+  const loops = node["Actual Loops"];
+  return Math.max(
+    loops > 1 ? loops * node["Actual Rows"] : 0,
+    loops * (node["Rows Removed by Join Filter"] ?? 0),
+    ...(node.Plans ?? []).map(mostRepeatedRows)
+  );
 }
 
 describe("PgDriver integration", () => {
@@ -942,7 +964,10 @@ describe("PgDriver integration", () => {
       },
       {
         attempt: 1,
-        attemptedBy: `${filePrefix}_other_worker`,
+        attemptedAt: ours
+          .find(({ id }) => id === second.job.id)!
+          .attemptedAt!.subtract({ microseconds: 1 }),
+        attemptedBy: `${filePrefix}_worker`,
         error: null,
         id: second.job.id,
         kind: "complete",
@@ -952,7 +977,7 @@ describe("PgDriver integration", () => {
         scheduledAt: null,
       },
     ]);
-    expect(stale.map(({ status }) => status)).toEqual(["stale", "stale"]);
+    expect(stale.map(({ job }) => job?.state)).toEqual(["running", "running"]);
     expect((await driver.jobGet(first.job.id))!.state).toBe("running");
     expect((await driver.jobGet(second.job.id))!.state).toBe("running");
 
@@ -972,7 +997,6 @@ describe("PgDriver integration", () => {
         scheduledAt: null,
       },
     ]);
-    expect(applied[0]).toMatchObject({ status: "applied" });
     expect(applied[0]!.job!.state).toBe("completed");
     // Truncated to microseconds like Go's pgx, not rounded.
     expect(applied[0]!.job!.finalizedAt?.toString()).toBe(
@@ -999,7 +1023,6 @@ describe("PgDriver integration", () => {
         scheduledAt: null,
       },
     ]);
-    expect(raced[0]).toMatchObject({ status: "stale" });
     expect(raced[0]!.job!.state).toBe("discarded");
   });
 
@@ -1209,7 +1232,6 @@ describe("PgDriver integration", () => {
         },
         state: "discarded",
       },
-      status: "stale",
     });
     expect(raced[0]!.job!.finalizedAt!.toString()).toBe(finalizedAt.toString());
     expect(raced[0]!.job!.scheduledAt.toString()).toBe(
@@ -1240,7 +1262,6 @@ describe("PgDriver integration", () => {
         },
         state: "discarded",
       },
-      status: "stale",
     });
 
     const explicitNull = await driver.jobCompleteMany([
@@ -1266,7 +1287,6 @@ describe("PgDriver integration", () => {
         },
         state: "discarded",
       },
-      status: "stale",
     });
   });
 
@@ -1319,10 +1339,158 @@ describe("PgDriver integration", () => {
         metadata: { generation: "new" },
         state: "running",
       },
-      status: "stale",
     });
     expect(raced[0]!.job!.metadata).not.toHaveProperty("output");
     expect(raced[0]!.job!.metadata).not.toHaveProperty("stale_checkpoint");
+  });
+
+  it("tells apart attempts of one client that share a number", async () => {
+    const kind = `${filePrefix}_reused_attempt`;
+    const queue = kind;
+    const worker = `${filePrefix}_reused_worker`;
+    const claim = async () =>
+      (
+        await driver.jobClaim({
+          attemptedBy: worker,
+          kinds: [kind],
+          queues: [{ limit: 1, name: queue }],
+        })
+      ).jobs[0]!;
+    const command = (job: JobRow, output: string): JobCompletionCommand => ({
+      attempt: job.attempt,
+      attemptedAt: job.attemptedAt,
+      attemptedBy: worker,
+      error: null,
+      finalizedAt: Temporal.Now.instant(),
+      id: job.id,
+      kind: "complete",
+      metadata: { [output]: true },
+      output,
+      outputSet: true,
+      scheduledAt: null,
+    });
+    await driver.jobInsert(insertParams(kind, { queue }));
+    const earlier = await claim();
+    // A snooze gives the attempt back, so the next one reuses its number.
+    await driver.jobCompleteMany([
+      {
+        ...command(earlier, "unused"),
+        finalizedAt: null,
+        kind: "snooze",
+        metadata: {},
+        outputSet: false,
+        available: true,
+        scheduledAt: Temporal.Now.instant().subtract({ seconds: 1 }),
+      },
+    ]);
+    const later = await claim();
+    expect(later.attempt).toBe(earlier.attempt);
+    expect(later.attemptedAt).not.toEqual(earlier.attemptedAt);
+
+    // While the later attempt runs, and again once it finished.
+    const whileRunning = await driver.jobCompleteMany([
+      command(earlier, "earlier"),
+    ]);
+    expect(whileRunning[0]).toMatchObject({
+      job: { state: "running" },
+    });
+    const finished = await driver.jobCompleteMany([command(later, "later")]);
+    expect(finished[0]).toMatchObject({
+      job: { state: "completed" },
+    });
+    const afterwards = await driver.jobCompleteMany([
+      command(earlier, "earlier"),
+    ]);
+    expect(afterwards[0]!.job!.attemptedAt).toEqual(later.attemptedAt);
+    const row = await driver.jobGet(earlier.id);
+    expect(row?.metadata.output).toBe("later");
+    expect(row?.metadata).not.toHaveProperty("earlier");
+  });
+
+  it("repeats a completion batch without changing its jobs again", async () => {
+    const kind = `${filePrefix}_repeated_batch`;
+    const insert = () => driver.jobInsert(insertParams(kind, { queue: kind }));
+    const claim = async () =>
+      (
+        await driver.jobClaim({
+          attemptedBy: "worker",
+          kinds: [kind],
+          queues: [{ limit: 10, name: kind }],
+        })
+      ).jobs;
+    const scheduledAt = Temporal.Instant.from("2030-01-02T03:04:05.123Z");
+    const outcomes = ["complete", "interrupt", "retry", "snooze"] as const;
+    for (let index = 0; index < 6; index++) await insert();
+    const jobs = await claim();
+    // The last two are cancelled while they run.
+    await pool.query(
+      `UPDATE river_job SET metadata = metadata || '{"cancel_attempted_at": "2026-01-02T03:04:05Z"}' WHERE id = ANY($1::bigint[])`,
+      [jobs.slice(4).map(({ id }) => id.toString(10))]
+    );
+    const commands = [...outcomes, "interrupt" as const, "snooze" as const].map(
+      (kind, index): JobCompletionCommand => ({
+        attempt: jobs[index]!.attempt,
+        attemptedAt: jobs[index]!.attemptedAt,
+        attemptedBy: "worker",
+        error:
+          kind === "retry"
+            ? { at: scheduledAt, error: "boom", trace: "" }
+            : null,
+        finalizedAt: kind === "complete" ? scheduledAt : null,
+        id: jobs[index]!.id,
+        kind,
+        metadata: { checkpoint: index },
+        output: null,
+        outputSet: false,
+        scheduledAt: kind === "complete" ? null : scheduledAt,
+      })
+    );
+
+    const first = await driver.jobCompleteMany(commands);
+    expect(
+      first.map(({ job }) => [job!.state, job!.attempt, job!.errors.length])
+    ).toEqual([
+      ["completed", 1, 0],
+      ["available", 0, 0],
+      ["retryable", 1, 1],
+      ["scheduled", 0, 0],
+      ["cancelled", 1, 0],
+      ["cancelled", 1, 0],
+    ]);
+    expect(first.map(({ job }) => job!.metadata.checkpoint)).toEqual([
+      0, 1, 2, 3, 4, 5,
+    ]);
+    // As when the reply to the first batch was lost.
+    expect(await driver.jobCompleteMany(commands)).toEqual(first);
+  });
+
+  it("updates a job only on the expected attempt", async () => {
+    const kind = `${filePrefix}_update_attempt`;
+    await driver.jobInsert(insertParams(kind, { queue: kind }));
+    const job = (
+      await driver.jobClaim({
+        attemptedBy: "worker",
+        kinds: [kind],
+        queues: [{ limit: 1, name: kind }],
+      })
+    ).jobs[0]!;
+    const update = (attempt: number, attemptedAt: Temporal.Instant) =>
+      driver.jobUpdate(job.id, {
+        expectedAttempt: { attempt, attemptedAt },
+        metadata: { updated: true },
+      });
+    const attemptedAt = job.attemptedAt!;
+
+    expect(
+      await update(job.attempt, attemptedAt.subtract({ milliseconds: 1 }))
+    ).toBeNull();
+    expect(await update(job.attempt + 1, attemptedAt)).toBeNull();
+    expect((await driver.jobGet(job.id))?.metadata).not.toHaveProperty(
+      "updated"
+    );
+    expect((await update(job.attempt, attemptedAt))?.metadata.updated).toBe(
+      true
+    );
   });
 
   it("replaces top-level metadata keys on merge", async () => {
@@ -1394,7 +1562,6 @@ describe("PgDriver integration", () => {
         scheduledAt: null,
       },
     ]);
-    expect(applied!.status).toBe("applied");
     expect(applied!.job!.metadata).toEqual(merged);
     expect(
       (await driver.jobUpdate(updated.job.id, { metadata: updates }))!.metadata
@@ -1440,9 +1607,257 @@ describe("PgDriver integration", () => {
         metadata: { checkpoint: 3, output: { rows: 7 } },
         state: "retryable",
       },
-      status: "stale",
     });
   });
+
+  // The completion's statement starts while the job is running, then waits for
+  // another transaction that changes the job. It must act on the row as that
+  // transaction left it, not as it was before the wait.
+  it.each([
+    {
+      change: "state = 'retryable'",
+      expected: { attempt: 1, state: "retryable" },
+      merged: true,
+      name: "rescued",
+      output: true,
+    },
+    {
+      change: "state = 'retryable'",
+      expected: { attempt: 1, state: "retryable" },
+      merged: false,
+      name: "rescued, without output",
+      output: false,
+    },
+    {
+      change: "attempt = 2, attempted_at = now()",
+      expected: { attempt: 2, state: "running" },
+      merged: false,
+      name: "claimed again",
+      output: true,
+    },
+    {
+      change: "attempted_at = now()",
+      expected: { attempt: 1, state: "running" },
+      merged: false,
+      name: "claimed again with the same number",
+      output: true,
+    },
+  ])(
+    "sees that a job was $name while its completion waited",
+    async ({ change, expected, merged, output }) => {
+      const kind = `${filePrefix}_changed_waiting`;
+      await driver.jobInsert(insertParams(kind, { queue: kind }));
+      const [job] = (
+        await driver.jobClaim({
+          attemptedBy: "worker",
+          kinds: [kind],
+          queues: [{ limit: 1, name: kind }],
+        })
+      ).jobs;
+      const other = await pool.connect();
+      const completer = await pool.connect();
+      try {
+        const { rows } = await completer.query<{ pid: number }>(
+          "SELECT pg_backend_pid() AS pid"
+        );
+        await other.query("BEGIN");
+        await other.query(
+          `UPDATE river_job SET ${change} WHERE id = $1::bigint`,
+          [job!.id.toString(10)]
+        );
+        const completing = driver.jobCompleteMany(
+          [
+            {
+              attempt: job!.attempt,
+              attemptedAt: job!.attemptedAt,
+              attemptedBy: "worker",
+              error: null,
+              finalizedAt: Temporal.Now.instant(),
+              id: job!.id,
+              kind: "complete",
+              metadata: output ? { checkpoint: 3 } : {},
+              output: output ? { rows: 7 } : null,
+              outputSet: output,
+              scheduledAt: null,
+            },
+          ],
+          { tx: completer }
+        );
+        await expect
+          .poll(
+            async () =>
+              (
+                await pool.query<{ waiting: boolean }>(
+                  "SELECT cardinality(pg_blocking_pids($1)) > 0 AS waiting",
+                  [rows[0]!.pid]
+                )
+              ).rows[0]!.waiting
+          )
+          .toBe(true);
+        await other.query("COMMIT");
+
+        const returned = (await completing)[0]!.job;
+        expect(returned).toMatchObject({ ...expected, finalizedAt: null });
+        expect(returned).toEqual(await driver.jobGet(job!.id));
+        expect(returned!.attemptedAt!.equals(job!.attemptedAt!)).toBe(
+          !change.includes("attempted_at")
+        );
+        expect(returned!.metadata).toEqual(
+          merged
+            ? { ...job!.metadata, checkpoint: 3, output: { rows: 7 } }
+            : job!.metadata
+        );
+      } finally {
+        // Closing the connections also ends a transaction a failure left open.
+        other.release(true);
+        completer.release(true);
+      }
+    }
+  );
+
+  // Postgres can't store a NUL character. A result that has one but wouldn't be
+  // stored anyway doesn't fail the others.
+  it("drops an outdated result that can't be stored without failing its batch", async () => {
+    const kind = `${filePrefix}_unstorable`;
+    for (let i = 0; i < 2; i++) {
+      await driver.jobInsert(insertParams(kind, { queue: kind }));
+    }
+    const { jobs } = await driver.jobClaim({
+      attemptedBy: "worker",
+      kinds: [kind],
+      queues: [{ limit: 2, name: kind }],
+    });
+    await pool.query(
+      "UPDATE river_job SET attempt = 2, attempted_at = now() WHERE id = $1::bigint",
+      [jobs[1]!.id.toString(10)]
+    );
+    const attempt2 = await driver.jobGet(jobs[1]!.id);
+
+    const results = await driver.jobCompleteMany(
+      jobs.map((job, index) => {
+        const outdated = index === 1;
+        return {
+          attempt: job.attempt,
+          attemptedAt: job.attemptedAt,
+          attemptedBy: "worker",
+          error: outdated
+            ? { at: Temporal.Now.instant(), error: "\0", trace: "" }
+            : null,
+          finalizedAt: Temporal.Now.instant(),
+          id: job.id,
+          kind: outdated ? "discard" : "complete",
+          metadata: {},
+          output: outdated ? "\0" : null,
+          outputSet: outdated,
+          scheduledAt: null,
+        };
+      })
+    );
+    expect(results[0]!.job).toMatchObject({ state: "completed" });
+    expect(results[1]!.job).toEqual(attempt2);
+  });
+
+  it.each(["force_custom_plan", "force_generic_plan"])(
+    "doesn't compare every completed job with every other (%s)",
+    async (planMode) => {
+      const count = 500;
+      const kind = `${filePrefix}_plan_${planMode}`;
+      const { rows: jobs } = await pool.query<{ id: string }>(
+        `
+          INSERT INTO river_job (
+            args, attempt, attempted_at, attempted_by, kind, max_attempts, state
+          )
+          SELECT '{}', 1, now(), ARRAY['worker'], $1::text, 25, 'running'
+          FROM generate_series(1, $2::int)
+          RETURNING id::text
+        `,
+        [kind, count]
+      );
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const { rows: claimed } = await client.query<{ at: string }>(
+          `SELECT to_char(attempted_at AT TIME ZONE 'UTC',
+             'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at
+           FROM river_job WHERE id = $1::bigint`,
+          [jobs[0]!.id]
+        );
+        const attemptedAt = Temporal.Instant.from(claimed[0]!.at);
+        // Capture the statement as the driver sends it.
+        const statements: { text: string; values: unknown[] }[] = [];
+        const recorder = new Proxy(client, {
+          get(target, property) {
+            if (property !== "query") {
+              const value: unknown = Reflect.get(target, property, target);
+              return typeof value === "function"
+                ? (value.bind(target) as unknown)
+                : value;
+            }
+            return (config: { text: string; values: unknown[] }) => {
+              statements.push(config);
+              return target.query(config);
+            };
+          },
+        });
+        await client.query("SAVEPOINT before_completion");
+        const results = await driver.jobCompleteMany(
+          jobs.map(({ id }) => ({
+            attempt: 1,
+            attemptedAt,
+            attemptedBy: "worker",
+            error: null,
+            finalizedAt: Temporal.Now.instant(),
+            id: BigInt(id),
+            kind: "complete" as const,
+            output: null,
+            outputSet: false,
+            scheduledAt: null,
+          })),
+          { tx: recorder }
+        );
+        expect(results.every(({ job }) => job?.state === "completed")).toBe(
+          true
+        );
+        await client.query("ROLLBACK TO SAVEPOINT before_completion");
+        const statement = statements.find(({ text }) =>
+          text.includes("jobCompleteMany")
+        )!;
+
+        // Explain the same statement with the same arguments, which `EXECUTE`
+        // only takes as literals.
+        const types = statement.values.map(
+          (_value, index) =>
+            new RegExp(`\\$${index + 1}::(\\w+\\[\\])`).exec(
+              statement.text
+            )![1]!
+        );
+        const { rows: literals } = await client.query<Record<string, string>>(
+          `SELECT ${types.map((type, index) => `$${index + 1}::${type}::text AS v${index}`).join(", ")}`,
+          statement.values
+        );
+        await client.query(`SET LOCAL plan_cache_mode = ${planMode}`);
+        await client.query(
+          `PREPARE river_plan_test (${types.join(", ")}) AS ${statement.text}`
+        );
+        const { rows: explained } = await client.query<{
+          "QUERY PLAN": [{ Plan: PlanNode }];
+        }>(
+          `EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE river_plan_test (${types
+            .map((_type, index) =>
+              client.escapeLiteral(literals[0]![`v${index}`]!)
+            )
+            .join(", ")})`
+        );
+        const plan = explained[0]!["QUERY PLAN"][0].Plan;
+
+        // Comparing all pairs would take about 125,000 row visits.
+        expect(mostRepeatedRows(plan)).toBeLessThan(count * 10);
+      } finally {
+        // Closing the connection ends its transaction and prepared statement.
+        client.release(true);
+      }
+    }
+  );
 
   it("snoozes by returning the claim attempt to the scheduler", async () => {
     const inserted = await driver.jobInsert(
@@ -1471,7 +1886,6 @@ describe("PgDriver integration", () => {
 
     expect(snoozed[0]).toMatchObject({
       job: { attempt: 0, state: "scheduled" },
-      status: "applied",
     });
     expect(snoozed[0]!.job!.scheduledAt.toString()).toBe(
       "2026-08-31T12:00:00.123456Z"
@@ -1518,12 +1932,10 @@ describe("PgDriver integration", () => {
     // Like River's `JobSetStateSnoozedAvailable`, a snooze refunds the attempt.
     expect(results[0]).toMatchObject({
       job: { attempt: 0, errors: [], state: "available" },
-      status: "applied",
     });
     // Like `JobSetStateErrorAvailable`, an error keeps it.
     expect(results[1]).toMatchObject({
       job: { attempt: 1, errors: [{ error: "boom" }], state: "available" },
-      status: "applied",
     });
     expect(results[1]!.job!.scheduledAt.toString()).toBe(
       scheduledAt.toString()
@@ -1570,7 +1982,6 @@ describe("PgDriver integration", () => {
 
     expect(result).toMatchObject({
       job: { state: "cancelled" },
-      status: "applied",
     });
     expect(result!.job!.finalizedAt).not.toBeNull();
   });
@@ -1647,7 +2058,6 @@ describe("PgDriver integration", () => {
     ]);
     expect(failed).toMatchObject({
       job: { metadata: {}, state: "retryable" },
-      status: "applied",
     });
     const row = await pool.query<{ error: string; metadata: unknown }>(
       `SELECT metadata, errors[array_length(errors, 1)] ->> 'error' AS error
@@ -1688,7 +2098,6 @@ describe("PgDriver integration", () => {
 
     expect(interrupted[0]).toMatchObject({
       job: { attempt: 0, errors: [], state: "available" },
-      status: "applied",
     });
     expect(interrupted[0]!.job!.scheduledAt.toString()).toBe(now.toString());
   });
@@ -1724,7 +2133,6 @@ describe("PgDriver integration", () => {
 
     expect(result[0]).toMatchObject({
       job: { attempt: 1, state: "cancelled" },
-      status: "applied",
     });
     expect(result[0]!.job!.scheduledAt.toString()).toBe(
       claimed!.scheduledAt.toString()
@@ -3357,7 +3765,7 @@ describe("PgDriver custom-schema integration", () => {
         scheduledAt: null,
       },
     ]);
-    expect(completed[0]).toMatchObject({ status: "applied" });
+    expect(completed[0]!.job!.state).toBe("completed");
     expect(completed[0]!.job!.metadata).toMatchObject({ output: null });
 
     const queue = await driver.queueUpsert({

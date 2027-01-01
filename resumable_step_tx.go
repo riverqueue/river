@@ -8,6 +8,7 @@ import (
 	"maps"
 
 	"github.com/riverqueue/river/internal/execution"
+	"github.com/riverqueue/river/internal/jobexecutor"
 	"github.com/riverqueue/river/internal/rivercommon"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivertype"
@@ -32,6 +33,10 @@ import (
 // Commit tx before the step callback returns successfully, and return any
 // transaction or commit error from that callback. A successful callback marks
 // the step complete even if an enclosing transaction later rolls back.
+//
+// If the job is already on a later attempt, like if this one was rescued after
+// running for too long, the job isn't changed and an error is returned so that
+// the transaction can be rolled back.
 func ResumableSetStepTx[TDriver riverdriver.Driver[TTx], TTx any, TArgs JobArgs](ctx context.Context, tx TTx, job *Job[TArgs]) (*Job[TArgs], error) {
 	return resumableSetStepTx(ctx, tx, job, nil)
 }
@@ -56,6 +61,10 @@ func ResumableSetStepTx[TDriver riverdriver.Driver[TTx], TTx any, TArgs JobArgs]
 // Commit tx before the step callback returns successfully, and return any
 // transaction or commit error from that callback. A successful callback marks
 // the step complete even if an enclosing transaction later rolls back.
+//
+// If the job is already on a later attempt, like if this one was rescued after
+// running for too long, the job isn't changed and an error is returned so that
+// the transaction can be rolled back.
 func ResumableSetStepCursorTx[TDriver riverdriver.Driver[TTx], TTx any, TArgs JobArgs, TCursor any](ctx context.Context, tx TTx, job *Job[TArgs], cursor TCursor) (*Job[TArgs], error) {
 	cursorBytes, err := json.Marshal(cursor)
 	if err != nil {
@@ -110,14 +119,29 @@ func resumableSetStepTx[TTx any, TArgs JobArgs](ctx context.Context, tx TTx, job
 		return nil, err
 	}
 
-	updatedJob, err := client.Driver().UnwrapExecutor(tx).JobUpdate(ctx, &riverdriver.JobUpdateParams{
+	// The job's row may have been refreshed since it was claimed, like by a hook,
+	// so prefer the attempt that's known to be the one being worked.
+	attemptRow := job.JobRow
+	if claimed := jobexecutor.ClaimedFromWorkContext(ctx); claimed != nil && claimed.ID == job.ID {
+		attemptRow = claimed
+	}
+
+	execTx := client.Driver().UnwrapExecutor(tx)
+	updatedJob, err := execTx.JobUpdate(ctx, (&riverdriver.JobUpdateParams{
 		ID:              job.ID,
 		MetadataDoMerge: true,
 		Metadata:        metadataUpdatesBytes,
 		Schema:          client.config.Schema,
-	})
+	}).ForAttemptOf(attemptRow))
 	if err != nil {
 		if errors.Is(err, rivertype.ErrNotFound) {
+			// The job is either gone or on another attempt.
+			if _, err := execTx.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID, Schema: client.config.Schema}); err == nil {
+				return nil, errors.New("job attempt is no longer current")
+			} else if !errors.Is(err, rivertype.ErrNotFound) {
+				return nil, err
+			}
+
 			if _, isInsideTestWorker := ctx.Value(execution.ContextKeyInsideTestWorker{}).(bool); isInsideTestWorker {
 				panic("to use ResumableSetStepTx or ResumableSetStepCursorTx in a rivertest.Worker, the job must be inserted into the database first")
 			}

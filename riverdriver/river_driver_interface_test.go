@@ -434,3 +434,18 @@ func TestJobSetStateSnoozedAvailable(t *testing.T) { //nolint:dupl
 		require.Equal(t, rivertype.JobStateAvailable, result.State)
 	})
 }
+
+func TestJobUpdateParams_ForAttemptOf(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+
+	params := (&JobUpdateParams{ID: 1}).ForAttemptOf(&rivertype.JobRow{Attempt: 2, AttemptedAt: &now})
+	require.Equal(t, int64(1), params.ID)
+	require.Equal(t, new(2), params.ExpectedAttempt)
+	require.Equal(t, &now, params.ExpectedAttemptedAt)
+
+	params.ForAttemptOf(&rivertype.JobRow{})
+	require.Nil(t, params.ExpectedAttempt)
+	require.Nil(t, params.ExpectedAttemptedAt)
+}

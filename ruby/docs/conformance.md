@@ -65,6 +65,12 @@ struct tags. Dotted string keys are literal. Cross-language unique keys require
 the same encoded argument values, including escaping, numeric tokens, and
 nested ordering; Ruby does not override the application's JSON serialization.
 
+When a job stops running before its attempt finishes, such as by being rescued,
+Ruby stores the metadata that the attempt recorded, as Go does, but it doesn't
+publish an event for the attempt. If a worker completes its job in a transaction
+and the job is then retried, Ruby drops metadata recorded after the completion,
+while Go stores it until the job is claimed again.
+
 Transactions are connection-scoped blocks. Workers use exceptions and thread
 interruption. List cursors encode the selected field explicitly. Historical
 error timestamps accept Ruby's `Time.parse` formats, and metadata must decode

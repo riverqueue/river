@@ -129,7 +129,7 @@ export interface ClientOptions<Transaction = RegisteredTransaction> {
    * for leadership. Defaults to a random value.
    */
   readonly clientId?: string;
-  /** Maximum completions persisted in one query. Defaults to 1,000. */
+  /** Maximum completions persisted in one query. Defaults to 100. */
   readonly completionBatchSize?: number;
   /**
    * How long a partly filled completion batch waits for more completions.

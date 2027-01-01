@@ -230,7 +230,7 @@ export interface ClientOptions<Transaction = RegisteredTransaction> {
    * for leadership. Defaults to a random value.
    */
   readonly clientId?: string;
-  /** Maximum completions persisted in one query. Defaults to 1,000. */
+  /** Maximum completions persisted in one query. Defaults to 100. */
   readonly completionBatchSize?: number;
   /**
    * How long a partly filled completion batch waits for more completions.
@@ -1421,8 +1421,8 @@ export interface JobOperations<Transaction = unknown> {
 
 ```ts
 /**
- * A finished attempt no longer owned its row (another process completed,
- * cancelled, or re-claimed the job), so its result was not persisted.
+ * A finished attempt no longer owned its row, because the job was deleted or
+ * claimed again, so its result was not persisted.
  */
 export interface JobRaceEvent extends RiverEventBase<"job_race"> {
   /** The job as of the transition. */
@@ -2424,6 +2424,10 @@ export declare class Resumable {
    * Commit the transaction before the step callback resolves, and let transaction
    * and commit errors reject the callback. Resolving it marks the step complete
    * even if an enclosing transaction later rolls back.
+   *
+   * Rejects with a {@link LifecycleError} when a later attempt of the job has
+   * started, such as after this one was rescued, so that this attempt can't
+   * overwrite the later one's progress.
    */
   checkpoint<Transaction>(
     options: ResumableCheckpointOptions<Transaction>

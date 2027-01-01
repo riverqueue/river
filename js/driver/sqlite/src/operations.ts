@@ -57,26 +57,20 @@ const JOB_STATES: readonly SqliteJobState[] = [
 const MAX_ATTEMPTED_BY = 100;
 
 /**
- * Append the bound attempt error (bound three times) to `errors` like Go's
- * statements: SQL `NULL` starts a new array, and any other value that isn't
- * an array (another tool may have written one) is kept, wrapped in an array,
- * as a string when it is text that isn't valid JSON.
+ * SQL that appends the attempt error bound as `parameter` to `errors` like
+ * Go's statements: SQL `NULL` starts a new array, and any other value that
+ * isn't an array (another tool may have written one) is kept, wrapped in an
+ * array, as a string when it is text that isn't valid JSON.
  */
-const APPEND_ERROR_SQL = `CASE
+function appendErrorSql(parameter: string): string {
+  return `CASE
   WHEN ${invalidJsonTextSql("errors")}
-  THEN jsonb(json_array(errors, json(?)))
+  THEN jsonb(json_array(errors, json(${parameter})))
   WHEN coalesce(json_type(errors), 'array') <> 'array'
-  THEN jsonb(json_array(json(errors), json(?)))
-  ELSE jsonb(json_insert(json(coalesce(errors, jsonb('[]'))), '$[#]', json(?)))
+  THEN jsonb(json_array(json(errors), json(${parameter})))
+  ELSE jsonb(json_insert(json(coalesce(errors, jsonb('[]'))), '$[#]', json(${parameter})))
 END`;
-
-/**
- * SQL that is true when the bound client ID made the latest attempt. When
- * `attempted_by` is text that isn't valid JSON (left in place when the job was
- * claimed, as in Go), the attempt number alone fences the completion.
- */
-const ATTEMPTED_BY_FENCE_SQL = `(CASE WHEN ${invalidJsonTextSql("attempted_by")}
-  THEN 1 ELSE json_extract(attempted_by, '$[#-1]') = ? END)`;
+}
 
 /**
  * `metadata` for metadata filters: SQL `NULL`, which matches no filter, when
@@ -88,21 +82,95 @@ const PREFILTER_METADATA_SQL = `(CASE WHEN ${invalidJsonTextSql("metadata")} THE
 const VALID_METADATA_SQL = `NOT ${invalidJsonTextSql("metadata")}`;
 
 /**
- * Replace whole top-level values, including JSON null, like Postgres's `||`.
- * One JSON object is bound regardless of its size. Reading values with `->`
- * preserves booleans and numeric tokens without a host-language round trip.
+ * Replace whole top-level values, including JSON null, like Postgres's `||`:
+ * Go's `metadata_merge.sql`. The updates are bound as
+ * `@metadata_merge_updates`, whose JSON never passes through JavaScript again,
+ * so booleans and numeric tokens are kept.
  */
-const MERGE_METADATA_SQL = `(WITH updates(doc) AS (SELECT jsonb(?))
-    SELECT CASE WHEN json_type(metadata) = 'object' THEN (
-        SELECT jsonb_group_object(key, jsonb(doc -> fullkey))
-        FROM (
-            SELECT key, fullkey, metadata AS doc FROM json_each(metadata)
-            WHERE key NOT IN (SELECT key FROM updates, json_each(doc))
-            UNION ALL
-            SELECT key, fullkey, doc FROM updates, json_each(doc)
-        )
-    ) WHEN json_type(metadata) = 'array' THEN jsonb_insert(metadata, '$[#]', doc)
-    ELSE jsonb_array(json(metadata), doc) END FROM updates)`;
+const MERGE_METADATA_SQL = `(WITH RECURSIVE
+    original(doc) AS (
+        SELECT CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata)
+                    THEN '{}' ELSE metadata END
+    ),
+    updates AS MATERIALIZED (
+        SELECT row_number() OVER () AS num, fullkey AS path,
+               @metadata_merge_updates -> fullkey AS value
+        FROM json_each(@metadata_merge_updates)
+    ),
+    merged(num, doc) AS (
+        SELECT 0, doc FROM original
+        UNION ALL
+        SELECT updates.num, jsonb_set(merged.doc, updates.path, jsonb(updates.value))
+        FROM merged JOIN updates ON updates.num = merged.num + 1
+    )
+    SELECT CASE json_type(original.doc)
+        WHEN 'object' THEN merged.doc
+        WHEN 'array' THEN jsonb(json_insert(json(original.doc), '$[#]', json(@metadata_merge_updates)))
+        ELSE jsonb_array(json(original.doc), jsonb(@metadata_merge_updates))
+    END
+    FROM original, merged WHERE num = (SELECT count(*) FROM updates))`;
+
+/**
+ * SQL that is true when a retried, snoozed, or interrupted job was cancelled
+ * while it ran, so that it's cancelled instead. As in Go, a present
+ * `cancel_attempted_at` key counts even when its value is JSON null (`->`
+ * yields the text 'null', not SQL NULL), and metadata that isn't valid JSON
+ * counts as not having one.
+ */
+const SHOULD_CANCEL_SQL = `((@state = 'available' OR @state = 'retryable' OR @state = 'scheduled')
+  AND (CASE WHEN ${VALID_METADATA_SQL} THEN metadata -> 'cancel_attempted_at' END) IS NOT NULL)`;
+
+/**
+ * SQL that is true while a job is still on the attempt a completion is for,
+ * so that a job that's since been claimed again is left alone.
+ */
+const EXPECTED_ATTEMPT_SQL = `(NOT cast(@expected_attempt_do_check AS boolean) OR attempt = @expected_attempt)
+  AND (NOT cast(@expected_attempted_at_do_check AS boolean) OR attempted_at = cast(@expected_attempted_at AS text))`;
+
+/** Go's `JobSetStateIfRunning`. */
+const JOB_SET_STATE_IF_RUNNING_SQL = `
+UPDATE river_job
+SET
+  attempt = CASE WHEN NOT ${SHOULD_CANCEL_SQL} AND cast(@attempt_do_update AS boolean)
+    THEN @attempt
+    ELSE attempt END,
+  errors = CASE WHEN cast(@errors_do_update AS boolean)
+    THEN ${appendErrorSql("@error")}
+    ELSE errors END,
+  finalized_at = CASE WHEN ${SHOULD_CANCEL_SQL}
+    THEN datetime('now', 'subsec')
+    WHEN cast(@finalized_at_do_update AS boolean)
+    THEN cast(@finalized_at AS text)
+    ELSE finalized_at END,
+  metadata = CASE WHEN cast(@metadata_do_merge AS boolean) AND ${VALID_METADATA_SQL}
+    THEN ${MERGE_METADATA_SQL}
+    ELSE metadata END,
+  scheduled_at = CASE WHEN NOT ${SHOULD_CANCEL_SQL} AND cast(@scheduled_at_do_update AS boolean)
+    THEN cast(@scheduled_at AS text)
+    ELSE scheduled_at END,
+  state = CASE WHEN ${SHOULD_CANCEL_SQL}
+    THEN 'cancelled'
+    ELSE @state END
+WHERE id = @id
+  AND state = 'running'
+  AND ${EXPECTED_ATTEMPT_SQL}
+RETURNING ${JOB_COLUMNS}`;
+
+/**
+ * Go's `JobSetMetadataIfNotRunning`, which returns the job even if unchanged.
+ * It also checks `@metadata_do_merge`, because merging an empty object would
+ * still add it to metadata that isn't an object.
+ */
+const JOB_SET_METADATA_IF_NOT_RUNNING_SQL = `
+UPDATE river_job
+SET metadata = CASE WHEN state != 'running'
+    AND cast(@metadata_do_merge AS boolean)
+    AND ${EXPECTED_ATTEMPT_SQL}
+    AND ${VALID_METADATA_SQL}
+  THEN ${MERGE_METADATA_SQL}
+  ELSE metadata END
+WHERE id = @id
+RETURNING ${JOB_COLUMNS}`;
 
 /**
  * Append the bound client ID to `attempted_by`, keeping the newest
@@ -240,140 +308,76 @@ export function loadClaimedJobs(
   return decodeErrors.size === 0 ? { jobs } : { decodeErrors, jobs };
 }
 
-/** Complete a batch while rejecting late results from older attempts. */
+/**
+ * Persist worker outcomes, one job at a time: Go's `JobSetStateIfRunningMany`
+ * for SQLite. Every job that still exists is returned, whether or not it was
+ * updated. A job that has left `running` only has metadata merged, and a job
+ * on another attempt isn't changed.
+ */
 export function completeJobs(
   database: DatabaseSync,
   items: readonly JobCompletionCommand[]
 ): readonly JobCompletionResult[] {
-  const results: JobCompletionResult[] = [];
-  for (const item of items) {
+  const setState = resultStatement(database, JOB_SET_STATE_IF_RUNNING_SQL);
+  const setMetadata = resultStatement(
+    database,
+    JOB_SET_METADATA_IF_NOT_RUNNING_SQL
+  );
+  return items.map((item) => {
     validateInt64(item.id, "id");
     // SQLite stores attempts as unbounded integers; accept whatever a claim
     // could have produced.
     validateSmallInteger(item.attempt, "attempt", 1, Number.MAX_SAFE_INTEGER);
     validateName(item.attemptedBy, "attemptedBy");
     validateCompletionTiming(item);
-    const now = Temporal.Now.instant();
     const transition = completionTransition(item);
-    const error =
-      item.error === null
-        ? "{}"
-        : encodeJson(
-            {
-              at: item.error.at.toString(),
-              attempt: item.attempt,
-              error: item.error.error,
-              trace: item.error.trace,
-            },
-            "error"
-          );
     const metadataUpdates = {
       ...(item.metadata ?? {}),
       ...(item.outputSet ? { output: item.output } : {}),
     };
-    const metadata = encodeJson(metadataUpdates, "metadata");
-    const updatesMetadata = Object.keys(metadataUpdates).length > 0;
-    // Like Go, a present `cancel_attempted_at` key requests cancellation even
-    // when its value is JSON null (`->` yields the text 'null', not SQL NULL).
-    // Metadata that isn't valid JSON is treated as having no
-    // `cancel_attempted_at` and is left in place, as in Go.
-    const shouldCancel = `(
-      (? IN ('available', 'retryable', 'scheduled'))
-      AND (CASE WHEN ${VALID_METADATA_SQL}
-        THEN metadata -> '$.cancel_attempted_at' END) IS NOT NULL
-    )`;
-    const statement = resultStatement(
-      database,
-      `
-      UPDATE river_job
-      SET
-        attempt = CASE
-          WHEN NOT ${shouldCancel} AND ? THEN ?
-          ELSE attempt
-        END,
-        errors = CASE WHEN ? THEN ${APPEND_ERROR_SQL} ELSE errors END,
-        finalized_at = CASE
-          WHEN ${shouldCancel} THEN ?
-          WHEN ? THEN ?
-          ELSE finalized_at
-        END,
-        metadata = CASE
-          WHEN ? AND ${VALID_METADATA_SQL}
-          THEN ${MERGE_METADATA_SQL}
-          ELSE metadata
-        END,
-        scheduled_at = CASE
-          WHEN NOT ${shouldCancel} AND ? THEN ?
-          ELSE scheduled_at
-        END,
-        state = CASE WHEN ${shouldCancel} THEN 'cancelled' ELSE ? END
-      WHERE id = ?
-        AND state = 'running'
-        AND attempt = ?
-        AND ${ATTEMPTED_BY_FENCE_SQL}
-      RETURNING ${JOB_COLUMNS}
-      `
-    );
-    const finalizedAt = sqliteTimestampOrNull(transition.finalizedAt);
-    const scheduledAt = sqliteTimestampOrNull(transition.scheduledAt);
-    const raw = statement.get(
-      transition.state,
-      transition.nextAttempt === null ? 0 : 1,
-      transition.nextAttempt ?? 0,
-      item.error === null ? 0 : 1,
-      error,
-      error,
-      error,
-      transition.state,
-      sqliteTimestamp(now),
-      transition.finalizedAt === null ? 0 : 1,
-      finalizedAt,
-      updatesMetadata ? 1 : 0,
-      metadata,
-      transition.state,
-      transition.scheduledAt === null ? 0 : 1,
-      scheduledAt,
-      transition.state,
-      transition.state,
-      item.id,
-      item.attempt,
-      item.attemptedBy
-    );
-    const staleRaw =
-      raw === undefined && updatesMetadata
-        ? resultStatement(
-            database,
-            `UPDATE river_job
-             SET metadata = CASE WHEN ${VALID_METADATA_SQL}
-               THEN ${MERGE_METADATA_SQL} ELSE metadata END
-             WHERE id = ?
-               AND state != 'running'
-               AND attempt = ?
-               AND ${ATTEMPTED_BY_FENCE_SQL}
-             RETURNING ${JOB_COLUMNS}`
-          ).get(metadata, item.id, item.attempt, item.attemptedBy)
-        : undefined;
-    const key = jobCompletionKey(item);
-    results.push(
-      raw === undefined
-        ? {
-            job:
-              staleRaw === undefined
-                ? getJobPartial(database, item.id)
-                : decodeJobRowPartial(staleRaw).job,
-            key,
-            status: "stale",
-          }
-        : {
-            // A row that can't be fully decoded is still returned, with those
-            // fields empty, so it can't roll back the rest of the batch.
-            job: decodeJobRowPartial(raw).job,
-            key,
-            status: "applied",
-          }
-    );
-  }
-  return results;
+    const attemptedAt = sqliteTimestampOrNull(item.attemptedAt);
+    // Names keep their prefix because a caller's connection may not allow bare
+    // ones.
+    const target = {
+      "@expected_attempt": item.attempt,
+      "@expected_attempt_do_check": 1,
+      "@expected_attempted_at": attemptedAt,
+      "@expected_attempted_at_do_check": attemptedAt === null ? 0 : 1,
+      "@id": item.id,
+      "@metadata_do_merge": Object.keys(metadataUpdates).length === 0 ? 0 : 1,
+      "@metadata_merge_updates": encodeJson(metadataUpdates, "metadata"),
+    };
+    const raw =
+      setState.get({
+        ...target,
+        "@attempt": transition.nextAttempt,
+        "@attempt_do_update": transition.nextAttempt === null ? 0 : 1,
+        "@error":
+          item.error === null
+            ? "{}"
+            : encodeJson(
+                {
+                  at: item.error.at.toString(),
+                  attempt: item.attempt,
+                  error: item.error.error,
+                  trace: item.error.trace,
+                },
+                "error"
+              ),
+        "@errors_do_update": item.error === null ? 0 : 1,
+        "@finalized_at": sqliteTimestampOrNull(transition.finalizedAt),
+        "@finalized_at_do_update": transition.finalizedAt === null ? 0 : 1,
+        "@scheduled_at": sqliteTimestampOrNull(transition.scheduledAt),
+        "@scheduled_at_do_update": transition.scheduledAt === null ? 0 : 1,
+        "@state": transition.state,
+      }) ?? setMetadata.get(target);
+    return {
+      // A row that can't be fully decoded is still returned, with those
+      // fields empty, so it can't roll back the rest of the batch.
+      job: raw === undefined ? null : decodeJobRowPartial(raw).job,
+      key: jobCompletionKey(item),
+    };
+  });
 }
 
 /**
@@ -580,14 +584,28 @@ export function updateJob(
     metadataPatch.output = params.output as JsonValue;
   }
   const hasMetadataPatch = Object.keys(metadataPatch).length > 0;
+  const attempt = params.expectedAttempt?.attempt ?? null;
+  const attemptedAt = sqliteTimestampOrNull(
+    params.expectedAttempt?.attemptedAt
+  );
   const raw = resultStatement(
     database,
     `UPDATE river_job SET
        metadata = CASE
          WHEN ? THEN ${MERGE_METADATA_SQL} ELSE metadata END
      WHERE id = ?
+       AND (? IS NULL OR attempt = ?)
+       AND (? IS NULL OR attempted_at = ?)
      RETURNING ${JOB_COLUMNS}`
-  ).get(hasMetadataPatch ? 1 : 0, encodeJson(metadataPatch, "metadata"), id);
+  ).get(
+    { "@metadata_merge_updates": encodeJson(metadataPatch, "metadata") },
+    hasMetadataPatch ? 1 : 0,
+    id,
+    attempt,
+    attempt,
+    attemptedAt,
+    attemptedAt
+  );
   return raw === undefined ? null : decodeJobRow(raw);
 }
 
@@ -635,7 +653,7 @@ export function rescueJobs(
     database,
     `
     UPDATE river_job SET
-      errors = ${APPEND_ERROR_SQL},
+      errors = ${appendErrorSql("?")},
       finalized_at = ?,
       scheduled_at = ?,
       metadata = CASE WHEN NOT ${VALID_METADATA_SQL} THEN metadata ELSE jsonb_set(
@@ -1131,18 +1149,6 @@ function invalidInput(field: string, message: string): RiverError {
     "runtime",
     `invalid SQLite River input ${field}: ${message}`
   );
-}
-
-/** Read one job, leaving fields that can't be decoded empty. */
-function getJobPartial(
-  database: DatabaseSync,
-  id: bigint
-): SqliteJobRow | null {
-  const raw = resultStatement(
-    database,
-    `SELECT ${JOB_COLUMNS} FROM river_job WHERE id = ? LIMIT 1`
-  ).get(id);
-  return raw === undefined ? null : decodeJobRowPartial(raw).job;
 }
 
 function invalidRow(field: string, message: string): RiverError {

@@ -694,7 +694,7 @@ describe("Postgres pilot", () => {
           async complete(context, next) {
             const results = await next();
             for (const result of results) {
-              if (result.status === "applied" && result.job !== null) {
+              if (result.job?.state === "completed") {
                 await note(context.tx, `completed ${result.job.kind}`);
               }
             }
@@ -754,12 +754,19 @@ describe("Postgres pilot", () => {
       await run.stop();
     }
 
-    expect(secondCompletion).toBeInstanceOf(LifecycleError);
+    // Like River for Go, every completion returns the job, so a job completed
+    // in a transaction is seen again for the background batch. The fabricated
+    // result was rejected, but its handler committed the transaction anyway.
+    expect(secondCompletion).toMatchObject({ state: "completed" });
     expect(fabricated).toBeInstanceOf(ExtensionError);
-    expect(await notes()).toEqual([
+    // The background batch runs alongside the next job's transaction.
+    expect((await notes()).toSorted()).toEqual([
+      `completed ${prefix}_fabricate`,
+      `completed ${prefix}_fabricate`,
       `completed ${prefix}_job`,
       `completed ${prefix}_tx_complete`,
-      `completed ${prefix}_fabricate`,
+      `completed ${prefix}_tx_complete`,
+      `completed ${prefix}_tx_complete`,
     ]);
   });
 

@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    BoxError, Client, Error, Job, JobArgs, JobMetadata, JobRow, JobUpdateParams, WorkError,
+    BoxError, Client, Error, Job, JobArgs, JobMetadata, JobRow, WorkError,
     database::DatabaseTransactionExecutor, storage::AttemptIdentity,
 };
 
@@ -312,8 +312,10 @@ impl WorkContext {
     ///
     /// # Errors
     ///
-    /// Returns a runtime error outside a resumable step, and the database
-    /// error when the update fails.
+    /// Returns a runtime error outside a resumable step,
+    /// [`Error::JobAttemptNotCurrent`] when the job is already on another
+    /// attempt, such as after a rescue, and the database error when the update
+    /// fails.
     ///
     /// # Cancel safety
     ///
@@ -339,8 +341,9 @@ impl WorkContext {
     /// # Errors
     ///
     /// Returns a runtime error outside a resumable cursor step, a JSON error
-    /// when the cursor can't be encoded, and the database error when the update
-    /// fails.
+    /// when the cursor can't be encoded, [`Error::JobAttemptNotCurrent`] when
+    /// the job is already on another attempt, such as after a rescue, and the
+    /// database error when the update fails.
     ///
     /// # Cancel safety
     ///
@@ -370,14 +373,7 @@ impl WorkContext {
         let metadata = self.resumable_checkpoint(cursor)?;
         let (client, job_id) = self.current_job()?;
         let updated = client
-            .job_update_tx(
-                connection,
-                job_id,
-                JobUpdateParams {
-                    metadata: metadata.clone(),
-                    output: None,
-                },
-            )
+            .job_attempt_checkpoint_tx(connection, job_id, self.attempt, &metadata)
             .await?;
         // The caller transaction owns the checkpoint, including rollback.
         // Only subsequent progress belongs in deferred attempt metadata.

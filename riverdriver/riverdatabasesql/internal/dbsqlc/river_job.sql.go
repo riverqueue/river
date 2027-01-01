@@ -1655,6 +1655,8 @@ WITH locked_job AS (
     SELECT id
     FROM /* TEMPLATE: schema */river_job
     WHERE river_job.id = $3
+      AND (NOT $4::boolean OR river_job.attempt = $5::int)
+      AND (NOT $6::boolean OR river_job.attempted_at = $7::timestamptz)
     FOR UPDATE
 )
 UPDATE /* TEMPLATE: schema */river_job
@@ -1667,13 +1669,25 @@ RETURNING river_job.id, river_job.args, river_job.attempt, river_job.attempted_a
 `
 
 type JobUpdateParams struct {
-	MetadataDoMerge bool
-	Metadata        string
-	ID              int64
+	MetadataDoMerge            bool
+	Metadata                   string
+	ID                         int64
+	ExpectedAttemptDoCheck     bool
+	ExpectedAttempt            int32
+	ExpectedAttemptedAtDoCheck bool
+	ExpectedAttemptedAt        time.Time
 }
 
 func (q *Queries) JobUpdate(ctx context.Context, db DBTX, arg *JobUpdateParams) (*RiverJob, error) {
-	row := db.QueryRowContext(ctx, jobUpdate, arg.MetadataDoMerge, arg.Metadata, arg.ID)
+	row := db.QueryRowContext(ctx, jobUpdate,
+		arg.MetadataDoMerge,
+		arg.Metadata,
+		arg.ID,
+		arg.ExpectedAttemptDoCheck,
+		arg.ExpectedAttempt,
+		arg.ExpectedAttemptedAtDoCheck,
+		arg.ExpectedAttemptedAt,
+	)
 	var i RiverJob
 	err := row.Scan(
 		&i.ID,

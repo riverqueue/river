@@ -422,6 +422,7 @@ module River
     def invoke_worker: (untyped, Job) -> untyped
     def launch: (JobRow) -> untyped
     def maintenance_loop: () -> untyped
+    def merge_late_metadata: (JobRow, Hash[untyped, untyped]) -> void
     def monotonic_now: () -> Float
     def next_retry: (JobRow, Exception, Time, ?worker: untyped) -> Time
     def next_snooze_count: (untyped) -> Integer

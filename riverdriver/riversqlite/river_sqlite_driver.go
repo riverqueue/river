@@ -1055,10 +1055,20 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 func (e *Executor) JobUpdate(ctx context.Context, params *riverdriver.JobUpdateParams) (*rivertype.JobRow, error) {
 	ctx = metadataMergeTemplateParam(schemaTemplateParam(ctx, params.Schema), params.Metadata)
 
-	job, err := dbsqlc.New().JobUpdate(ctx, e.dbtx, &dbsqlc.JobUpdateParams{
+	updateParams := &dbsqlc.JobUpdateParams{
 		ID:              params.ID,
 		MetadataDoMerge: params.MetadataDoMerge,
-	})
+	}
+	if params.ExpectedAttempt != nil {
+		updateParams.ExpectedAttemptDoCheck = true
+		updateParams.ExpectedAttempt = int64(*params.ExpectedAttempt)
+	}
+	if params.ExpectedAttemptedAt != nil {
+		updateParams.ExpectedAttemptedAtDoCheck = true
+		updateParams.ExpectedAttemptedAt = timeString(*params.ExpectedAttemptedAt)
+	}
+
+	job, err := dbsqlc.New().JobUpdate(ctx, e.dbtx, updateParams)
 	if err != nil {
 		return nil, interpretError(err)
 	}

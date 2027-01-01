@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -2221,6 +2222,100 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 			})
 			require.NoError(t, err)
 			require.JSONEq(t, `{"key1":"val1","key2":"val2"}`, string(updatedJob.Metadata))
+		})
+
+		t.Run("ExpectedAttempt", func(t *testing.T) {
+			t.Parallel()
+
+			claimedAt := time.Date(2045, 4, 30, 13, 26, 39, 123456789, time.UTC)
+
+			for _, test := range []struct {
+				attempt     int
+				attemptedAt time.Time
+				name        string
+				updated     bool
+			}{
+				{attempt: 1, attemptedAt: claimedAt, name: "CurrentAttempt", updated: true},
+				{attempt: 2, attemptedAt: claimedAt, name: "LaterAttempt"},
+				{attempt: 1, attemptedAt: claimedAt.Add(time.Second), name: "LaterAttemptWithSameNumber"},
+			} {
+				for _, state := range []rivertype.JobState{rivertype.JobStateCompleted, rivertype.JobStateRunning} {
+					t.Run(test.name+"_"+string(state), func(t *testing.T) {
+						t.Parallel()
+
+						exec, _ := setup(ctx, t)
+
+						attempt1 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+							Attempt:     new(1),
+							AttemptedAt: &claimedAt,
+							Metadata:    []byte(`{"key1":"val1"}`),
+							State:       new(rivertype.JobStateRunning),
+						})
+						jobBefore, err := exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+							ID:                  attempt1.ID,
+							AttemptDoUpdate:     true,
+							Attempt:             test.attempt,
+							AttemptedAtDoUpdate: true,
+							AttemptedAt:         &test.attemptedAt,
+							FinalizedAtDoUpdate: state == rivertype.JobStateCompleted,
+							FinalizedAt:         &precisionTestTime,
+							StateDoUpdate:       true,
+							State:               state,
+						})
+						require.NoError(t, err)
+
+						updatedJob, err := exec.JobUpdate(ctx, (&riverdriver.JobUpdateParams{
+							ID:              attempt1.ID,
+							MetadataDoMerge: true,
+							Metadata:        []byte(`{"key2":"val2"}`),
+						}).ForAttemptOf(attempt1))
+
+						jobAfter, getErr := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: attempt1.ID})
+						require.NoError(t, getErr)
+
+						if !test.updated {
+							require.ErrorIs(t, err, rivertype.ErrNotFound)
+							require.Equal(t, jobBefore, jobAfter)
+							return
+						}
+
+						require.NoError(t, err)
+						require.Equal(t, updatedJob, jobAfter)
+						require.JSONEq(t, `{"key1":"val1","key2":"val2"}`, string(updatedJob.Metadata))
+						require.Equal(t, state, updatedJob.State)
+					})
+				}
+			}
+		})
+
+		// It must not be taken for another attempt after being converted. Whether
+		// it's an error or just doesn't match depends on the driver.
+		t.Run("OutOfRangeAttempt", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			job := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{Attempt: new(1), State: new(rivertype.JobStateRunning)})
+
+			if math.MaxInt == math.MaxInt32 {
+				t.Skip("int can't hold a number that's out of range")
+			}
+			outOfRange := int64(math.MaxUint32) + 2 // 1 if it wraps around
+
+			_, err := exec.JobUpdate(ctx, &riverdriver.JobUpdateParams{
+				ID:              job.ID,
+				ExpectedAttempt: new(int(outOfRange)),
+				MetadataDoMerge: true,
+				Metadata:        []byte(`{"key":"val"}`),
+			})
+			require.Error(t, err)
+			if !errors.Is(err, rivertype.ErrNotFound) {
+				require.ErrorContains(t, err, "out of range")
+			}
+
+			jobAfter, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID})
+			require.NoError(t, err)
+			require.Equal(t, job, jobAfter)
 		})
 
 		t.Run("MetadataMergePreservesJSONValuesAndLiteralKeys", func(t *testing.T) {

@@ -8,6 +8,7 @@ import type {
   QueueRow,
   RuntimeDriver,
 } from "./driver.js";
+import { jobCompletionKey } from "./driver.js";
 import type { ClientOptions } from "./options.js";
 import { ExtensionError, LifecycleError, ValidationError } from "./errors.js";
 import { registerDriver } from "./internal/driver-registry.js";
@@ -123,6 +124,8 @@ class FakeDriver implements RuntimeDriver<Transaction> {
   readonly completionCommands: JobCompletionCommand[] = [];
   /** IDs of the jobs background completion batches persisted. */
   readonly completedIds: bigint[] = [];
+  /** The job each completion returns. */
+  completedJob: JobRow | null = null;
   completionsInFlight = 0;
   maxCompletionsInFlight = 0;
 
@@ -146,9 +149,8 @@ class FakeDriver implements RuntimeDriver<Transaction> {
       this.completedIds.push(...commands.map(({ id }) => id));
     }
     return commands.map((command) => ({
-      job: null,
-      key: `${command.id}:${command.attempt}:${command.attemptedBy}`,
-      status: "stale",
+      job: this.completedJob,
+      key: jobCompletionKey(command),
     }));
   }
 
@@ -493,7 +495,61 @@ describe("pilot producer sessions", () => {
     expect(driver.claims[0]?.tx).toEqual({ tx: "claim" });
     // Each is the row as claimed, reported exactly once.
     expect(finished.length).toBe(3);
-    for (const row of finished) expect(claimed).toContain(row);
+    for (const row of finished) expect(claimed).toContainEqual(row);
+  });
+
+  it("completes the claimed attempt when a pilot changes its rows and commands", async () => {
+    const claimed: JobRow[] = [];
+    const finished: JobRow[] = [];
+    const persist = deferred();
+    const { client, driver } = setup(
+      () => ({
+        jobFinished(row) {
+          finished.push(Object.assign(row, { attempt: 7 }));
+          persist.resolve(undefined);
+        },
+        async claim(_context, next) {
+          const result = await database.transaction((tx) => next({ tx }));
+          claimed.push(...result.jobs);
+          return result;
+        },
+      }),
+      {
+        workers: new Workers().add(job, () => {
+          for (const row of claimed) Object.assign(row, { attempt: 7 });
+        }),
+        pilot: {
+          intercept: {
+            async complete({ commands }, next) {
+              await persist.promise;
+              for (const command of commands) {
+                Object.assign(command, { attempt: 7 });
+              }
+              return next();
+            },
+          },
+        },
+      }
+    );
+    // The job is on another attempt by the time it's completed.
+    driver.completedJob = { ...jobRow(1n), attempt: 8, state: "running" };
+    driver.available.push(jobRow(1n));
+    const events = client.subscribe();
+
+    const run = await client.start();
+    await waitUntil(() => driver.completionCommands.length === 1);
+    await run.stop();
+
+    expect((await events.next()).value).toMatchObject({ kind: "job_started" });
+    expect((await events.next()).value).toMatchObject({
+      job: { attempt: 1 },
+      kind: "job_race",
+    });
+    events.close();
+    expect(finished).toMatchObject([{ attempt: 7, id: 1n }]);
+
+    expect(claimed).toMatchObject([{ attempt: 7, id: 1n }]);
+    expect(driver.completionCommands).toMatchObject([{ attempt: 1, id: 1n }]);
   });
 
   it("hands a session the kinds a client with fetchOnlyKnownKinds claims", async () => {
@@ -545,7 +601,7 @@ describe("pilot producer sessions", () => {
     await run.stop();
 
     expect(finished).toEqual([fallback]);
-    expect(finished[0]).toBe(fallback);
+    expect(finished[0]).toEqual(fallback);
   });
 
   it("retries a rejected claim after backoff and finishes nothing for it", async () => {
@@ -1778,6 +1834,36 @@ describe("pilot peer attempts", () => {
     // the peers' persist before the attempt's own.
     expect(intercepted.toSorted()).toEqual([1n, 2n, 3n, 4n]);
     expect(driver.completionCommands.at(-1)?.id).toBe(1n);
+  });
+
+  it("completes the claimed attempt of a peer whose rows are changed afterward", async () => {
+    const claimed = peerRow(2n);
+    const { client, command, driver } = setupPeers(
+      async (context, attempts) => {
+        const [peer] = await attempts.claim(context, claimOf([claimed]));
+        const original = { ...peer! };
+        for (const row of [claimed, peer!]) Object.assign(row, { attempt: 7 });
+        await attempts.complete(context, [
+          {
+            job: original,
+            result: { error: new Error("peer failed"), status: "failed" },
+          },
+        ]);
+      },
+      {
+        client: {
+          errorHandler: (context) =>
+            void Object.assign(context.job, { attempt: 7 }),
+        },
+      }
+    );
+    driver.available.push(jobRow(1n));
+
+    const run = await client.start();
+    await waitUntil(() => command(1n) !== undefined);
+    await run.stop();
+
+    expect(command(2n)).toMatchObject({ attempt: 1, kind: "retry" });
   });
 
   it("rolls back a peer claim of jobs the attempt can't own", async () => {

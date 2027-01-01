@@ -990,7 +990,7 @@ describe("SQLite pilot interception", () => {
           async complete(context, next) {
             const results = await next();
             for (const result of results) {
-              if (result.status === "applied" && result.job !== null) {
+              if (result.job?.state === "completed") {
                 note(
                   context.tx,
                   `completed ${result.job.kind} ${context.commands.length}`,
@@ -1067,15 +1067,18 @@ describe("SQLite pilot interception", () => {
       await run.stop();
     }
 
-    // The ordinary completion of the job completed in a transaction was
-    // stale, so it had no companion effect; the fabricated result was
-    // rejected, and the job completed through the background batch.
-    expect(secondCompletion).toBeInstanceOf(LifecycleError);
+    // Like River for Go, every completion returns the job, so a job completed
+    // in a transaction is seen again for the background batch. The fabricated
+    // result was rejected, but its handler committed the transaction anyway.
+    expect(secondCompletion).toMatchObject({ state: "completed" });
     expect(fabricated).toBeInstanceOf(ExtensionError);
-    expect(notes()).toEqual([
+    expect(notes().toSorted()).toEqual([
+      "completed pilot_fabricate 1",
+      "completed pilot_fabricate 1",
       "completed pilot_job 1",
       "completed pilot_tx_complete 1",
-      "completed pilot_fabricate 1",
+      "completed pilot_tx_complete 1",
+      "completed pilot_tx_complete 1",
     ]);
   });
 

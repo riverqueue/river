@@ -199,15 +199,22 @@ RSpec.shared_examples "superseded attempt results" do
     events&.close
   end
 
-  [false, true].each do |reuse_attempt|
-    it "can't complete its replacement in a transaction after a checkpoint with reuse_attempt=#{reuse_attempt}" do
+  [false, true].product([false, true]).each do |reuse_attempt, refresh_row|
+    it "can't checkpoint or complete its replacement in a transaction with reuse_attempt=#{reuse_attempt}, refresh_row=#{refresh_row}" do
       driver = @driver
+      refresh = refresh_row ? method(:refresh_row) : proc {}
       replace = method(:replace_attempt)
-      checkpointed = completion_error = nil
+      checkpoint = {"river:resumable_cursor" => {"loop" => 20}, "river:resumable_step" => "loop"}
+      checkpoint_error = completion_error = replacement = nil
       superseded_worker.define_singleton_method(:work) do |job|
-        replace.call(job.row, reuse_attempt: reuse_attempt)
-        job.resumable_step("first") { job.resumable_checkpoint }
-        checkpointed = job.client.job_get(job.row.id)
+        replaced = replace.call(job.row, reuse_attempt: reuse_attempt)
+        replacement = driver.job_metadata_merge(replaced.id, checkpoint)
+        refresh.call(job.row, replacement)
+        job.resumable_step_cursor("loop") do
+          driver.transaction { job.resumable_checkpoint(cursor: 10) }
+        rescue River::Error => error
+          checkpoint_error = error
+        end
         job.output = "stale output"
         begin
           driver.transaction { job.client.job_complete_tx(job) }
@@ -220,8 +227,98 @@ RSpec.shared_examples "superseded attempt results" do
 
       River::Testing.perform_job(superseded_client, row.id)
 
+      expect(checkpoint_error&.message).to eq("job attempt is no longer current")
       expect(completion_error&.message).to eq("job attempt is no longer current")
-      expect(job_columns(superseded_client.job_get(row.id))).to eq(job_columns(checkpointed))
+      expect(replacement.metadata).to include(checkpoint)
+      expect(job_columns(superseded_client.job_get(row.id))).to eq(job_columns(replacement))
+      expect { events.pop(true) }.to raise_error(ThreadError)
+    ensure
+      events&.close
+    end
+  end
+
+  # Saves the next attempt from repeating the work.
+  it "can checkpoint after being rescued until the job is claimed again" do
+    driver = @driver
+    checkpoints = []
+    row_after = nil
+    superseded_worker.define_singleton_method(:work) do |job|
+      driver.job_set_state_if_running(id: job.row.id, state: "retryable")
+      job.resumable_step_cursor("loop") do
+        [10, 20].each { |cursor| checkpoints << job.resumable_checkpoint(cursor: cursor) }
+        row_after = job.row
+      end
+    end
+    row = insert_superseded_job
+
+    River::Testing.perform_job(superseded_client, row.id)
+
+    expect(checkpoints).to all(have_attributes(attempt: 1, state: "retryable"))
+    expect(checkpoints.length).to eq(2)
+    expect(row_after).to have_attributes(
+      metadata: include("river:resumable_cursor" => {"loop" => 20}), state: "running"
+    )
+    expect(superseded_client.job_get(row.id)).to have_attributes(
+      metadata: include("existing" => true, "river:resumable_cursor" => {"loop" => 20}, "river:resumable_step" => "loop"),
+      state: "retryable"
+    )
+  end
+
+  # The job's state was already decided, such as by the rescuer, but nothing has
+  # replaced the attempt, so what it recorded is still about the job.
+  [
+    ["cancelled", -> { raise River::JobCancelError }],
+    ["completed", -> {}],
+    ["failed", -> { raise "work failed" }],
+    ["interrupted", -> { raise River::ClientRuntime::Interrupted }],
+    ["snoozed", -> { raise River::JobSnoozeError.new(60) }, {"snoozes" => 1}]
+  ].each do |outcome, finish, extra_metadata = {}|
+    ["completed", "retryable"].each do |state|
+      it "stores only the metadata of its #{outcome} result when its job is already #{state}" do
+        driver = @driver
+        stopped = nil
+        superseded_worker.define_singleton_method(:work) do |job|
+          job.output = "late output"
+          finalized_at = (state == "completed") ? job.row.attempted_at + 1 : nil
+          stopped = driver.job_set_state_if_running(id: job.row.id, finalized_at: finalized_at, state: state)
+          finish.call
+        end
+        row = insert_superseded_job
+        events = superseded_client.subscribe(*event_kinds)
+
+        River::Testing.perform_job(superseded_client, row.id)
+
+        expect(job_columns(superseded_client.job_get(row.id))).to eq(
+          job_columns(stopped).merge(metadata: stopped.metadata.merge("output" => "late output", **extra_metadata))
+        )
+        expect { events.pop(true) }.to raise_error(ThreadError)
+      ensure
+        events&.close
+      end
+    end
+  end
+
+  [false, true].each do |raises|
+    it "stores output when its job was rescued before completing in a transaction with raises=#{raises}" do
+      driver = @driver
+      stopped = nil
+      superseded_worker.define_singleton_method(:work) do |job|
+        job.output = "late output"
+        stopped = driver.job_set_state_if_running(id: job.row.id, state: "retryable")
+        begin
+          driver.transaction { job.client.job_complete_tx(job) }
+        rescue River::Error
+          raise if raises
+        end
+      end
+      row = insert_superseded_job
+      events = superseded_client.subscribe(*event_kinds)
+
+      River::Testing.perform_job(superseded_client, row.id)
+
+      expect(job_columns(superseded_client.job_get(row.id))).to eq(
+        job_columns(stopped).merge(metadata: stopped.metadata.merge("output" => "late output"))
+      )
       expect { events.pop(true) }.to raise_error(ThreadError)
     ensure
       events&.close
@@ -282,6 +379,22 @@ RSpec.shared_examples "superseded attempt results" do
 
         expect(job_columns(superseded_client.job_get(row.id))).to eq(job_columns(replacement))
       end
+    end
+
+    it "stores output instead of deleting a job that was already rescued" do
+      driver = @driver
+      stopped = nil
+      superseded_worker.define_singleton_method(:work) do |job|
+        job.output = "late output"
+        stopped = driver.job_set_state_if_running(id: job.row.id, state: "retryable")
+      end
+      row = insert_superseded_job
+
+      River::Testing.perform_job(superseded_client, row.id)
+
+      expect(job_columns(superseded_client.job_get(row.id))).to eq(
+        job_columns(stopped).merge(metadata: stopped.metadata.merge("output" => "late output"))
+      )
     end
   end
 

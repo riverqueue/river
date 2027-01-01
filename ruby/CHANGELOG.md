@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+
+  This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The job could then resume from the wrong step or cursor. `resumable_checkpoint` now raises `River::Error` when a later attempt has started. Until then, an attempt whose job was rescued can keep saving its progress, where previously only its first checkpoint worked.
+- Fixed the metadata and output recorded by an attempt being lost when its job had already left the running state, for example because it was cancelled or rescued. They're now stored as long as no later attempt has started. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 - Fixed a job's earlier attempt changing the job when it finished after a later attempt had started. [PR #1666](https://github.com/riverqueue/river/pull/1666).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The earlier attempt's result was stored as long as the job was running, so it could complete, fail, cancel, snooze, or delete the job while the later attempt was still working. If it completed the job, the later attempt's own result, including an error, was lost. A result is now only stored while the job is still on the same attempt, and otherwise it's dropped and no event is sent. `Client#job_complete_tx` already did this, except when the worker had replaced its job's row with a newer one. No migration or configuration change is needed.

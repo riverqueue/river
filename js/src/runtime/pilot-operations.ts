@@ -17,10 +17,15 @@ import type {
   RuntimeLeader,
   RuntimeMaintenanceBatch,
 } from "../driver.js";
-import { ExtensionError, JobRunningError, ValidationError } from "../errors.js";
+import {
+  ExtensionError,
+  JobRunningError,
+  LifecycleError,
+  ValidationError,
+} from "../errors.js";
 import { withHandle } from "../internal/handle-gate.js";
 import { JOB_STATE, type JobRow, type JobState } from "../job.js";
-import { parseJson } from "../json.js";
+import { parseJson, type JsonObject } from "../json.js";
 import type {
   FinalizedJobDeleteParams,
   Pilot,
@@ -74,6 +79,32 @@ export class PilotOperations<Transaction = unknown> {
   }
 
   /**
+   * Merge a resumable checkpoint into the metadata of the job whose current
+   * attempt is `job`, in the worker's transaction.
+   */
+  async checkpoint(
+    driver: RuntimeDriver<Transaction>,
+    job: JobRow,
+    metadata: JsonObject,
+    tx: Transaction
+  ): Promise<JobRow> {
+    const run = async (): Promise<JobRow> => {
+      const updated = await driver.jobUpdate(
+        job.id,
+        { expectedAttempt: job, metadata },
+        { tx }
+      );
+      if (updated !== null) return updated;
+      throw new LifecycleError(
+        (await driver.jobGet(job.id, { tx })) === null
+          ? `running job ${job.id} no longer exists`
+          : `job ${job.id} attempt ${job.attempt} is no longer current`
+      );
+    };
+    return this.serializes ? withHandle(tx, run) : run();
+  }
+
+  /**
    * Persist completions: a background batch (with `signal`) or a worker's
    * transactional completion (with `tx`).
    */
@@ -109,7 +140,10 @@ export class PilotOperations<Transaction = unknown> {
           invoke: (next) =>
             interceptor(
               Object.freeze({
-                commands: Object.freeze([...commands]),
+                // Copies, because these identify the attempts being completed.
+                commands: Object.freeze(
+                  commands.map((command) => ({ ...command }))
+                ),
                 database,
                 signal,
                 tx,
@@ -713,11 +747,13 @@ function protectArray<Item>(items: readonly Item[]): readonly Item[] {
 function listFields(items: readonly unknown[]): unknown {
   return items.map((item) => {
     if (typeof item !== "object" || item === null) return item;
-    if ("status" in item && "job" in item) {
+    // An insertion result, which has a status, or a completion result, which
+    // has a key.
+    if ("job" in item) {
       const result = item as {
         readonly job: JobRow | null;
         readonly key?: string;
-        readonly status: string;
+        readonly status?: string;
       };
       return [
         item,
@@ -737,6 +773,7 @@ function rowFields(row: JobRow | null): unknown {
   return [
     row.id,
     row.attempt,
+    row.attemptedAt?.epochNanoseconds,
     row.kind,
     row.queue,
     row.state,

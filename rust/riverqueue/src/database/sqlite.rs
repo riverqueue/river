@@ -1224,24 +1224,32 @@ pub(crate) async fn merge_metadata_if_not_running(
     Ok(row.as_ref().map(decode_job_row))
 }
 
+/// Merges metadata into a job that's on the expected attempt, in any state.
 pub(crate) async fn update(
     connection: &mut SqliteConnection,
     id: i64,
+    expected_attempt: AttemptIdentity,
     metadata_updates: &Map<String, Value>,
 ) -> Result<Option<JobRow>, BackendError> {
     let metadata = serde_json::to_string(metadata_updates)?;
-    let metadata_merged = metadata_merged!("?");
+    let metadata_merged = metadata_merged!("?1");
     let sql = format!(
         r#"
         UPDATE river_job
         SET metadata = {metadata_merged}
-        WHERE id = ?
+        WHERE id = ?2
+            AND (NOT cast(?3 AS boolean) OR attempt = ?4)
+            AND (NOT cast(?5 AS boolean) OR attempted_at = cast(?6 AS text))
         RETURNING {JOB_COLUMNS}
         "#
     );
     sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
         .bind(metadata)
         .bind(id)
+        .bind(expected_attempt.attempt.is_some())
+        .bind(expected_attempt.attempt)
+        .bind(expected_attempt.attempted_at.is_some())
+        .bind(sqlite_time_optional(expected_attempt.attempted_at))
         .fetch_optional(&mut *connection)
         .await?
         .map(JobRecord::into_job)

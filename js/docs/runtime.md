@@ -143,13 +143,15 @@ after `maintenance.rescueAfter`. Both outcomes are logged and reported as the
 shutdown the first persistent failure abandons the remaining completions to
 the rescuer, so `stop()` finishes even while the database is unavailable.
 
-A completion changes a job only while the job still belongs to the attempt that
-produced it: the same attempt number, claimed by the same client. When that
-attempt's job has already left `running`, for example because the rescuer
-retried it or it was cancelled, the attempt's recorded output and metadata are
-still merged into the job, and its state is left alone. A late completion never
-changes a job that another client has since claimed again; it's reported as a
-`job_race` event.
+A completion changes a job only while the job is still on the attempt that
+produced it: the same attempt number, claimed at the same time. The claim time
+matters because a snoozed or interrupted attempt gives its number back, so a
+later attempt can have the same one. When that attempt's job has already left
+`running`, for example because the rescuer retried it or it was cancelled, the
+attempt's recorded output and metadata are still merged into the job, and its
+state is left alone. A late completion never changes a job that has since been
+claimed again, even if the later attempt has already finished; it's reported as
+a `job_race` event.
 
 ## Process scaling
 

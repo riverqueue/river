@@ -43,6 +43,7 @@ export function completionCommand(
   if (result.cancel === true) {
     return {
       attempt: job.attempt,
+      attemptedAt: job.attemptedAt,
       attemptedBy,
       error: canonicalError(result.error, startedAt),
       finalizedAt: now,
@@ -58,6 +59,7 @@ export function completionCommand(
     const error = canonicalError(result.error, startedAt);
     return {
       attempt: job.attempt,
+      attemptedAt: job.attemptedAt,
       attemptedBy,
       error,
       finalizedAt: job.attempt >= job.maxAttempts ? now : null,
@@ -78,6 +80,7 @@ export function completionCommand(
       // wrapped error, and never a trace.
       return {
         attempt: job.attempt,
+        attemptedAt: job.attemptedAt,
         attemptedBy,
         error: {
           at: startedAt,
@@ -98,6 +101,7 @@ export function completionCommand(
     case "discard":
       return {
         attempt: job.attempt,
+        attemptedAt: job.attemptedAt,
         attemptedBy,
         error:
           result.outcome.reason === undefined
@@ -121,6 +125,7 @@ export function completionCommand(
       });
       return {
         attempt: job.attempt,
+        attemptedAt: job.attemptedAt,
         attemptedBy,
         ...(withinSchedulerInterval(scheduledAt) ? { available: true } : {}),
         error: null,
@@ -139,6 +144,7 @@ export function completionCommand(
     case "complete":
       return {
         attempt: job.attempt,
+        attemptedAt: job.attemptedAt,
         attemptedBy,
         error: null,
         finalizedAt: now,
@@ -152,6 +158,7 @@ export function completionCommand(
     case undefined:
       return {
         attempt: job.attempt,
+        attemptedAt: job.attemptedAt,
         attemptedBy,
         error: null,
         finalizedAt: now,
@@ -183,6 +190,28 @@ function nextSnoozeCount(
   return next <= BigInt(Number.MAX_SAFE_INTEGER)
     ? Number(next)
     : exactJsonNumber(next.toString(10));
+}
+
+/**
+ * Whether `job`, returned for `command`, is on another attempt than the one
+ * `command` completes, so the command wasn't applied and the job's state isn't
+ * that attempt's result. A snoozed or interrupted attempt's own row may
+ * already have its number given back.
+ */
+export function isSuperseded(
+  command: JobCompletionCommand,
+  job: JobRow
+): boolean {
+  const { attempt, attemptedAt, kind } = command;
+  if (
+    attemptedAt !== null &&
+    attemptedAt !== undefined &&
+    job.attemptedAt?.equals(attemptedAt) !== true
+  ) {
+    return true;
+  }
+  const refunds = kind === "interrupt" || kind === "snooze";
+  return job.attempt !== attempt && !(refunds && job.attempt === attempt - 1);
 }
 
 /** The event announcing a committed completion, by the job's new state. */

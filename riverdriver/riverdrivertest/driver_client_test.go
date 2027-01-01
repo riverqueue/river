@@ -281,6 +281,11 @@ func ExerciseClient[TTx any](ctx context.Context, t *testing.T,
 
 		exerciseSupersededAttemptRace(ctx, t, driverWithSchema)
 	})
+	t.Run("SupersededAttemptCheckpoint", func(t *testing.T) {
+		t.Parallel()
+
+		exerciseClientSupersededAttemptCheckpoint(ctx, t, driverWithSchema)
+	})
 
 	type testBundle struct {
 		config *river.Config

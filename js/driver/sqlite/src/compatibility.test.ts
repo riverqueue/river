@@ -107,7 +107,7 @@ describe("SqliteDriver compatibility with Go's riversqlite", () => {
         scheduledAt: PRECISION_TEST_TIME,
       }),
     ]);
-    expect(completed).toMatchObject({ status: "applied" });
+    expect(completed?.job?.state).toBe("retryable");
     expect(completed?.job?.errors.at(-1)).toMatchObject({
       attempt: 40_000,
       error: "failed",
@@ -186,8 +186,8 @@ describe("SqliteDriver compatibility with Go's riversqlite", () => {
         })
       )
     );
-    expect(failed.map(({ status }) => status)).toEqual(
-      columns.map(() => "applied")
+    expect(failed.map(({ job }) => job?.state)).toEqual(
+      columns.map(() => "retryable")
     );
     for (const column of columns) {
       const text = rawRow(
@@ -326,9 +326,9 @@ describe("SqliteDriver compatibility with Go's riversqlite", () => {
         })
       )
     );
-    expect(failures.map(({ status }) => status)).toEqual([
-      "applied",
-      "applied",
+    expect(failures.map(({ job }) => job?.state)).toEqual([
+      "retryable",
+      "retryable",
     ]);
     expect(failures[0]?.job).toMatchObject({ state: "retryable", tags: [] });
     expect(
@@ -915,6 +915,30 @@ describe("SqliteDriver compatibility with Go's riversqlite", () => {
     });
   });
 
+  test("leaves metadata that isn't an object alone without updates to merge", async () => {
+    const { database, driver } = await setup();
+    const job = await runningJob(driver);
+    database
+      .prepare("UPDATE river_job SET metadata = jsonb('[1]') WHERE id = ?")
+      .run(job.id);
+    const command = completion({
+      attempt: job.attempt,
+      attemptedBy: "js-worker",
+      finalizedAt: PRECISION_TEST_TIME,
+      id: job.id,
+      kind: "complete",
+    });
+
+    // Once while the job runs, and again after it finished.
+    for (let index = 0; index < 2; index++) {
+      const [result] = await driver.jobCompleteMany([command]);
+      expect(result?.job?.state).toBe("completed");
+      expect(
+        rawRow(database, "SELECT json(metadata) AS metadata FROM river_job")
+      ).toEqual({ metadata: "[1]" });
+    }
+  });
+
   test("writes NULL for absent client IDs and errors like Go", async () => {
     const { database, driver } = await setup();
     const absent = await driver.jobInsert({ args: {}, kind: "absent" });
@@ -978,12 +1002,10 @@ describe("SqliteDriver compatibility with Go's riversqlite", () => {
     // Like Go's `JobSetStateSnoozedAvailable`, a snooze refunds the attempt.
     expect(results[0]).toMatchObject({
       job: { attempt: 0, errors: [], scheduledAt, state: "available" },
-      status: "applied",
     });
     // Like `JobSetStateErrorAvailable`, an error keeps it.
     expect(results[1]).toMatchObject({
       job: { attempt: 1, errors: [{ error: "boom" }], state: "available" },
-      status: "applied",
     });
     // Neither is claimable, nor announced, before its scheduled time.
     await expect(

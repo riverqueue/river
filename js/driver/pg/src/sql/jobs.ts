@@ -34,7 +34,7 @@ import type {
   PgOperationOptions,
 } from "../types.js";
 import { instantParameter, validateLimit } from "./params.js";
-import type { PgCompletionRow, PgInsertRow, PgJobRow } from "./rows.js";
+import type { PgInsertRow, PgJobRow } from "./rows.js";
 import { mapOneJob, mapOneJobPartial, toJobRowPartial } from "./rows.js";
 
 /**
@@ -381,7 +381,13 @@ export async function jobClaim(
   return decodeClaimedJobs(result.rows);
 }
 
-/** Persist attempt-conditional worker outcomes in one bounded query. */
+/**
+ * Persist worker outcomes in one query: Go's `JobSetStateIfRunningMany`.
+ *
+ * Every job that still exists is returned, whether or not it was updated. A job
+ * that has left `running` only has metadata merged, and a job on another
+ * attempt isn't changed.
+ */
 export async function jobCompleteMany(
   db: PgDatabase,
   commands: readonly JobCompletionCommand[],
@@ -391,131 +397,139 @@ export async function jobCompleteMany(
   validateCompletionCommands(commands);
   if (options?.signal?.aborted === true) throw options.signal.reason;
   const jobTable = db.table("river_job");
-  // Like Go, metadata_updated still merges an attempt's output and metadata once
-  // the job has left running, such as after a rescue or cancellation, but only
-  // while the row is still that attempt's.
-  const result = await db.queryAbortable<PgCompletionRow>(
+  const jobState = db.type("river_job_state");
+  const metadataUpdates = commands.map(completionMetadata);
+  const nextAttempts = commands.map(completionNextAttempt);
+  // Errors and metadata are only cast to `jsonb` where they're stored. The cast
+  // fails for values that Postgres can't store, like a NUL character, and a
+  // result that won't be stored shouldn't fail the rest of its batch.
+  //
+  // Keep `NOT IN` for the unchanged jobs. Postgres looks each one up in a hash
+  // table, but can plan `NOT EXISTS` as a nested loop that compares every job
+  // in the batch with every other.
+  //
+  // Their rows are locked to read the latest version of each. If `updated`
+  // waited for another transaction that changed a job, such as by claiming it
+  // again, the statement's snapshot still has the row from before that, which
+  // would look like the job was still on the expected attempt. `not_updated` is
+  // materialized because Postgres can't look at `updated` again while it
+  // rechecks a locked row.
+  const result = await db.queryAbortable<PgJobRow>(
     "jobCompleteMany",
     {
       with: `${COMPLETE_MANY_STATEMENT}
       WITH job_input AS (
-        SELECT *
-        FROM unnest(
-          $1::bigint[],
-          $2::smallint[],
-          $3::text[],
-          $4::text[],
-          $5::text[],
-          $6::timestamptz[],
-          $7::jsonb[],
-          $8::timestamptz[],
-          $9::boolean[]
-        ) WITH ORDINALITY AS input(
-          id, expected_attempt, attempted_by, state_text, error_text,
-          finalized_at, metadata_updates, scheduled_at, attempt_refund,
-          input_order
-        )
+        SELECT
+          unnest($1::bigint[]) AS id,
+          unnest($2::boolean[]) AS attempt_do_update,
+          unnest($3::int[]) AS attempt,
+          unnest($4::boolean[]) AS errors_do_update,
+          unnest($5::text[]) AS errors,
+          unnest($6::boolean[]) AS expected_attempt_do_check,
+          unnest($7::int[]) AS expected_attempt,
+          unnest($8::boolean[]) AS expected_attempted_at_do_check,
+          unnest($9::timestamptz[]) AS expected_attempted_at,
+          unnest($10::boolean[]) AS finalized_at_do_update,
+          unnest($11::timestamptz[]) AS finalized_at,
+          unnest($12::boolean[]) AS metadata_do_merge,
+          unnest($13::text[]) AS metadata_updates,
+          unnest($14::boolean[]) AS scheduled_at_do_update,
+          unnest($15::timestamptz[]) AS scheduled_at,
+          unnest($16::text[])::${jobState} AS state
       ),
       updated AS (
         UPDATE ${jobTable} AS river_job
         SET
           attempt = CASE
-            WHEN job_input.attempt_refund
-              AND NOT (river_job.metadata ? 'cancel_attempted_at')
-            THEN greatest(river_job.attempt - 1, 0)
+            WHEN river_job.state = 'running'
+              AND NOT (job_input.state IN ('available', 'retryable', 'scheduled') AND river_job.metadata ? 'cancel_attempted_at')
+              AND job_input.attempt_do_update
+            THEN job_input.attempt
             ELSE river_job.attempt
           END,
           errors = CASE
-            WHEN job_input.error_text IS NOT NULL
-            THEN array_append(river_job.errors, job_input.error_text::jsonb)
+            WHEN river_job.state = 'running'
+              AND job_input.errors_do_update
+            THEN array_append(river_job.errors, job_input.errors::jsonb)
             ELSE river_job.errors
           END,
           finalized_at = CASE
-            WHEN job_input.state_text IN ('available', 'retryable', 'scheduled')
-              AND river_job.metadata ? 'cancel_attempted_at'
+            WHEN river_job.state = 'running'
+              AND (job_input.state IN ('available', 'retryable', 'scheduled') AND river_job.metadata ? 'cancel_attempted_at')
             THEN now()
-            WHEN job_input.state_text IN ('cancelled', 'completed', 'discarded')
-            THEN coalesce(job_input.finalized_at, now())
-            ELSE NULL
+            WHEN river_job.state = 'running'
+              AND job_input.finalized_at_do_update
+            THEN job_input.finalized_at
+            ELSE river_job.finalized_at
           END,
           metadata = CASE
-            WHEN job_input.metadata_updates = '{}'::jsonb
-            THEN river_job.metadata
-            ELSE river_job.metadata || job_input.metadata_updates
+            WHEN job_input.metadata_do_merge
+            THEN river_job.metadata || job_input.metadata_updates::jsonb
+            ELSE river_job.metadata
           END,
           scheduled_at = CASE
-            WHEN job_input.state_text IN ('available', 'retryable', 'scheduled')
-              AND river_job.metadata ? 'cancel_attempted_at'
-            THEN river_job.scheduled_at
-            ELSE coalesce(job_input.scheduled_at, river_job.scheduled_at)
+            WHEN river_job.state = 'running'
+              AND NOT (job_input.state IN ('available', 'retryable', 'scheduled') AND river_job.metadata ? 'cancel_attempted_at')
+              AND job_input.scheduled_at_do_update
+            THEN job_input.scheduled_at
+            ELSE river_job.scheduled_at
           END,
           state = CASE
-            WHEN job_input.state_text IN ('available', 'retryable', 'scheduled')
-              AND river_job.metadata ? 'cancel_attempted_at'
-            THEN 'cancelled'::${db.type("river_job_state")}
-            ELSE job_input.state_text::${db.type("river_job_state")}
+            WHEN river_job.state = 'running'
+              AND (job_input.state IN ('available', 'retryable', 'scheduled') AND river_job.metadata ? 'cancel_attempted_at')
+            THEN 'cancelled'::${jobState}
+            WHEN river_job.state = 'running'
+            THEN job_input.state
+            ELSE river_job.state
           END
         FROM job_input
         WHERE river_job.id = job_input.id
-          AND river_job.state = 'running'
-          AND river_job.attempt = job_input.expected_attempt
-          AND river_job.attempted_by[
-            array_length(river_job.attempted_by, 1)
-          ] = job_input.attempted_by
-        RETURNING river_job.*, job_input.input_order
+          AND (river_job.state = 'running' OR job_input.metadata_do_merge)
+          AND (NOT job_input.expected_attempt_do_check OR river_job.attempt = job_input.expected_attempt)
+          AND (NOT job_input.expected_attempted_at_do_check OR river_job.attempted_at = job_input.expected_attempted_at)
+        RETURNING river_job.*
       ),
-      metadata_updated AS (
-        UPDATE ${jobTable} AS river_job
-        SET metadata = river_job.metadata || job_input.metadata_updates
+      not_updated AS MATERIALIZED (
+        SELECT id
         FROM job_input
-        WHERE river_job.id = job_input.id
-          AND river_job.state <> 'running'
-          AND river_job.attempt = job_input.expected_attempt
-          AND river_job.attempted_by[
-            array_length(river_job.attempted_by, 1)
-          ] = job_input.attempted_by
-          AND job_input.metadata_updates <> '{}'::jsonb
-          AND NOT EXISTS (
-            SELECT 1 FROM updated WHERE updated.id = river_job.id
-          )
-        RETURNING river_job.*, job_input.input_order
+        WHERE id NOT IN (SELECT id FROM updated)
       )
       `,
       text: `
-      SELECT updated.*, true AS transition_applied
+      SELECT *
+      FROM (
+        SELECT river_job.*
+        FROM ${jobTable} AS river_job
+        JOIN not_updated ON river_job.id = not_updated.id
+        FOR NO KEY UPDATE OF river_job
+      ) AS unchanged_job
+      UNION ALL
+      SELECT *
       FROM updated
-      UNION ALL
-      SELECT metadata_updated.*, false AS transition_applied
-      FROM metadata_updated
-      UNION ALL
-      SELECT river_job.*, job_input.input_order, false AS transition_applied
-      FROM job_input
-      JOIN ${jobTable} AS river_job ON river_job.id = job_input.id
-      WHERE NOT EXISTS (SELECT 1 FROM updated WHERE updated.id = river_job.id)
-        AND NOT EXISTS (
-          SELECT 1
-          FROM metadata_updated
-          WHERE metadata_updated.id = river_job.id
-        )
-      ORDER BY input_order
+      ORDER BY id
       `,
     },
     [
       commands.map(({ id }) => id.toString(10)),
-      commands.map(({ attempt }) => attempt),
-      commands.map(({ attemptedBy }) => attemptedBy),
-      commands.map(completionState),
+      nextAttempts.map((attempt) => attempt !== null),
+      nextAttempts,
+      commands.map(({ error }) => error !== null),
       commands.map(({ attempt, error }) =>
         error === null
           ? null
           : JSON.stringify(encodeDriverAttemptError(attempt, error))
       ),
+      commands.map(() => true),
+      commands.map(({ attempt }) => attempt),
+      commands.map(({ attemptedAt }) => (attemptedAt ?? null) !== null),
+      commands.map(({ attemptedAt }) => instantParameter(attemptedAt)),
+      commands.map(({ finalizedAt }) => finalizedAt !== null),
       commands.map(({ finalizedAt }) => instantParameter(finalizedAt)),
-      commands.map(({ metadata, output, outputSet }) =>
-        JSON.stringify({ ...metadata, ...(outputSet ? { output } : {}) })
-      ),
+      metadataUpdates.map((updates) => updates !== null),
+      metadataUpdates,
+      commands.map(({ scheduledAt }) => scheduledAt !== null),
       commands.map(({ scheduledAt }) => instantParameter(scheduledAt)),
-      commands.map(completionRefundsAttempt),
+      commands.map(completionState),
     ],
     options,
     COMPLETE_MANY_STATEMENT
@@ -528,7 +542,6 @@ export async function jobCompleteMany(
       // fields empty, so it can't fail the rest of the batch.
       job: row === undefined ? null : toJobRowPartial(row).job,
       key: jobCompletionKey(command),
-      status: row?.transition_applied === true ? "applied" : "stale",
     };
   });
 }
@@ -627,6 +640,8 @@ export async function jobUpdate(
         ELSE metadata
       END
       WHERE id = $1::bigint
+        AND ($6::smallint IS NULL OR attempt = $6::smallint)
+        AND ($7::timestamptz IS NULL OR attempted_at = $7::timestamptz)
       RETURNING *
     `,
     [
@@ -635,6 +650,8 @@ export async function jobUpdate(
       JSON.stringify(params.metadata ?? {}),
       params.output !== undefined,
       params.output === undefined ? null : JSON.stringify(params.output),
+      params.expectedAttempt?.attempt ?? null,
+      instantParameter(params.expectedAttempt?.attemptedAt),
     ],
     options
   );
@@ -929,8 +946,20 @@ export async function jobLoadClaimed(
  * parameters: snoozes and interruptions do, errors never do, including an
  * error retried immediately through the near-future `available` path.
  */
-function completionRefundsAttempt(command: JobCompletionCommand): boolean {
-  return command.kind === "interrupt" || command.kind === "snooze";
+/** The encoded metadata and output to merge into the job, or null for none. */
+function completionMetadata(command: JobCompletionCommand): string | null {
+  const updates = {
+    ...command.metadata,
+    ...(command.outputSet ? { output: command.output } : {}),
+  };
+  return Object.keys(updates).length === 0 ? null : JSON.stringify(updates);
+}
+
+/** The attempt number to set: a snooze or interruption gives its own back. */
+function completionNextAttempt(command: JobCompletionCommand): number | null {
+  return command.kind === "interrupt" || command.kind === "snooze"
+    ? command.attempt - 1
+    : null;
 }
 
 function completionState(command: JobCompletionCommand): JobState {

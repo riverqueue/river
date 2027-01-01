@@ -182,12 +182,13 @@ module River::Driver
         predicate += " AND #{runtime_job_state_column} = #{runtime_quote(expected_job.state)}"
       end
 
-      runtime_query_jobs(<<~SQL).first
-        UPDATE river_job
-        SET metadata = #{runtime_merge_metadata(metadata)}
-        WHERE #{predicate}
-        RETURNING #{runtime_job_columns}
-      SQL
+      runtime_merge_metadata_where(predicate, metadata)
+    end
+
+    # Merges metadata only while the job is still on the given row's attempt,
+    # but in any state. Otherwise the job is left alone, and nil is returned.
+    def job_metadata_merge_for_attempt(row, metadata)
+      runtime_merge_metadata_where("id = #{Integer(row.id)} AND #{runtime_job_attempt_predicate(row)}", metadata)
     end
 
     # The job `River::Testing.drain` should perform next. The database decides
@@ -752,6 +753,15 @@ module River::Driver
         SQL
         "CASE WHEN json_valid(metadata, 10) THEN #{merged} ELSE metadata END"
       end
+    end
+
+    private def runtime_merge_metadata_where(predicate, metadata)
+      runtime_query_jobs(<<~SQL).first
+        UPDATE river_job
+        SET metadata = #{runtime_merge_metadata(metadata)}
+        WHERE #{predicate}
+        RETURNING #{runtime_job_columns}
+      SQL
     end
 
     private def runtime_metadata_equals(key, value)

@@ -412,7 +412,7 @@ export class AttemptRunner {
     try {
       await this.#context.emit({
         at: rawContext.execution.startedAt,
-        job: transformedRow,
+        job: rawContext.job,
         kind: "job_started",
       });
 
@@ -540,7 +540,10 @@ export class AttemptRunner {
         attemptedBy: this.#context.clientId,
         startedAt: this.#context.now(),
       },
-      job: row,
+      // A copy, because the original identifies the attempt when its progress
+      // and result are stored. Hooks and the like can change theirs, such as to
+      // refresh it while a later attempt is running.
+      job: { ...row },
       logger: createWorkLogger(this.#workLogger, {
         attempt: row.attempt,
         jobId: row.id.toString(10),
@@ -849,7 +852,7 @@ export class AttemptRunner {
       (timeoutMs, thresholdMs) => {
         this.#stuckJobs += 1;
         void this.#reportStuck(
-          row,
+          rawContext.job,
           timeoutMs,
           thresholdMs,
           releaseCapacity

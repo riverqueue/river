@@ -848,11 +848,17 @@ RETURNING
     unique_key,
     unique_states;
 
+-- Notes on JobUpdate:
+--
+-- `expected_attempt` and `expected_attempted_at` optionally identify the attempt
+-- that a job must still be on to be updated.
 -- name: JobUpdate :one
 UPDATE /* TEMPLATE: schema */river_job
 SET
     metadata = CASE WHEN cast(@metadata_do_merge AS boolean) THEN /* TEMPLATE_BEGIN: metadata_merge_clause */ metadata /* TEMPLATE_END */ ELSE metadata END
 WHERE id = @id
+    AND (NOT cast(@expected_attempt_do_check AS boolean) OR attempt = @expected_attempt)
+    AND (NOT cast(@expected_attempted_at_do_check AS boolean) OR attempted_at = cast(@expected_attempted_at AS text))
 RETURNING *;
 
 -- A generalized update for any property on a job. This brings in a large number

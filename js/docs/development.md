@@ -194,6 +194,11 @@ to benchmark against a disposable database:
     node cli/dist/bin.js bench \
       --database-url "postgres://localhost/river_bench" --yes --duration 30s
 
+## Differences from Go
+
+[Intentional differences](../DIFFERENCES.md) records where the SQL or behavior
+differs from River for Go, and why.
+
 ## Continuous integration
 
 River's `.github/workflows/js.yaml` runs on pull requests and pushes to

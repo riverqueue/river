@@ -336,7 +336,10 @@ module River
           raise JobCancelError if @driver.job_get_cancelled_ids([row.id]).include?(row.id)
 
           if invoke_plugins(:job_finalize, job, JOB_STATE_COMPLETED).include?(:delete)
-            raise JobCancelError if @driver.job_delete_if_running(row.id, expected_job: row) == :cancelled
+            case @driver.job_delete_if_running(row.id, expected_job: row)
+            when :cancelled then raise JobCancelError
+            when false then merge_late_metadata(row, job.metadata_updates)
+            end
 
             return [:deleted, nil]
           end
@@ -346,7 +349,8 @@ module River
         completed = @driver.job_complete(id: row.id, expected_job: row, finalized_at: completed_at, metadata: job.metadata_updates, now: completed_at)
         case completed
         when :cancelled then raise JobCancelError
-        else publish(EVENT_JOB_COMPLETED, completed, timing) if completed
+        when nil then merge_late_metadata(row, job.metadata_updates)
+        else publish(EVENT_JOB_COMPLETED, completed, timing)
         end
 
         [:completed, nil]
@@ -405,7 +409,7 @@ module River
         state: state
       )
       event = cancelled ? EVENT_JOB_CANCELLED : EVENT_JOB_FAILED
-      publish(event, updated, timing) if updated
+      updated ? publish(event, updated, timing) : merge_late_metadata(row, job.metadata_updates)
 
       case updated&.state || state
       when JOB_STATE_CANCELLED then :cancelled
@@ -423,7 +427,7 @@ module River
         scheduled_at: Time.now.utc,
         state: JOB_STATE_AVAILABLE
       )
-      publish(EVENT_JOB_INTERRUPTED, interrupted, timing) if interrupted
+      interrupted ? publish(EVENT_JOB_INTERRUPTED, interrupted, timing) : merge_late_metadata(row, job.metadata_updates)
 
       (interrupted&.state == JOB_STATE_CANCELLED) ? :cancelled : :interrupted
     end
@@ -440,7 +444,7 @@ module River
         scheduled_at: scheduled_at,
         state: state
       )
-      publish(EVENT_JOB_SNOOZED, updated, timing) if updated
+      updated ? publish(EVENT_JOB_SNOOZED, updated, timing) : merge_late_metadata(row, metadata)
       (updated&.state == JOB_STATE_CANCELLED) ? :cancelled : :snoozed
     end
 
@@ -457,11 +461,16 @@ module River
       end
 
       # A retry can replace a committed attempt before its worker or middleware
-      # returns. Only a still-running original attempt may have rolled back and
-      # need normal finalization; never finalize or publish a replacement.
+      # returns; never finalize or publish a replacement.
       return true unless completed.attempt == row.attempt && completed.attempted_at == row.attempted_at
+      # A job that's still running needs normal finalization, because its
+      # completion rolled back. Check this first: Active Record can take the
+      # snapshot before an unjoinable outer transaction rolls back.
       return false if completed.state == JOB_STATE_RUNNING
-      return true unless completed.state == JOB_STATE_COMPLETED
+      # Without a snapshot, the completion failed because the job had already
+      # stopped running, such as by being rescued. Normal finalization then stores
+      # only metadata. With one, the completion committed and the job was retried.
+      return !job.__completion_snapshot.nil? unless completed.state == JOB_STATE_COMPLETED
 
       # Work middleware (including persisted logging) can add metadata after the
       # worker commits. Save it without changing the committed state or timestamp.
@@ -595,6 +604,13 @@ module River
       @config.logger.error("River maintenance stopped: #{error.full_message}")
       wait(5, condition: @maintenance_condition)
       retry unless stopping?
+    end
+
+    # The job stopped running before its attempt finished, such as by being
+    # rescued, so its state is already decided. Metadata recorded by the attempt
+    # is still stored, unless a later attempt has replaced it.
+    private def merge_late_metadata(row, metadata)
+      @driver.job_metadata_merge_for_attempt(row, metadata) unless metadata.empty?
     end
 
     private def monotonic_now

@@ -205,8 +205,9 @@ pub enum Error {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 
-    /// A worker tried to complete its job in a transaction, but the job is
-    /// already running another attempt, such as after a rescue.
+    /// A worker tried to complete its job or store a resumable step in a
+    /// transaction, but the job is already on another attempt, such as after a
+    /// rescue.
     #[error("job attempt is no longer current")]
     JobAttemptNotCurrent,
 

@@ -79,7 +79,10 @@ progress immediately, and atomically with the step's own writes, call
 transaction. Once that write succeeds, the transaction owns the checkpoint:
 River does not replay it in the attempt's deferred metadata. If the transaction
 rolls back, earlier progress that was not already persisted may run again.
-A failed checkpoint write leaves the previous deferred progress intact.
+A failed checkpoint write leaves the previous deferred progress intact. The
+checkpoint rejects with a `LifecycleError` when a later attempt of the job has
+already started, so an attempt that kept running after it was rescued can't
+overwrite the later one's progress.
 
 Open and commit the transaction inside the step callback, and let transaction
 and commit errors reject the callback. Resolving the callback marks the step
