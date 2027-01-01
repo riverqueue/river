@@ -36,6 +36,7 @@ RSpec.describe River::Driver::ActiveRecord do
       let(:client) { River::Client.new(driver) }
 
       it_behaves_like "driver shared examples"
+      it_behaves_like "#{name} rejected values"
       it_behaves_like "historical attempt error decoding"
       it_behaves_like "SQLite corrupt job isolation" if config[:adapter] == :sqlite
 

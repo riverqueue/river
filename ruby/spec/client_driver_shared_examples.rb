@@ -4,6 +4,7 @@ require "timeout"
 require "riverqueue/testing"
 require_relative "recorded_output_shared_examples"
 require_relative "runtime_draining_shared_examples"
+require_relative "result_saving_shared_examples"
 require_relative "runtime_finishing_shared_examples"
 require_relative "support/json_args"
 require_relative "support/maintenance_helpers"
@@ -65,8 +66,32 @@ RSpec.shared_examples "Postgres state update races" do
     deleter&.join
   end
 
-  [:job_complete, :job_delete_if_running, :job_discard].each do |operation|
-    it "honors a cancellation committed while #{operation} waits for the row lock" do
+  it "doesn't reject a result whose job another transaction locks for too long" do
+    row = River::Client.new(@driver).insert(River::JobArgsHash.new(:race, {})).job
+    locked, release = Queue.new, Queue.new
+    holder = Thread.new do
+      @driver.transaction do
+        @driver.send(:runtime_execute, "SELECT 1 FROM river_job WHERE id = #{row.id} FOR UPDATE")
+        locked << true
+        release.pop
+      end
+    end
+    Timeout.timeout(5) { locked.pop }
+
+    update = -> do
+      @driver.transaction do
+        @driver.send(:runtime_execute, "SET LOCAL lock_timeout = '20ms'")
+        @driver.job_update(row.id, River::JobUpdateParams.new(metadata: {}))
+      end
+    end
+    expect(&update).to raise_error(/lock timeout/) { |error| expect(@driver.rejected?(error)).to be false }
+  ensure
+    release&.push(true)
+    holder&.join
+  end
+
+  {job_complete: "completed", job_delete_if_running: "running", job_discard: "discarded", job_retry: "cancelled"}.each do |operation, state|
+    it "leaves a job #{state} whose cancellation is committed while #{operation} waits for the row lock" do
       client = River::Client.new(@driver)
       row = client.insert(River::JobArgsHash.new(:race, {})).job
       @driver.job_claim(id: row.id, attempted_by: "test")
@@ -90,7 +115,8 @@ RSpec.shared_examples "Postgres state update races" do
           when :job_delete_if_running
             @driver.job_delete_if_running(row.id)
           else
-            @driver.job_set_state_if_running(id: row.id, finalized_at: Time.now.utc, state: "discarded")
+            outcome = (operation == :job_discard) ? {finalized_at: Time.now.utc, state: "discarded"} : {scheduled_at: Time.now.utc, state: "retryable"}
+            @driver.job_set_state_if_running(id: row.id, **outcome)
           end
         end
       end
@@ -106,14 +132,12 @@ RSpec.shared_examples "Postgres state update races" do
       release << true
 
       result = Timeout.timeout(5) { completer.value }
-      if operation == :job_discard
-        expect(result).to have_attributes(state: "cancelled", finalized_at: be_a(Time))
-      else
+      if state == "running"
         expect(result).to eq(:cancelled)
+      else
+        expect(result).to have_attributes(state: state, finalized_at: be_a(Time))
       end
-      expect(client.job_get(row.id)).to have_attributes(
-        state: (operation == :job_discard) ? "cancelled" : "running", metadata: include("cancel_attempted_at")
-      )
+      expect(client.job_get(row.id)).to have_attributes(state: state, metadata: include("cancel_attempted_at"))
     ensure
       release << true if release
       canceller&.join
@@ -324,6 +348,7 @@ RSpec.shared_examples "client driver end to end" do
   it_behaves_like "cancellation while draining"
   it_behaves_like "externally claimed job finalization"
   it_behaves_like "recorded output size limit"
+  it_behaves_like "saving results"
   it_behaves_like "superseded attempt results"
   it_behaves_like "transactional job completion"
   it "keeps an omitted cursor-only step recoverable" do

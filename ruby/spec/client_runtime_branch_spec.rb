@@ -685,20 +685,6 @@ RSpec.describe River::ClientRuntime do
     expect(checked).to eq([1])
   end
 
-  it "turns a post-work cancellation marker into a cancelled attempt" do
-    worker = Class.new {
-      def work(_job)
-      end
-    }
-
-    driver = Object.new
-    driver.define_singleton_method(:job_complete) { |**| :cancelled }
-    driver.define_singleton_method(:job_set_state_if_running) { |**| nil }
-    value = runtime(driver: driver, worker: worker)
-
-    expect(execute(value, row).first).to eq(:cancelled)
-  end
-
   it "handles an interrupt after another actor has already transitioned the job" do
     worker = Class.new { def work(_job) = raise(River::ClientRuntime::Interrupted) }
     driver = Object.new

@@ -166,7 +166,8 @@ module River
 
       @resumable_state.step_name = name
       begin
-        value = (cursor && @resumable_state.cursors.key?(name)) ? @resumable_state.cursors[name] : default
+        # Copy the cursor so that changing it in place doesn't change the saved one.
+        value = (cursor && @resumable_state.cursors.key?(name)) ? JSON.parse(JSON.generate(@resumable_state.cursors[name])) : default
         @resumable_state.pending_cursor_steps.delete(name) if cursor
         result = cursor ? yield(value) : yield
         @resumable_state.completed_step = name

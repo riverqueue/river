@@ -84,9 +84,9 @@ RSpec.shared_examples "externally claimed job finalization" do
       inserted = client.insert(River::JobArgsHash.new(:external, {}), scheduled_at: scheduled_at).job
       claimed = @driver.job_claim(id: inserted.id, attempted_by: "external", now: attempted_at)
       events = client.subscribe(:job_completed, :job_failed, :job_cancelled)
-      client.job_cancel(inserted.id) if outcome == :cancelled
+      errors = {cancelled: River.job_cancel("external work cancelled"), failed: RuntimeError.new("external work failed")}
 
-      client.__finish_claimed_job(claimed, (outcome == :failed) ? RuntimeError.new("external work failed") : nil)
+      client.__finish_claimed_job(claimed, errors[outcome])
 
       event = events.pop(true)
       expect(event.kind).to eq(:"job_#{outcome}")
