@@ -102,7 +102,7 @@ macro_rules! maintenance_retention {
 }
 
 macro_rules! maintenance_duration {
-    ($getter:ident, $setter:ident, $what:literal, $default:literal) => {
+    ($getter:ident, $setter:ident, $what:literal, $default:literal $(, $note:literal)?) => {
         #[doc = concat!("Returns ", $what, ".")]
         #[must_use]
         pub const fn $getter(&self) -> Duration {
@@ -110,6 +110,10 @@ macro_rules! maintenance_duration {
         }
 
         #[doc = concat!("Sets ", $what, ". Defaults to ", $default, ".")]
+        $(
+            #[doc = ""]
+            #[doc = $note]
+        )?
         #[must_use]
         pub const fn $setter(mut self, value: Duration) -> Self {
             self.$getter = value;
@@ -186,7 +190,11 @@ impl MaintenanceConfig {
         queue_retention,
         with_queue_retention,
         "how long a queue record no client has touched is kept before the queue cleaner deletes it",
-        "24 hours"
+        "24 hours",
+        "Use the same value for all clients of a database. Each refreshes its queues' records often \
+         enough for its own value, but the leader deletes records after the leader's. If that's less \
+         than 30 minutes and shorter than another client's, a queue in use can lose its record, and \
+         with it its metadata and whether it's paused."
     );
     maintenance_duration!(
         queue_cleaner_interval,

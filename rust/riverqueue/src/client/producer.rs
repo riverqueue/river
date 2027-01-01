@@ -545,13 +545,19 @@ impl Attempts {
     }
 }
 
+/// How often to refresh a queue's record so that it's never close to being
+/// cleaned up after `retention`, which would lose its metadata and pause.
+fn queue_heartbeat_interval(retention: Duration) -> Duration {
+    (retention / 3).clamp(Duration::from_millis(1), QUEUE_HEARTBEAT_INTERVAL)
+}
+
 /// Keeps a producer's queue record and extension session current until
 /// `stop`, which the producer cancels only after its last attempt exits, so
 /// reports continue while it drains.
 ///
 /// Like Go's producer, the two reports run independently, so a slow one
 /// never delays the other: the queue record is refreshed after up to a
-/// second of jitter and then every [`QUEUE_HEARTBEAT_INTERVAL`], and the
+/// second of jitter and then every [`queue_heartbeat_interval`], and the
 /// session reports after its own jitter and then every producer report
 /// interval. Each report runs one at a time and is dropped after
 /// [`PRODUCER_REPORT_TIMEOUT`].
@@ -563,9 +569,10 @@ async fn run_reports(
 ) {
     let jitter = || crate::maintenance::random_duration(Duration::ZERO, Duration::from_secs(1));
     let heartbeat = async {
+        let interval = queue_heartbeat_interval(inner.maintenance.queue_retention);
         let mut ticks = tokio::time::interval_at(
-            tokio::time::Instant::now() + jitter() + QUEUE_HEARTBEAT_INTERVAL,
-            QUEUE_HEARTBEAT_INTERVAL,
+            tokio::time::Instant::now() + jitter().min(interval) + interval,
+            interval,
         );
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -811,7 +818,14 @@ pub(super) async fn run_queue(
                     notification_queue == "*" || notification_queue == queue,
                 ),
                 Err(broadcast::error::RecvError::Closed) => (false, false),
-                Err(broadcast::error::RecvError::Lagged(_)) => (true, true),
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    warn!(
+                        queue = %queue,
+                        skipped = count,
+                        "River producer dropped notifications; fetching and reloading its queue"
+                    );
+                    (true, true)
+                }
             },
             // Wait out the cooldown here, like River Go, so that a queue
             // paused in the meantime isn't fetched from.

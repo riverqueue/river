@@ -18,12 +18,14 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ### Changed
 
+- Clients now refresh the row of each of their queues in `river_queue` every 10 minutes instead of every 30 seconds, like River for Go, or more often if `with_queue_retention` is less than 30 minutes. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - Fetching jobs no longer checks in the database whether the queue is paused. Like River for Go, producers remember it, and learn of a pause or resume from its notification or by polling. A queue that's paused may therefore still start a few jobs at first. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - `Client::insert_many` and `Client::insert_batch` now insert all of their jobs with one statement instead of one for each job, like River for Go. Large batches are inserted faster, especially when the database isn't nearby. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Renamed `PostgresReindexConfig` to `ReindexConfig` and `PostgresReindexSchedule` to `ReindexSchedule`, as they're now used for SQLite too. The former names still work, but are deprecated. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 
 ### Fixed
 
+- Fixed a job's timeout still applying after its worker and work-end hooks returned, while the rest of its middleware ran. Slow middleware could have its context cancelled, or the attempt aborted and recorded as failed, even though the job had succeeded in time. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - Fixed retrying a job on Postgres doing nothing if the job finished while the retry waited for it. The job is now retried. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Fixed listing and bulk deleting jobs on Postgres reading much of `river_job` even when filtering by a few IDs, which got slower as the table grew. Queries now contain only the filters in use, so that Postgres can use an index once it reuses a query's plan. SQLite can now use an index to list finalized jobs of one state in order of `finalized_at`. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Fixed listing or bulk deleting more than about 32,000 jobs by ID on SQLite failing with "too many SQL variables". Bulk deletes now use one statement instead of one for each job. [PR #1658](https://github.com/riverqueue/river/pull/1658).

@@ -26,7 +26,7 @@ mod reindexer;
 mod rescuer;
 mod scheduler;
 #[cfg(all(test, feature = "postgres", river_postgres_tests))]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(feature = "postgres")]
 pub(crate) use cleaner::postgres_delete_finalized_jobs;

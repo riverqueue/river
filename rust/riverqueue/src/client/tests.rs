@@ -16,9 +16,9 @@ use super::*;
 use crate::storage::AttemptIdentity;
 use crate::{AttemptError, JobCancelError, JobEventKind, JobRow, JobState, WorkError, WorkResult};
 #[cfg(feature = "sqlite")]
-use crate::{InsertOpts, InsertParams, WorkContext, WorkOutcome};
-#[cfg(feature = "sqlite")]
-use crate::{Job, JobArgs};
+use crate::{InsertOpts, InsertParams};
+#[cfg(any(feature = "sqlite", all(feature = "postgres", river_postgres_tests)))]
+use crate::{Job, JobArgs, WorkContext, WorkOutcome};
 
 #[test]
 fn completion_events_follow_persisted_state() {
@@ -927,4 +927,213 @@ async fn reindexer_timeout_is_positive_or_disabled() {
     build(disabled).unwrap();
     let error = build(ReindexConfig::default().with_timeout(Duration::ZERO)).unwrap_err();
     assert!(matches!(error, Error::Configuration(_)), "{error}");
+}
+
+/// Collects the messages of warnings logged on the current thread.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    fn contain(&self, text: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|message| message.contains(text))
+    }
+
+    fn subscribe(&self) -> tracing::subscriber::DefaultGuard {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct Message(String);
+
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.lock().unwrap().push(message.0);
+        }
+    }
+}
+
+#[test]
+fn dropped_cancellations_are_logged() {
+    let warnings = Warnings::default();
+    let _subscriber = warnings.subscribe();
+    let pending_cancellations = Mutex::new(HashMap::new());
+    let signal = |job_id| {
+        signal_running_attempt(
+            &Mutex::new(HashMap::new()),
+            &pending_cancellations,
+            &AtomicU64::new(1),
+            job_id,
+        );
+    };
+
+    let limit = i64::try_from(PENDING_CANCELLATION_LIMIT).unwrap();
+    (0..limit).for_each(signal);
+    assert!(!warnings.contain("dropped a job cancellation"));
+    signal(limit);
+    assert!(warnings.contain("dropped a job cancellation"));
+    assert_eq!(
+        pending_cancellations.lock().unwrap().len(),
+        PENDING_CANCELLATION_LIMIT
+    );
+}
+
+// Current-thread runtime: the subscriber set for this thread sees every task
+// the client spawns, and they can't read notifications during the burst.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn producers_log_dropped_notifications() {
+    #[derive(Deserialize, serde::Serialize)]
+    struct LaggedArgs {}
+
+    impl JobArgs for LaggedArgs {
+        const KIND: &'static str = "lagged";
+    }
+
+    let warnings = Warnings::default();
+    let _subscriber = warnings.subscribe();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    riverqueue_migrate::SqliteMigrator::new(pool.clone())
+        .migrate_up()
+        .await
+        .unwrap();
+    let mut workers = Workers::new();
+    workers
+        .add_fn(|_context: WorkContext, _job: Job<LaggedArgs>| async {
+            Ok::<_, std::convert::Infallible>(WorkOutcome::Complete)
+        })
+        .unwrap();
+    let client = Client::builder(pool)
+        .without_leader_election()
+        .workers(workers)
+        .queue("default", QueueConfig::new(1))
+        .build()
+        .unwrap();
+    let mut run = client.start().unwrap();
+    run.wait_ready().await.unwrap();
+
+    for _ in 0..4_096 {
+        let _ = client
+            .inner
+            .queue_notifications
+            .send(RuntimeNotification::Insert("other".to_owned()));
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !warnings.contain("producer dropped notifications") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the producer logs that it fell behind");
+    run.stop().await.unwrap();
+}
+
+/// Another client can pause a queue after its producer has loaded it but before
+/// its client has started to listen, so nothing notifies the producer. It learns
+/// of the pause before it fetches any more jobs.
+#[cfg(any(feature = "sqlite", all(feature = "postgres", river_postgres_tests)))]
+async fn notices_pause_before_listening(builder: impl Fn() -> ClientBuilder) {
+    #[derive(Deserialize, serde::Serialize)]
+    struct PausedArgs {}
+
+    impl JobArgs for PausedArgs {
+        const KIND: &'static str = "paused";
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let worker_started = Arc::clone(&started);
+    let mut workers = Workers::new();
+    workers
+        .add_fn(move |context: WorkContext, _job: Job<PausedArgs>| {
+            worker_started.notify_one();
+            async move {
+                context.cancellation_token().cancelled().await;
+                Ok::<_, std::convert::Infallible>(WorkOutcome::Complete)
+            }
+        })
+        .unwrap();
+    // The producer has a free worker, but only fetches when it's woken.
+    let client = builder()
+        .without_leader_election()
+        .workers(workers)
+        .queue(
+            "default",
+            QueueConfig::new(2).with_fetch_poll_interval(Duration::from_mins(1)),
+        )
+        .build()
+        .unwrap();
+    // The listener starts again after a second.
+    client
+        .inner
+        .notifier_start_panics
+        .store(1, Ordering::Release);
+    let mut events = client.subscribe(&[EventKind::QueuePaused]).unwrap();
+    let other = builder().build().unwrap();
+    other.insert(PausedArgs {}).await.unwrap();
+    let mut run = client.start().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The producer's first fetch is over.
+        started.notified().await;
+        other.queues().pause("default").await.unwrap();
+        let id = other.insert(PausedArgs {}).await.unwrap().job.row.id;
+        run.wait_ready().await.unwrap();
+        events.recv().await.unwrap();
+        let job = other.jobs().get(id).await.unwrap();
+        assert_eq!(job.state, JobState::Available);
+    })
+    .await
+    .expect("the producer pauses");
+    run.stop_and_cancel().await.unwrap();
+}
+
+#[cfg(all(feature = "postgres", river_postgres_tests))]
+#[tokio::test]
+async fn postgres_notices_pause_before_listening() {
+    let database = crate::maintenance::tests::TestDatabase::new("pause_before_listening").await;
+    notices_pause_before_listening(|| {
+        Client::builder(
+            crate::database::PostgresDatabase::new(database.pool.clone())
+                .with_schema(database.schema.clone()),
+        )
+    })
+    .await;
+    database.cleanup().await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_notices_pause_before_listening() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    riverqueue_migrate::SqliteMigrator::new(pool.clone())
+        .migrate_up()
+        .await
+        .unwrap();
+    notices_pause_before_listening(|| Client::builder(pool.clone())).await;
 }

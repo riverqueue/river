@@ -93,7 +93,10 @@ const PENDING_CANCELLATION_RETENTION: Duration = Duration::from_mins(1);
 // Concurrent `SKIP LOCKED` claims safely divide the available worker slots.
 const PARALLEL_FETCH_MINIMUM: usize = 1_000;
 const QUEUE_CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const QUEUE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// How often a producer refreshes its queue's row, like Go's
+/// `queueReportIntervalDefault`. It's more often if the client's queue retention
+/// is short, so that the row isn't cleaned up in between.
+const QUEUE_HEARTBEAT_INTERVAL: Duration = Duration::from_mins(10);
 /// How often producers report to an extension's session, like Go's
 /// `ProducerReportInterval` default.
 const PRODUCER_REPORT_INTERVAL_DEFAULT: Duration = Duration::from_secs(30);

@@ -212,6 +212,9 @@ async fn run_worker(
     let worker_context = context.clone();
     let worker_inner = Arc::clone(inner);
     let (timeout_sender, timeout_receiver) = oneshot::channel();
+    // Cancelled once the worker and work-end hooks are done.
+    let work_ended = CancellationToken::new();
+    let work_guard = work_ended.clone().drop_guard();
     // The worker runs in its own task so a panic or an abort can't take the
     // executor with it. It stays inside this job's span.
     let mut worker_task = AbortOnDrop(tokio::spawn(
@@ -224,6 +227,7 @@ async fn run_worker(
             let hooks_inner = Arc::clone(&worker_inner);
             let endpoint: WorkEndpoint<'_> = Box::new(move |mut job: JobRow| {
                 Box::pin(async move {
+                    let _work_guard = work_guard;
                     for hook in &hooks_inner.hooks {
                         hook.work_begin(&hooks_context, &mut job)
                             .await
@@ -256,7 +260,8 @@ async fn run_worker(
 
     // The worker reports its timeout after decoding the job's arguments,
     // following any hooks and middleware, so the timeout covers the work
-    // itself as in River Go.
+    // itself as in River Go. It also ends with the work, so that it can't cancel
+    // a job that succeeded while middleware is still finishing.
     let timeout_elapsed = async {
         let timeout = match timeout_receiver.await {
             Ok(WorkerTimeout::After(timeout)) => Some(timeout),
@@ -264,12 +269,15 @@ async fn run_worker(
             // Disabled, or the attempt ended before work started.
             Ok(WorkerTimeout::Disabled) | Err(_) => None,
         };
-        match timeout {
-            Some(timeout) => {
-                tokio::time::sleep(timeout).await;
-                timeout
-            }
-            None => std::future::pending().await,
+        let Some(timeout) = timeout else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            // Checked first, as the timeout can have elapsed too by the time
+            // this is polled.
+            biased;
+            () = work_ended.cancelled() => std::future::pending().await,
+            () = tokio::time::sleep(timeout) => timeout,
         }
     };
     tokio::select! {

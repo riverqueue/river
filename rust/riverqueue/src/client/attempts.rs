@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::client::{ClientInner, PENDING_CANCELLATION_LIMIT, PENDING_CANCELLATION_RETENTION};
 
@@ -83,6 +84,11 @@ pub(super) fn signal_running_attempt(
             .map(|(job_id, _)| *job_id)
     {
         pending.remove(&oldest_job_id);
+        warn!(
+            job_id = oldest_job_id,
+            "River dropped a job cancellation because too many arrived during a fetch; \
+             it will be found by polling"
+        );
     }
     pending.insert(job_id, now);
 }
