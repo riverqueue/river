@@ -26,6 +26,7 @@ import {
   testSqliteDriver,
   testSqliteMemory,
 } from "./driver.js";
+import { claimJobs, loadClaimedJobs } from "./operations.js";
 import { transaction } from "./scope.js";
 import type {
   SqliteDriverOptions,
@@ -1842,6 +1843,101 @@ describe("SqliteDriver", () => {
         (await driver.queueUpdate("clock", { metadata: {} }))!.updatedAt
       );
     });
+  });
+
+  // SQLite chooses plans using statistics from ANALYZE, so check without them,
+  // with current ones, and with ones from before the table grew.
+  test.each(["current", "no", "outdated"])(
+    "reads a bounded number of jobs to claim and load them with %s statistics",
+    async (statistics) => {
+      const { database } = await setup();
+      // Small groups get distinct due times, and large groups share one.
+      const insertJobs = (
+        count: number,
+        priority: number,
+        state: string,
+        due: string
+      ) => {
+        database
+          .prepare(
+            `WITH RECURSIVE numbers(number) AS (
+               SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?1
+             )
+             INSERT INTO river_job (finalized_at, kind, priority, scheduled_at, state)
+             SELECT iif(?3 = 'completed', datetime('now'), NULL), 'kind', ?2,
+               datetime('now', ?4, '-' || iif(?1 < 100, number, 0) || ' seconds'), ?3
+             FROM numbers`
+          )
+          .run(count, priority, state, due);
+      };
+      if (statistics === "outdated") {
+        insertJobs(5, 1, "completed", "-1 hour");
+        database.exec("ANALYZE");
+      }
+      insertJobs(1000, 1, "completed", "-1 hour");
+      insertJobs(1000, 1, "available", "+1 hour");
+      insertJobs(1000, 2, "available", "-1 hour");
+      if (statistics === "current") database.exec("ANALYZE");
+
+      const prepare = vi.spyOn(database, "prepare");
+      onTestFinished(() => prepare.mockRestore());
+      const plan = () => {
+        const sql = prepare.mock.lastCall![0];
+        return database
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all()
+          .map(({ detail, parent }) => ({ detail: String(detail), parent }))
+          .filter(
+            ({ detail, parent }) =>
+              detail.includes("river_job") ||
+              // Trimming one job's attempted_by sorts too, in a subquery.
+              (parent === 0 && detail.includes("TEMP B-TREE"))
+          )
+          .map(({ detail }) => detail);
+      };
+
+      for (const kinds of [[], ["kind"]]) {
+        const { jobs } = claimJobs(database, {
+          attemptedBy: "worker",
+          kinds,
+          queues: [{ limit: 10, name: "default" }],
+        });
+        expect(jobs.map(({ priority }) => priority)).toEqual(
+          Array<number>(10).fill(2)
+        );
+        expect(plan()).toEqual([
+          "SEARCH river_job USING INDEX river_job_prioritized_fetching_index (state=? AND queue=? AND priority=? AND scheduled_at<?)",
+        ]);
+
+        if (kinds.length > 0) continue;
+        const ids = jobs.map(({ id }) => id);
+        expect(loadClaimedJobs(database, ids).jobs.map(({ id }) => id)).toEqual(
+          ids
+        );
+        expect(plan()).toEqual([
+          "SEARCH river_job USING INTEGER PRIMARY KEY (rowid=?)",
+        ]);
+      }
+    }
+  );
+
+  test("claims nothing from a paused queue", async () => {
+    const { driver } = await setup();
+    await driver.jobInsert({ args: {}, kind: "paused" });
+    await driver.queueUpsert("default", {});
+    const claim = async () =>
+      (
+        await driver.jobClaim({
+          attemptedBy: "worker",
+          kinds: [],
+          queues: [{ limit: 10, name: "default" }],
+        })
+      ).jobs.length;
+
+    await driver.queuePause("default");
+    expect(await claim()).toBe(0);
+    await driver.queueResume("default");
+    expect(await claim()).toBe(1);
   });
 
   test("cleans expired queues whose metadata can't be decoded alongside others", async () => {

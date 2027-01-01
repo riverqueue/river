@@ -679,38 +679,44 @@ pub(crate) async fn claim(
         return Ok(Vec::new());
     }
 
+    let mut query = claim_query(params)?;
+    let rows = query.build().fetch_all(&mut *connection).await?;
+    Ok(rows.iter().map(decode_job_row).collect())
+}
+
+fn claim_query(params: &ClaimJobs<'_>) -> Result<QueryBuilder<Sqlite>, BackendError> {
+    // This never inserts a job. It selects jobs along with their new values, and
+    // because every ID already exists, `ON CONFLICT` stores those values in the
+    // existing rows. SQLite always finds a conflicting row by its primary key.
+    // With `UPDATE ... WHERE id IN (...)`, it may instead read the whole table,
+    // depending on its statistics from `ANALYZE`.
+    //
+    // `INDEXED BY` and the list of every priority let SQLite search by
+    // `scheduled_at` within each priority and stop at the limit. Otherwise, it
+    // may read every job that isn't due yet but has a more urgent priority than
+    // the ones that are. A paused queue sets the limit to zero because a
+    // condition in `WHERE` would still be checked against every due job.
+    //
+    // `kind` is only selected because the column requires a value.
     let now = sqlite_time_optional(params.now);
     let mut query = QueryBuilder::<Sqlite>::new(
         r#"
-        UPDATE river_job
-        SET
-            attempt = attempt + 1,
-            attempted_at = "#,
+        INSERT INTO river_job (id, attempt, attempted_at, attempted_by, kind)
+        SELECT river_job.id, river_job.attempt + 1, "#,
     );
     push_now(&mut query, now.as_deref());
-    query.push(", attempted_by = ");
+    query.push(", ");
     push_attempted_by_appended(&mut query, params);
     query.push(
-        r#",
-            state = 'running'
-        WHERE id IN (
-            SELECT river_job.id
-            FROM river_job
-            WHERE queue = "#,
+        r#", river_job.kind
+        FROM river_job INDEXED BY river_job_prioritized_fetching_index
+        WHERE priority IN (1, 2, 3, 4)
+          AND queue = "#,
     );
     query.push_bind(params.queue);
     query.push(" AND scheduled_at <= ");
     push_now(&mut query, now.as_deref());
-    query.push(
-        r#"
-              AND state = 'available'
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM river_queue
-                  WHERE river_queue.name = river_job.queue
-                    AND river_queue.paused_at IS NOT NULL
-              )"#,
-    );
+    query.push(" AND state = 'available'");
     if let Some(kinds) = params.kinds {
         query.push(" AND kind IN (SELECT value FROM json_each(");
         query.push_bind(serde_json::to_string(kinds)?);
@@ -718,14 +724,28 @@ pub(crate) async fn claim(
     }
     query.push(
         r#"
-            ORDER BY priority ASC, scheduled_at ASC, id ASC
-            LIMIT "#,
+        ORDER BY priority ASC, scheduled_at ASC, id ASC
+        LIMIT CASE
+            WHEN EXISTS (
+                SELECT 1
+                FROM river_queue
+                WHERE river_queue.paused_at IS NOT NULL
+                  AND river_queue.name = "#,
     );
+    query.push_bind(params.queue);
+    query.push(") THEN 0 ELSE ");
     query.push_bind(params.limit);
-    query.push(format!(") RETURNING {JOB_COLUMNS}"));
-
-    let rows = query.build().fetch_all(&mut *connection).await?;
-    Ok(rows.iter().map(decode_job_row).collect())
+    query.push(format!(
+        r#" END
+        ON CONFLICT (id) DO UPDATE
+        SET
+            attempt = excluded.attempt,
+            attempted_at = excluded.attempted_at,
+            attempted_by = excluded.attempted_by,
+            state = 'running'
+        RETURNING {JOB_COLUMNS}"#
+    ));
+    Ok(query)
 }
 
 /// Pushes a time, or the database's current time without one.
@@ -2056,6 +2076,8 @@ mod tests {
               WHEN 'scheduled' THEN unique_states & (1 << 7)
               ELSE 0
           END >= 1;
+        CREATE INDEX river_job_prioritized_fetching_index
+        ON river_job (state, queue, priority, scheduled_at, id);
         CREATE TABLE river_queue (
             name text PRIMARY KEY NOT NULL,
             created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -2782,6 +2804,172 @@ mod tests {
         .execute(&mut *connection)
         .await
         .unwrap();
+    }
+
+    async fn insert_numbered_jobs(
+        connection: &mut SqliteConnection,
+        count: i32,
+        priority: i32,
+        state: &str,
+        scheduled_at: &str,
+    ) {
+        sqlx::query(
+            "WITH RECURSIVE numbers(number) AS (
+                 SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?1
+             )
+             INSERT INTO river_job (finalized_at, kind, priority, scheduled_at, state)
+             SELECT iif(?3 = 'completed', datetime('now'), NULL), 'kind', ?2,
+                 datetime('now', ?4, '-' || iif(?5, number, 0) || ' seconds'), ?3
+             FROM numbers",
+        )
+        .bind(count)
+        .bind(priority)
+        .bind(state)
+        .bind(scheduled_at)
+        // Small groups get distinct due times, and large groups share one.
+        .bind(count < 100)
+        .execute(connection)
+        .await
+        .unwrap();
+    }
+
+    // SQLite chooses plans using statistics from `ANALYZE`, so check without
+    // them, with current ones, and with ones from before the table grew.
+    #[tokio::test]
+    async fn claim_reads_a_bounded_number_of_jobs() {
+        for statistics in ["none", "current", "outdated"] {
+            let pool = setup().await;
+            let mut connection = pool.acquire().await.unwrap();
+            if statistics == "outdated" {
+                insert_numbered_jobs(&mut connection, 5, 1, "completed", "-1 hour").await;
+                sqlx::raw_sql("ANALYZE")
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap();
+            }
+            insert_numbered_jobs(&mut connection, 1000, 1, "completed", "-1 hour").await;
+            insert_numbered_jobs(&mut connection, 1000, 1, "available", "+1 hour").await;
+            insert_numbered_jobs(&mut connection, 1000, 2, "available", "-1 hour").await;
+            if statistics == "current" {
+                sqlx::raw_sql("ANALYZE")
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap();
+            }
+
+            let kinds = ["kind".to_owned()];
+            for kinds in [None, Some(kinds.as_slice())] {
+                let params = ClaimJobs {
+                    client_id: "worker",
+                    kinds,
+                    limit: 10,
+                    max_attempted_by: 100,
+                    now: None,
+                    queue: "default",
+                };
+                let explain = format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    claim_query(&params).unwrap().sql().as_str()
+                );
+                // Trimming one job's `attempted_by` sorts too, in a subquery.
+                let plan: Vec<String> = sqlx::query(AssertSqlSafe(explain))
+                    .fetch_all(&mut *connection)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| (row.get::<i64, _>("parent"), row.get::<String, _>("detail")))
+                    .filter(|(parent, detail)| {
+                        detail.contains("river_job")
+                            || (*parent == 0 && detail.contains("TEMP B-TREE"))
+                    })
+                    .map(|(_, detail)| detail)
+                    .collect();
+                assert_eq!(
+                    plan,
+                    [
+                        "SEARCH river_job USING INDEX river_job_prioritized_fetching_index \
+                         (state=? AND queue=? AND priority=? AND scheduled_at<?)"
+                    ],
+                    "{statistics} statistics"
+                );
+
+                let claimed = claim(&mut connection, &params).await.unwrap();
+                assert_eq!(claimed.len(), 10);
+                assert!(claimed.into_iter().all(|job| job.unwrap().priority == 2));
+            }
+        }
+    }
+
+    // With a busy timeout, which sqlx sets by default, a claim has to wait for its
+    // turn to write instead of failing, and never claim a job that another client
+    // already has.
+    #[tokio::test]
+    async fn concurrent_clients_claim_each_job_once() {
+        let path = std::env::temp_dir().join(format!(
+            "river-concurrent-claims-{}-{}.sqlite3",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        sqlx::raw_sql("PRAGMA journal_mode = WAL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+        insert_numbered_jobs(
+            &mut pool.acquire().await.unwrap(),
+            200,
+            1,
+            "available",
+            "-1 hour",
+        )
+        .await;
+
+        let mut clients = tokio::task::JoinSet::new();
+        for client in 0..4 {
+            let pool = pool.clone();
+            clients.spawn(async move {
+                let client_id = format!("client-{client}");
+                let mut connection = pool.acquire().await.unwrap();
+                let mut ids = Vec::new();
+                loop {
+                    let claimed = claim(
+                        &mut connection,
+                        &ClaimJobs {
+                            client_id: &client_id,
+                            kinds: None,
+                            limit: 3,
+                            max_attempted_by: 100,
+                            now: None,
+                            queue: "default",
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    if claimed.is_empty() {
+                        return ids;
+                    }
+                    for job in claimed {
+                        let job = job.unwrap();
+                        assert_eq!(job.attempt, 1);
+                        assert_eq!(job.attempted_by, [client_id.as_str()]);
+                        ids.push(job.id);
+                    }
+                }
+            });
+        }
+        let mut ids = clients.join_all().await.concat();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=200).collect::<Vec<i64>>());
+
+        pool.close().await;
+        for suffix in ["", "-shm", "-wal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     async fn database_time(connection: &mut SqliteConnection) -> Timestamp {

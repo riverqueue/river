@@ -143,7 +143,7 @@ module River
       def job_get_available: (queue: untyped, max: untyped, attempted_by: untyped, ?kinds: untyped, ?now: untyped) -> untyped
       def job_get_next_due_id: (untyped) -> untyped
       def job_claim: (id: untyped, attempted_by: untyped, ?allow_scheduled: untyped, ?now: untyped) -> untyped
-      private def runtime_claim_jobs: (untyped, untyped, untyped, untyped) -> untyped
+      private def runtime_claim_jobs: (untyped, untyped, untyped, untyped, ?sqlite_index: String?) -> untyped
       def job_list: (?untyped) -> untyped
       def job_metadata_merge: (untyped, untyped, ?untyped) -> untyped
       def job_metadata_merge_for_attempt: (untyped, untyped) -> untyped

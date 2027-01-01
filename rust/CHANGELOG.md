@@ -14,6 +14,13 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ### Fixed
 
+- Fixed fetching jobs on SQLite reading far more of `river_job` than needed, which got slower as the table grew. [PR #1676](https://github.com/riverqueue/river/pull/1676).
+
+  If the statistics that SQLite stores when it runs `ANALYZE` were from when the table was small, every fetch could read the whole table, even for an empty queue. Even with no statistics or current ones, a fetch could read every job that wasn't due yet but had a more urgent priority than the jobs that were. Each fetch now reads only about as many jobs as it can claim. Checking a paused queue no longer reads all of its due jobs either.
+
+  A client that fetches only the kinds it knows still reads past due jobs of other kinds that come first in the queue. SQLite could sometimes avoid that after running `ANALYZE`, so fetching a rare kind from a queue with thousands of other due jobs can now be slower, by a few milliseconds per 20,000 jobs in our tests.
+
+  No migration or configuration change is needed, but the `river_job_prioritized_fetching_index` index that River's migrations create is now required. Also, if you added your own `BEFORE INSERT` trigger to `river_job`, it now runs when jobs are fetched too, with default values for most columns.
 - Fixed SQLite clients using their own clocks for leader election, fetching, and changes to jobs and queues. They now use SQLite's clock, like River for Go, so timestamps written by different clients of a database are comparable. [PR #1673](https://github.com/riverqueue/river/pull/1673).
 - Fixed uniqueness by arguments rejecting arguments that don't serialize to a JSON object, such as a list or string. They're now hashed whole, matching River for Go. If uniqueness is limited to selected fields, those fields match nothing in such arguments, so all of these jobs with the same kind count as duplicates. Unique keys for object arguments are unchanged. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 - Accept `sqlite:` URL hints in offline migration SQL export, matching migration commands and preserving the existing `sqlite://` forms. [PR #1588](https://github.com/riverqueue/river/pull/1588).
