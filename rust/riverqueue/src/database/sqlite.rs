@@ -195,7 +195,8 @@ pub(crate) struct ClaimJobs<'a> {
     pub kinds: Option<&'a [String]>,
     pub limit: i32,
     pub max_attempted_by: i32,
-    pub now: Timestamp,
+    /// When unset, SQLite's `datetime('now', 'subsec')`, like Go's driver.
+    pub now: Option<Timestamp>,
     pub queue: &'a str,
 }
 
@@ -678,7 +679,7 @@ pub(crate) async fn claim(
         return Ok(Vec::new());
     }
 
-    let now = sqlite_time(params.now);
+    let now = sqlite_time_optional(params.now);
     let mut query = QueryBuilder::<Sqlite>::new(
         r#"
         UPDATE river_job
@@ -686,7 +687,7 @@ pub(crate) async fn claim(
             attempt = attempt + 1,
             attempted_at = "#,
     );
-    query.push_bind(&now);
+    push_now(&mut query, now.as_deref());
     query.push(", attempted_by = ");
     push_attempted_by_appended(&mut query, params);
     query.push(
@@ -699,7 +700,7 @@ pub(crate) async fn claim(
     );
     query.push_bind(params.queue);
     query.push(" AND scheduled_at <= ");
-    query.push_bind(&now);
+    push_now(&mut query, now.as_deref());
     query.push(
         r#"
               AND state = 'available'
@@ -725,6 +726,13 @@ pub(crate) async fn claim(
 
     let rows = query.build().fetch_all(&mut *connection).await?;
     Ok(rows.iter().map(decode_job_row).collect())
+}
+
+/// Pushes a time, or the database's current time without one.
+fn push_now(query: &mut QueryBuilder<Sqlite>, now: Option<&str>) {
+    query.push("coalesce(");
+    query.push_bind(now.map(str::to_owned));
+    query.push(", datetime('now', 'subsec'))");
 }
 
 /// Pushes `attempted_by` with this client appended, keeping at most
@@ -776,7 +784,7 @@ pub(crate) async fn claim_selected(
         return Ok(Vec::new());
     }
 
-    let now = sqlite_time(params.now);
+    let now = sqlite_time_optional(params.now);
     let mut query = QueryBuilder::<Sqlite>::new(
         r#"
         UPDATE river_job
@@ -784,7 +792,7 @@ pub(crate) async fn claim_selected(
             attempt = attempt + 1,
             attempted_at = "#,
     );
-    query.push_bind(&now);
+    push_now(&mut query, now.as_deref());
     query.push(", attempted_by = ");
     push_attempted_by_appended(&mut query, params);
     query.push(
@@ -1001,15 +1009,15 @@ fn push_contains_value(
 pub(crate) async fn cancel(
     connection: &mut SqliteConnection,
     id: i64,
-    now: Timestamp,
+    now: Option<Timestamp>,
 ) -> Result<Option<JobRow>, BackendError> {
-    let cancel_attempted_at = go_time_json(now);
+    let cancel_attempted_at = go_time_json(now.unwrap_or_else(Timestamp::now));
     let sql = format!(
         r#"
         UPDATE river_job
         SET
             state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
-            finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE ? END,
+            finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE coalesce(?, datetime('now', 'subsec')) END,
             metadata = jsonb_set(metadata, '$.cancel_attempted_at', ?)
         WHERE id = ?
           AND state NOT IN ('cancelled', 'completed', 'discarded')
@@ -1018,7 +1026,7 @@ pub(crate) async fn cancel(
         "#
     );
     sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
-        .bind(sqlite_time(now))
+        .bind(sqlite_time_optional(now))
         .bind(cancel_attempted_at)
         .bind(id)
         .fetch_optional(&mut *connection)
@@ -1050,7 +1058,7 @@ pub(crate) async fn delete(
 pub(crate) async fn retry(
     connection: &mut SqliteConnection,
     id: i64,
-    now: Timestamp,
+    now: Option<Timestamp>,
 ) -> Result<Option<JobRow>, BackendError> {
     let sql = format!(
         r#"
@@ -1063,17 +1071,17 @@ pub(crate) async fn retry(
             END,
             finalized_at = NULL,
             metadata = jsonb_remove(metadata, '$.cancel_attempted_at'),
-            scheduled_at = ?
+            scheduled_at = coalesce(?, datetime('now', 'subsec'))
         WHERE id = ?
           AND state != 'running'
-          AND (state != 'available' OR scheduled_at > ?)
+          AND (state != 'available' OR scheduled_at > coalesce(?, datetime('now', 'subsec')))
         RETURNING {JOB_COLUMNS}
         "#
     );
     sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
-        .bind(sqlite_time(now))
+        .bind(sqlite_time_optional(now))
         .bind(id)
-        .bind(sqlite_time(now))
+        .bind(sqlite_time_optional(now))
         .fetch_optional(&mut *connection)
         .await?
         .map(JobRecord::into_job)
@@ -1245,23 +1253,26 @@ pub(crate) async fn queue_upsert(
     name: &str,
     metadata: &Map<String, Value>,
     paused_at: Option<Timestamp>,
-    now: Timestamp,
+    now: Option<Timestamp>,
 ) -> Result<Queue, BackendError> {
     let metadata = serde_json::to_string(metadata)?;
     let sql = format!(
         r#"
         INSERT INTO river_queue (created_at, metadata, name, paused_at, updated_at)
-        VALUES (?, jsonb(?), ?, ?, ?)
+        VALUES (
+            coalesce(?, datetime('now', 'subsec')), jsonb(?), ?, ?,
+            coalesce(?, datetime('now', 'subsec'))
+        )
         ON CONFLICT (name) DO UPDATE SET updated_at = excluded.updated_at
         RETURNING {QUEUE_COLUMNS}
         "#
     );
     sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
-        .bind(sqlite_time(now))
+        .bind(sqlite_time_optional(now))
         .bind(metadata)
         .bind(name)
         .bind(sqlite_time_optional(paused_at))
-        .bind(sqlite_time(now))
+        .bind(sqlite_time_optional(now))
         .fetch_one(&mut *connection)
         .await?
         .into_queue()
@@ -1298,27 +1309,30 @@ pub(crate) async fn queue_list(
 pub(crate) async fn queue_pause(
     connection: &mut SqliteConnection,
     name: &str,
-    now: Timestamp,
+    now: Option<Timestamp>,
 ) -> Result<Vec<Queue>, BackendError> {
-    queue_set_paused(connection, name, Some(now), now).await
+    queue_set_paused(connection, name, true, now).await
 }
 
 pub(crate) async fn queue_resume(
     connection: &mut SqliteConnection,
     name: &str,
-    now: Timestamp,
+    now: Option<Timestamp>,
 ) -> Result<Vec<Queue>, BackendError> {
-    queue_set_paused(connection, name, None, now).await
+    queue_set_paused(connection, name, false, now).await
 }
 
 async fn queue_set_paused(
     connection: &mut SqliteConnection,
     name: &str,
-    paused_at: Option<Timestamp>,
-    now: Timestamp,
+    paused: bool,
+    now: Option<Timestamp>,
 ) -> Result<Vec<Queue>, BackendError> {
-    let (paused_at_sql, changed_sql) = if paused_at.is_some() {
-        ("coalesce(paused_at, ?)", "paused_at IS NULL")
+    let (paused_at_sql, changed_sql) = if paused {
+        (
+            "coalesce(paused_at, ?, datetime('now', 'subsec'))",
+            "paused_at IS NULL",
+        )
     } else {
         ("NULL", "paused_at IS NOT NULL")
     };
@@ -1327,17 +1341,17 @@ async fn queue_set_paused(
         UPDATE river_queue
         SET
             paused_at = {paused_at_sql},
-            updated_at = CASE WHEN {changed_sql} THEN ? ELSE updated_at END
+            updated_at = CASE WHEN {changed_sql} THEN coalesce(?, datetime('now', 'subsec')) ELSE updated_at END
         WHERE (? = '*' OR name = ?)
         RETURNING {QUEUE_COLUMNS}
         "#
     );
     let mut query = sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql));
-    if let Some(paused_at) = paused_at {
-        query = query.bind(sqlite_time(paused_at));
+    if paused {
+        query = query.bind(sqlite_time_optional(now));
     }
     let records = query
-        .bind(sqlite_time(now))
+        .bind(sqlite_time_optional(now))
         .bind(name)
         .bind(name)
         .fetch_all(&mut *connection)
@@ -1349,14 +1363,15 @@ pub(crate) async fn queue_update(
     connection: &mut SqliteConnection,
     name: &str,
     metadata: Option<&Map<String, Value>>,
-    now: Timestamp,
+    now: Option<Timestamp>,
 ) -> Result<Option<Queue>, BackendError> {
     let metadata = metadata.map(serde_json::to_string).transpose()?;
     // Like Go, a queue update without metadata leaves it alone.
     let sql = format!(
         r#"
         UPDATE river_queue
-        SET metadata = CASE WHEN ? THEN jsonb(?) ELSE metadata END, updated_at = ?
+        SET metadata = CASE WHEN ? THEN jsonb(?) ELSE metadata END,
+            updated_at = coalesce(?, datetime('now', 'subsec'))
         WHERE name = ?
         RETURNING {QUEUE_COLUMNS}
         "#
@@ -1364,7 +1379,7 @@ pub(crate) async fn queue_update(
     sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
         .bind(metadata.is_some())
         .bind(metadata)
-        .bind(sqlite_time(now))
+        .bind(sqlite_time_optional(now))
         .bind(name)
         .fetch_optional(&mut *connection)
         .await?
@@ -1403,20 +1418,24 @@ pub(crate) async fn queue_delete_expired(
 pub(crate) async fn leader_elect(
     connection: &mut SqliteConnection,
     leader_id: &str,
-    now: Timestamp,
+    now: Option<Timestamp>,
     ttl: Duration,
 ) -> Result<Option<Leader>, BackendError> {
     sqlx::query_as::<_, LeaderRecord>(
         r#"
         INSERT INTO river_leader (leader_id, elected_at, expires_at)
-        VALUES (?, ?, datetime(?, 'subsec', ?))
+        VALUES (
+            ?,
+            coalesce(?, datetime('now', 'subsec')),
+            datetime(coalesce(?, datetime('now', 'subsec')), 'subsec', ?)
+        )
         ON CONFLICT (name) DO NOTHING
         RETURNING elected_at, expires_at, leader_id
         "#,
     )
     .bind(leader_id)
-    .bind(sqlite_time(now))
-    .bind(sqlite_time(now))
+    .bind(sqlite_time_optional(now))
+    .bind(sqlite_time_optional(now))
     .bind(sqlite_ttl(ttl))
     .fetch_optional(&mut *connection)
     .await
@@ -1430,23 +1449,24 @@ pub(crate) async fn leader_reelect(
     connection: &mut SqliteConnection,
     leader_id: &str,
     elected_at: Timestamp,
-    now: Timestamp,
+    now: Option<Timestamp>,
     ttl: Duration,
 ) -> Result<Option<Leader>, BackendError> {
     sqlx::query_as::<_, LeaderRecord>(
         r#"
         UPDATE river_leader
-        SET expires_at = datetime(?, 'subsec', ?)
+        SET expires_at = datetime(coalesce(?, datetime('now', 'subsec')), 'subsec', ?)
         WHERE unixepoch(elected_at, 'subsec') = unixepoch(?, 'subsec')
-          AND unixepoch(expires_at, 'subsec') >= unixepoch(?, 'subsec')
+          AND unixepoch(expires_at, 'subsec') >=
+              unixepoch(coalesce(?, datetime('now', 'subsec')), 'subsec')
           AND leader_id = ?
         RETURNING elected_at, expires_at, leader_id
         "#,
     )
-    .bind(sqlite_time(now))
+    .bind(sqlite_time_optional(now))
     .bind(sqlite_ttl(ttl))
     .bind(sqlite_time(elected_at))
-    .bind(sqlite_time(now))
+    .bind(sqlite_time_optional(now))
     .bind(leader_id)
     .fetch_optional(&mut *connection)
     .await
@@ -1477,12 +1497,14 @@ pub(crate) async fn leader_resign(
 
 pub(crate) async fn leader_delete_expired(
     connection: &mut SqliteConnection,
-    now: Timestamp,
+    now: Option<Timestamp>,
 ) -> Result<u64, BackendError> {
-    let result = sqlx::query("DELETE FROM river_leader WHERE expires_at < ?")
-        .bind(sqlite_time(now))
-        .execute(&mut *connection)
-        .await?;
+    let result = sqlx::query(
+        "DELETE FROM river_leader WHERE expires_at < coalesce(?, datetime('now', 'subsec'))",
+    )
+    .bind(sqlite_time_optional(now))
+    .execute(&mut *connection)
+    .await?;
     Ok(result.rows_affected())
 }
 
@@ -2119,16 +2141,18 @@ mod tests {
         assert!(duplicate.unique_skipped_as_duplicate);
         assert_eq!(duplicate.job.id, inserted.job.id);
 
-        queue_upsert(&mut connection, "default", &Map::new(), None, now)
+        queue_upsert(&mut connection, "default", &Map::new(), None, Some(now))
             .await
             .unwrap();
-        queue_pause(&mut connection, "default", now).await.unwrap();
+        queue_pause(&mut connection, "default", Some(now))
+            .await
+            .unwrap();
         let claim_params = ClaimJobs {
             client_id: "client-1",
             kinds: None,
             limit: 10,
             max_attempted_by: 100,
-            now,
+            now: Some(now),
             queue: "default",
         };
         assert!(
@@ -2138,7 +2162,9 @@ mod tests {
                 .is_empty()
         );
 
-        queue_resume(&mut connection, "default", now).await.unwrap();
+        queue_resume(&mut connection, "default", Some(now))
+            .await
+            .unwrap();
         let claimed = claim(&mut connection, &claim_params)
             .await
             .unwrap()
@@ -2242,15 +2268,25 @@ mod tests {
             .unwrap();
         assert_eq!(available[0].state, JobState::Available);
 
-        let leader = leader_elect(&mut connection, "leader-1", now, Duration::from_secs(30))
+        let leader = leader_elect(
+            &mut connection,
+            "leader-1",
+            Some(now),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            leader_elect(
+                &mut connection,
+                "leader-2",
+                Some(now),
+                Duration::from_secs(30)
+            )
             .await
             .unwrap()
-            .unwrap();
-        assert!(
-            leader_elect(&mut connection, "leader-2", now, Duration::from_secs(30))
-                .await
-                .unwrap()
-                .is_none()
+            .is_none()
         );
         // A same-ID lease from another term is neither renewed nor resigned.
         let other_term = leader.elected_at - SignedDuration::from_secs(1);
@@ -2259,7 +2295,7 @@ mod tests {
                 &mut connection,
                 "leader-1",
                 other_term,
-                now + SignedDuration::from_secs(1),
+                Some(now + SignedDuration::from_secs(1)),
                 Duration::from_secs(30),
             )
             .await
@@ -2275,7 +2311,7 @@ mod tests {
             &mut connection,
             "leader-1",
             leader.elected_at,
-            now + SignedDuration::from_secs(1),
+            Some(now + SignedDuration::from_secs(1)),
             Duration::from_secs(30),
         )
         .await
@@ -2674,7 +2710,7 @@ mod tests {
                     kinds: None,
                     limit: 1,
                     max_attempted_by: 3,
-                    now,
+                    now: Some(now),
                     queue: "default",
                 },
             )
@@ -2740,6 +2776,224 @@ mod tests {
         .unwrap();
     }
 
+    async fn database_time(connection: &mut SqliteConnection) -> Timestamp {
+        let text: String = sqlx::query_scalar("SELECT datetime('now', 'subsec')")
+            .fetch_one(connection)
+            .await
+            .unwrap();
+        format!("{}Z", text.replace(' ', "T")).parse().unwrap()
+    }
+
+    fn is_near(time: Timestamp, expected: Timestamp) -> bool {
+        time.duration_since(expected).abs() < SignedDuration::from_secs(60)
+    }
+
+    // Without a time from the caller, queries use the database's clock. SQLite's
+    // can't be shifted, so these tests write rows relative to it, and an
+    // injected time stands in for a client whose clock is wrong.
+    // Another connection's lock delays each write after its caller has bound its
+    // parameters, so a time from after the wait can only be the database's.
+    #[tokio::test]
+    async fn default_times_come_from_the_database() {
+        let path = std::env::temp_dir().join(format!(
+            "river-database-clock-{}-{}.sqlite3",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect(&format!("sqlite://{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+        let mut writer = pool.acquire().await.unwrap();
+        let mut blocker = pool.acquire().await.unwrap();
+        let past = database_time(&mut writer).await - SignedDuration::from_hours(1);
+        insert_test_job(&mut writer, JobState::Available, past).await;
+
+        for query in ["claim", "elect", "upsert"] {
+            sqlx::raw_sql("BEGIN IMMEDIATE")
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+            let write = async {
+                match query {
+                    "claim" => {
+                        let params = ClaimJobs {
+                            client_id: "worker",
+                            kinds: None,
+                            limit: 1,
+                            max_attempted_by: 100,
+                            now: None,
+                            queue: "default",
+                        };
+                        let claimed = claim(&mut writer, &params).await.unwrap().remove(0);
+                        claimed.unwrap().attempted_at.unwrap()
+                    }
+                    "elect" => {
+                        leader_elect(&mut writer, "leader", None, Duration::from_secs(60))
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .elected_at
+                    }
+                    _ => {
+                        queue_upsert(&mut writer, "clock", &Map::new(), None, None)
+                            .await
+                            .unwrap()
+                            .updated_at
+                    }
+                }
+            };
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let released_at = database_time(&mut blocker).await;
+                sqlx::raw_sql("COMMIT")
+                    .execute(&mut *blocker)
+                    .await
+                    .unwrap();
+                released_at
+            };
+            let (written, released_at) = tokio::join!(write, release);
+            assert!(written >= released_at, "{query}");
+        }
+
+        drop((writer, blocker));
+        pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn leader_queries_use_the_database_clock() {
+        let pool = setup().await;
+        let mut connection = pool.acquire().await.unwrap();
+        let database_time = database_time(&mut connection).await;
+        let near = |time: Timestamp| is_near(time, database_time);
+        let ahead = database_time + SignedDuration::from_hours(1);
+        let behind = database_time - SignedDuration::from_hours(1);
+        let ttl = Duration::from_secs(60);
+
+        let leader = leader_elect(&mut connection, "current", None, ttl)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(near(leader.elected_at));
+        assert_eq!(
+            leader.expires_at.duration_since(leader.elected_at),
+            SignedDuration::from_secs(60)
+        );
+        assert_eq!(
+            leader_delete_expired(&mut connection, None).await.unwrap(),
+            0
+        );
+        assert!(
+            leader_reelect(&mut connection, "current", leader.elected_at, None, ttl)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            leader_delete_expired(&mut connection, Some(ahead))
+                .await
+                .unwrap(),
+            1
+        );
+        let expired = leader_elect(&mut connection, "expired", Some(behind), ttl)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            leader_reelect(&mut connection, "expired", expired.elected_at, None, ttl)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            leader_delete_expired(&mut connection, None).await.unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn job_queries_use_the_database_clock() {
+        let pool = setup().await;
+        let mut connection = pool.acquire().await.unwrap();
+        let database_time = database_time(&mut connection).await;
+        let near = |time: Timestamp| is_near(time, database_time);
+        let ahead = database_time + SignedDuration::from_hours(1);
+        let behind = database_time - SignedDuration::from_hours(1);
+
+        let due = insert_test_job(&mut connection, JobState::Available, behind).await;
+        let later = insert_test_job(&mut connection, JobState::Available, ahead).await;
+        let claimed = claim(
+            &mut connection,
+            &ClaimJobs {
+                client_id: "worker",
+                kinds: None,
+                limit: 10,
+                max_attempted_by: 100,
+                now: None,
+                queue: "default",
+            },
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(
+            claimed.iter().map(|job| job.id).collect::<Vec<_>>(),
+            [due.id]
+        );
+        assert!(near(claimed[0].attempted_at.unwrap()));
+        // Not due yet, so a retry makes it available now.
+        let retried = retry(&mut connection, later.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(near(retried.scheduled_at));
+        let cancelled = cancel(&mut connection, later.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(near(cancelled.finalized_at.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn queue_queries_use_the_database_clock() {
+        let pool = setup().await;
+        let mut connection = pool.acquire().await.unwrap();
+        let database_time = database_time(&mut connection).await;
+        let near = |time: Timestamp| is_near(time, database_time);
+        let behind = database_time - SignedDuration::from_hours(1);
+
+        let queue = queue_upsert(&mut connection, "clock", &Map::new(), None, None)
+            .await
+            .unwrap();
+        assert!(near(queue.created_at) && near(queue.updated_at));
+        for change in ["pause", "resume", "update"] {
+            queue_upsert(&mut connection, "clock", &Map::new(), None, Some(behind))
+                .await
+                .unwrap();
+            let queue = match change {
+                "pause" => queue_pause(&mut connection, "clock", None)
+                    .await
+                    .unwrap()
+                    .remove(0),
+                "resume" => queue_resume(&mut connection, "clock", None)
+                    .await
+                    .unwrap()
+                    .remove(0),
+                _ => queue_update(&mut connection, "clock", None, None)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            };
+            assert!(near(queue.updated_at), "{change}");
+            assert_eq!(queue.paused_at.is_some_and(near), change == "pause");
+        }
+    }
+
     fn retryable_completion(id: i64, error: &AttemptError, now: Timestamp) -> CompleteJob<'_> {
         CompleteJob {
             attempt: None,
@@ -2774,7 +3028,7 @@ mod tests {
                 kinds: None,
                 limit: 10,
                 max_attempted_by: 100,
-                now,
+                now: Some(now),
                 queue: "default",
             },
         )

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { describe, expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import {
   Client,
   DatabaseOperationError,
@@ -1539,6 +1539,113 @@ describe("SqliteDriver", () => {
     expect((await driver.leaderGet())?.electedAt).toEqual(
       first.electedAt.add({ seconds: 1 })
     );
+  });
+
+  describe.each([
+    ["ahead of", 3_600],
+    ["behind", -3_600],
+  ])("when this client's clock is %s the database's", (_name, skew) => {
+    const shiftClock = () => {
+      const original = Temporal.Now.instant.bind(Temporal.Now);
+      const clock = vi
+        .spyOn(Temporal.Now, "instant")
+        .mockImplementation(() => original().add({ seconds: skew }));
+      onTestFinished(() => clock.mockRestore());
+      const databaseTime = original();
+      return {
+        databaseTime,
+        expectDatabaseTime: (time: Temporal.Instant | null) => {
+          expect(time).not.toBeNull();
+          expect(
+            Math.abs(time!.since(databaseTime).total("seconds"))
+          ).toBeLessThan(60);
+        },
+      };
+    };
+
+    test("elects leaders by the database's clock", async () => {
+      const { driver } = await setup();
+      const { databaseTime, expectDatabaseTime } = shiftClock();
+      const acquire = (
+        id: string,
+        held: Parameters<typeof driver.maintenanceLeaderAcquire>[3] = null,
+        now: Temporal.Instant | null = null
+      ) => driver.maintenanceLeaderAcquire(id, now, 60_000, held);
+
+      const current = await acquire("current");
+      expectDatabaseTime(current!.electedAt);
+      expect(
+        current!.expiresAt.since(current!.electedAt).total("milliseconds")
+      ).toBe(60_000);
+      expect(await acquire("other")).toBeNull();
+      expect(await acquire("current", current)).not.toBeNull();
+      // The lease also guards maintenance.
+      await driver.jobInsert({
+        args: {},
+        kind: "clock",
+        scheduledAt: databaseTime.subtract({ seconds: 1 }),
+        state: "scheduled",
+      });
+      const schedule = {
+        allowInsertNotifications: () => [],
+        limit: 10,
+        notificationHorizon: databaseTime,
+        now: databaseTime,
+        scheduledAtHorizon: databaseTime,
+      };
+      expect(await driver.maintenanceSchedule(current!, schedule)).toBe(1);
+
+      await driver.maintenanceLeaderResign(current!);
+      const expired = await acquire(
+        "expired",
+        null,
+        databaseTime.subtract({ minutes: 2 })
+      );
+      expect(await acquire("expired", expired)).toBeNull();
+      expect(await acquire("other")).toMatchObject({ leaderId: "other" });
+    });
+
+    test("claims, cancels, and retries jobs by the database's clock", async () => {
+      const { driver } = await setup();
+      const { databaseTime, expectDatabaseTime } = shiftClock();
+      const { job: due } = await driver.jobInsert({ args: {}, kind: "clock" });
+      const { job: later } = await driver.jobInsert({
+        args: {},
+        kind: "clock",
+        scheduledAt: databaseTime.add({ minutes: 30 }),
+        state: "available",
+      });
+
+      const { jobs } = await driver.jobClaim({
+        attemptedBy: "worker",
+        kinds: [],
+        queues: [{ limit: 10, name: "default" }],
+      });
+      expect(jobs.map(({ id }) => id)).toEqual([due.id]);
+      expectDatabaseTime(jobs[0]!.attemptedAt);
+      expectDatabaseTime((await driver.jobCancel(later.id))!.finalizedAt);
+      expectDatabaseTime((await driver.jobRetry(later.id))!.scheduledAt);
+    });
+
+    test("records queue changes by the database's clock", async () => {
+      const { driver } = await setup();
+      const { databaseTime, expectDatabaseTime } = shiftClock();
+      const age = () =>
+        driver.queueUpsert("clock", {
+          now: databaseTime.subtract({ minutes: 10 }),
+        });
+
+      await age();
+      const paused = (await driver.queuePause("clock"))!;
+      expectDatabaseTime(paused.pausedAt);
+      expectDatabaseTime(paused.updatedAt);
+      await age();
+      expectDatabaseTime((await driver.queueResume("clock"))!.updatedAt);
+      await age();
+      expectDatabaseTime(
+        (await driver.queueUpdate("clock", { metadata: {} }))!.updatedAt
+      );
+    });
   });
 
   test("cleans expired queues whose metadata can't be decoded alongside others", async () => {

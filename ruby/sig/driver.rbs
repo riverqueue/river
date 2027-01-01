@@ -7,37 +7,38 @@ module River
     def migration_backend: () -> Symbol
     def migration_connection: [A] () { (untyped) -> A } -> A
     def advisory_lock: (Integer) -> void
-    def job_cancel: (Integer, ?now: Time) -> JobRow?
+    def job_cancel: (Integer, ?now: Time?) -> JobRow?
     def job_delete: (Integer) -> JobRow?
     def job_delete_finalized: (**untyped) -> Integer
     def job_delete_if_running: (Integer, ?expected_job: JobRow?) -> (bool | :cancelled)
     def job_delete_many: (JobListParams) -> Array[JobRow]
-    def job_get_available: (queue: String, max: Integer, attempted_by: String, ?kinds: Array[String]?, ?now: Time) -> Array[JobRow]
-    def job_claim: (id: Integer, attempted_by: String, ?allow_scheduled: bool, ?now: Time) -> JobRow?
+    def job_get_available: (queue: String, max: Integer, attempted_by: String, ?kinds: Array[String]?, ?now: Time?) -> Array[JobRow]
+    def job_claim: (id: Integer, attempted_by: String, ?allow_scheduled: bool, ?now: Time?) -> JobRow?
     def job_get_cancelled_ids: (Array[Integer]) -> Array[Integer]
     def job_complete: (id: Integer, finalized_at: Time, ?expected_job: JobRow?, ?metadata: Hash[untyped, untyped]?, ?now: Time) -> (JobRow | :cancelled)?
     def job_get_by_kind_and_unique_properties: (Driver::JobGetByKindAndUniquePropertiesParam) -> JobRow?
+    def job_get_next_due_id: (String) -> Integer?
     def job_insert: (Driver::JobInsertParams) -> [JobRow, bool]
     def job_insert_many: (Array[Driver::JobInsertParams]) -> Array[[JobRow, bool]]
     def job_metadata_merge: (Integer, Hash[untyped, untyped], ?JobRow?) -> JobRow?
     def job_rescue_stuck: (**untyped) -> Integer
-    def job_retry: (Integer, ?now: Time) -> JobRow?
-    def job_schedule: (?now: Time, ?max: Integer) -> Integer
+    def job_retry: (Integer, ?now: Time?) -> JobRow?
+    def job_schedule: (?now: Time?, ?max: Integer) -> Integer
     def job_set_state_if_running: (**untyped) -> JobRow?
     def job_update: (Integer, JobUpdateParams) -> JobRow?
-    def leader_acquire: (String, ?ttl: Integer, ?now: Time) -> bool
+    def leader_acquire: (String, ?ttl: Integer, ?now: Time?) -> bool
     def leader_release: (String) -> untyped
-    def leader_renew: (String, ?ttl: Integer, ?now: Time) -> bool
+    def leader_renew: (String, ?ttl: Integer, ?now: Time?) -> bool
     def normalize_time: (Time) -> Time
     def notification_delete_before: (horizon: Time, ?max: Integer) -> Integer
     def notification_listener: () -> untyped
     def request_resign: () -> nil
     def queue_get: (String) -> Queue?
     def queue_list: (?max: Integer) -> Array[Queue]
-    def queue_pause: (String, ?now: Time) -> Array[Queue]
-    def queue_resume: (String, ?now: Time) -> Array[Queue]
-    def queue_update: (String, metadata: Hash[untyped, untyped], ?now: Time) -> Queue?
-    def queue_upsert: (String, ?metadata: Hash[untyped, untyped], ?now: Time) -> Queue?
+    def queue_pause: (String, ?now: Time?) -> Array[Queue]
+    def queue_resume: (String, ?now: Time?) -> Array[Queue]
+    def queue_update: (String, metadata: Hash[untyped, untyped], ?now: Time?) -> Queue?
+    def queue_upsert: (String, ?metadata: Hash[untyped, untyped], ?now: Time?) -> Queue?
     def time_precision: () -> Rational
     def transaction: [T] () { () -> T } -> T
 
@@ -139,6 +140,7 @@ module River
       def job_delete_if_running: (untyped, ?expected_job: untyped) -> untyped
       def job_delete_many: (untyped) -> untyped
       def job_get_available: (queue: untyped, max: untyped, attempted_by: untyped, ?kinds: untyped, ?now: untyped) -> untyped
+      def job_get_next_due_id: (untyped) -> untyped
       def job_claim: (id: untyped, attempted_by: untyped, ?allow_scheduled: untyped, ?now: untyped) -> untyped
       private def runtime_claim_jobs: (untyped, untyped, untyped, untyped) -> untyped
       def job_list: (?untyped) -> untyped
@@ -183,7 +185,9 @@ module River
       def runtime_legacy_subtransactions?: () -> bool
       def runtime_merge_metadata: (untyped) -> untyped
       def runtime_metadata_equals: (untyped, untyped) -> untyped
+      def runtime_decode_job: (untyped) -> untyped
       def runtime_nullable_time: (untyped) -> untyped
+      def runtime_now: (untyped, ?plus: untyped) -> String
       def runtime_notify: (String, untyped) -> untyped
       def notification_query: (String) -> untyped
       def runtime_notification_connection: () -> untyped

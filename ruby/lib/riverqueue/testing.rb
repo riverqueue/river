@@ -69,14 +69,11 @@ module River
         # @type var results: Array[ExecutionResult]
         results = []
         loop do
-          now = Time.now.utc
-          row = jobs(client).select { |job| job.queue == queue && %w[available retryable scheduled].include?(job.state) && job.scheduled_at <= now }
-            .min_by { |job| [job.priority, job.scheduled_at, job.id] }
-
-          return results unless row
+          id = client.driver.job_get_next_due_id(queue)
+          return results unless id
           raise DrainLimitError, "River drain reached #{max_jobs} attempts with runnable jobs remaining in #{queue.inspect}" if results.length == max_jobs
 
-          results << perform_job(client, row.id)
+          results << perform_job(client, id)
         end
       end
 

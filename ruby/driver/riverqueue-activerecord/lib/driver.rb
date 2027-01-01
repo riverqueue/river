@@ -188,7 +188,7 @@ module River::Driver
         metadata: metadata,
         priority: insert_params.priority,
         queue: insert_params.queue,
-        scheduled_at: insert_params.scheduled_at,
+        scheduled_at: insert_params.scheduled_at || Arel.sql("now()"),
         state: insert_params.state,
         tags: insert_params.tags || [],
         unique_key: insert_params.unique_key,

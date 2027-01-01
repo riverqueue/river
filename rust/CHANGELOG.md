@@ -12,6 +12,7 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ### Fixed
 
+- Fixed SQLite clients using their own clocks for leader election, fetching, and changes to jobs and queues. They now use SQLite's clock, like River for Go, so timestamps written by different clients of a database are comparable. [PR #1673](https://github.com/riverqueue/river/pull/1673).
 - Fixed uniqueness by arguments rejecting arguments that don't serialize to a JSON object, such as a list or string. They're now hashed whole, matching River for Go. If uniqueness is limited to selected fields, those fields match nothing in such arguments, so all of these jobs with the same kind count as duplicates. Unique keys for object arguments are unchanged. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 - Accept `sqlite:` URL hints in offline migration SQL export, matching migration commands and preserving the existing `sqlite://` forms. [PR #1588](https://github.com/riverqueue/river/pull/1588).
 - Reject empty SQLite paths in commands that connect to a database; bare prefixes remain valid for offline migration SQL export. [PR #1588](https://github.com/riverqueue/river/pull/1588).

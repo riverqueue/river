@@ -44,14 +44,14 @@ module River::Driver
       runtime_execute("SELECT pg_notify(current_schema() || '.river_insert', payload) FROM (VALUES #{payloads}) AS notifications(payload)")
     end
 
-    def job_cancel(id, now: Time.now.utc)
+    def job_cancel(id, now: nil)
       original_id = Integer(id)
       transaction do
         updated = runtime_query_jobs(<<~SQL).first
           UPDATE river_job
           SET state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
-              finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE #{runtime_time(now)} END,
-              metadata = #{runtime_merge_metadata("cancel_attempted_at" => now.iso8601(6))}
+              finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE #{runtime_now(now)} END,
+              metadata = #{runtime_merge_metadata("cancel_attempted_at" => (now || Time.now.utc).iso8601(6))}
           WHERE id = #{original_id}
             AND state NOT IN ('cancelled', 'completed', 'discarded')
             AND finalized_at IS NULL
@@ -65,9 +65,9 @@ module River::Driver
       end
     end
 
-    def job_claim(id:, attempted_by:, allow_scheduled: false, now: Time.now.utc)
+    def job_claim(id:, attempted_by:, allow_scheduled: false, now: nil)
       predicate = "id = #{Integer(id)} AND state IN ('available', 'retryable', 'scheduled')"
-      predicate += " AND scheduled_at <= #{runtime_time(now)}" unless allow_scheduled
+      predicate += " AND scheduled_at <= #{runtime_now(now)}" unless allow_scheduled
 
       runtime_claim_jobs(predicate, 1, attempted_by, now).first
     end
@@ -151,10 +151,10 @@ module River::Driver
       end
     end
 
-    def job_get_available(queue:, max:, attempted_by:, kinds: nil, now: Time.now.utc)
+    def job_get_available(queue:, max:, attempted_by:, kinds: nil, now: nil)
       return [] if kinds&.empty?
 
-      predicate = "state = 'available' AND queue = #{runtime_quote(queue)} AND scheduled_at <= #{runtime_time(now)}"
+      predicate = "state = 'available' AND queue = #{runtime_quote(queue)} AND scheduled_at <= #{runtime_now(now)}"
       predicate += " AND #{runtime_in_clause("kind", kinds)}" if kinds
       runtime_claim_jobs(predicate, max, attempted_by, now)
     end
@@ -187,6 +187,19 @@ module River::Driver
         SET metadata = #{runtime_merge_metadata(metadata)}
         WHERE #{predicate}
         RETURNING #{runtime_job_columns}
+      SQL
+    end
+
+    # The job `River::Testing.drain` should perform next. The database decides
+    # what's due, as it does when the job is then claimed.
+    def job_get_next_due_id(queue)
+      runtime_returning_ids(<<~SQL).first
+        SELECT id FROM river_job
+        WHERE queue = #{runtime_quote(queue)}
+          AND state IN ('available', 'retryable', 'scheduled')
+          AND scheduled_at <= #{runtime_now(nil)}
+        ORDER BY priority, scheduled_at, id
+        LIMIT 1
       SQL
     end
 
@@ -242,8 +255,9 @@ module River::Driver
       end
     end
 
-    def job_retry(id, now: Time.now.utc)
-      updated, job = transaction do
+    def job_retry(id, now: nil)
+      retryable = "state != 'running' AND (state != 'available' OR scheduled_at > #{runtime_now(now)})"
+      job, at_limit = transaction do
         # Check the counter in the write itself so a concurrent claim cannot
         # advance it between validation and the update.
         updated = runtime_query_jobs(<<~SQL).first
@@ -252,20 +266,30 @@ module River::Driver
               max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END,
               metadata = #{runtime_postgres? ? "metadata - 'cancel_attempted_at'" : "jsonb_remove(metadata, '$.cancel_attempted_at')"},
               finalized_at = NULL,
-              scheduled_at = #{runtime_time(now)}
+              scheduled_at = #{runtime_now(now)}
           WHERE id = #{Integer(id)}
-            AND state != 'running'
-            AND (state != 'available' OR scheduled_at > #{runtime_time(now)})
+            AND #{retryable}
             AND attempt < #{River::MAX_ATTEMPTS_LIMIT}
           RETURNING #{runtime_job_columns}
         SQL
-        job = updated || job_get_by_id(id)
-        runtime_notify("river_insert", queue: job.queue) if updated && job
-        [updated, job]
+        if updated
+          runtime_notify("river_insert", queue: updated.queue)
+          next [updated, false]
+        end
+
+        # The database decides whether the counter is all that prevented the
+        # retry, since only it knows whether the job was already due. Read that
+        # with the job, so that both describe the same version of the row.
+        row = runtime_query_rows(<<~SQL).first
+          SELECT #{runtime_job_columns},
+            CASE WHEN #{retryable} AND attempt >= #{River::MAX_ATTEMPTS_LIMIT} THEN 1 ELSE 0 END AS at_limit
+          FROM river_job
+          WHERE id = #{Integer(id)}
+        SQL
+        row ? [runtime_decode_job(row), runtime_value(row, :at_limit).to_i == 1] : [nil, false]
       end
-      if !updated && job && job.state != "running" && (job.state != "available" || job.scheduled_at > now) && job.attempt >= River::MAX_ATTEMPTS_LIMIT
-        raise ArgumentError, "cannot retry a job with #{River::MAX_ATTEMPTS_LIMIT} or more attempts"
-      end
+      raise ArgumentError, "cannot retry a job with #{River::MAX_ATTEMPTS_LIMIT} or more attempts" if at_limit
+
       job
     end
 
@@ -274,7 +298,7 @@ module River::Driver
     # job in the same pass shares that key. The queries find these conflicts
     # before they write, so the pass never needs a savepoint to recover from a
     # failed write.
-    def job_schedule(now: Time.now.utc, max: 1_000)
+    def job_schedule(now: nil, max: 1_000)
       transaction do
         queues = runtime_postgres? ? runtime_schedule_postgres(now, Integer(max)) : runtime_schedule_sqlite(now, Integer(max))
         # Notify each changed queue, including queues with only discarded
@@ -286,7 +310,7 @@ module River::Driver
 
     # When supplied, expected_job keeps an outcome from being stored for another
     # attempt of the same job. That job is left alone, and nil is returned.
-    def job_set_state_if_running(id:, state:, now: Time.now.utc, attempt: nil,
+    def job_set_state_if_running(id:, state:, now: nil, attempt: nil,
       error: nil, expected_job: nil, finalized_at: nil, metadata: nil, scheduled_at: nil)
       state = state.to_s
       # Cancellation wins over every attempt outcome, including exhausted
@@ -297,7 +321,13 @@ module River::Driver
       assignments << "attempt = CASE WHEN NOT (#{cancel_path}) THEN #{Integer(attempt)} ELSE attempt END" unless attempt.nil?
       assignments << "errors = #{runtime_append_error(error)}" if error
 
-      assignments << "finalized_at = CASE WHEN #{cancel_path} THEN #{runtime_time(now)} ELSE #{runtime_nullable_time(finalized_at)} END"
+      # As in Go, an outcome that finalizes the job keeps the client's time. The
+      # database's is for a cancellation that replaces any other outcome.
+      assignments << if finalized_at && %w[cancelled completed discarded].include?(state)
+        "finalized_at = #{runtime_time(finalized_at)}"
+      else
+        "finalized_at = CASE WHEN #{cancel_path} THEN #{runtime_now(now)} ELSE #{runtime_nullable_time(finalized_at)} END"
+      end
       assignments << "metadata = #{runtime_merge_metadata(metadata)}" unless metadata.nil? || metadata.empty?
       assignments << "scheduled_at = CASE WHEN NOT (#{cancel_path}) THEN #{runtime_time(scheduled_at)} ELSE scheduled_at END" if scheduled_at
 
@@ -350,12 +380,12 @@ module River::Driver
       SQL
     end
 
-    def leader_acquire(id, ttl: 30, now: Time.now.utc)
+    def leader_acquire(id, ttl: 30, now: nil)
       transaction do
-        runtime_execute("DELETE FROM river_leader WHERE expires_at < #{runtime_time(now)}")
+        runtime_execute("DELETE FROM river_leader WHERE expires_at < #{runtime_now(now)}")
         sql = <<~SQL
           INSERT INTO river_leader (leader_id, elected_at, expires_at)
-          VALUES (#{runtime_quote(id)}, #{runtime_time(now)}, #{runtime_time(now + ttl)})
+          VALUES (#{runtime_quote(id)}, #{runtime_now(now)}, #{runtime_now(now, plus: ttl)})
           ON CONFLICT (name) DO NOTHING
         SQL
         if runtime_postgres?
@@ -375,10 +405,10 @@ module River::Driver
       end
     end
 
-    def leader_renew(id, ttl: 30, now: Time.now.utc)
+    def leader_renew(id, ttl: 30, now: nil)
       runtime_query_rows(<<~SQL).any?
-        UPDATE river_leader SET expires_at = #{runtime_time(now + ttl)}
-        WHERE leader_id = #{runtime_quote(id)} AND expires_at >= #{runtime_time(now)}
+        UPDATE river_leader SET expires_at = #{runtime_now(now, plus: ttl)}
+        WHERE leader_id = #{runtime_quote(id)} AND expires_at >= #{runtime_now(now)}
         RETURNING leader_id
       SQL
     end
@@ -418,13 +448,13 @@ module River::Driver
         .map { |row| runtime_queue_from_row(row) }
     end
 
-    def queue_pause(name, now: Time.now.utc)
+    def queue_pause(name, now: nil)
       transaction do
         filter = (name == "*") ? "true" : "name = #{runtime_quote(name)}"
         changed = runtime_query_rows(<<~SQL)
           UPDATE river_queue
-          SET paused_at = CASE WHEN paused_at IS NULL THEN #{runtime_time(now)} ELSE paused_at END,
-              updated_at = CASE WHEN paused_at IS NULL THEN #{runtime_time(now)} ELSE updated_at END
+          SET paused_at = CASE WHEN paused_at IS NULL THEN #{runtime_now(now)} ELSE paused_at END,
+              updated_at = CASE WHEN paused_at IS NULL THEN #{runtime_now(now)} ELSE updated_at END
           WHERE #{filter}
           RETURNING #{runtime_queue_columns}
         SQL
@@ -433,12 +463,12 @@ module River::Driver
       end
     end
 
-    def queue_resume(name, now: Time.now.utc)
+    def queue_resume(name, now: nil)
       transaction do
         filter = (name == "*") ? "true" : "name = #{runtime_quote(name)}"
         changed = runtime_query_rows(<<~SQL)
           UPDATE river_queue
-          SET updated_at = CASE WHEN paused_at IS NOT NULL THEN #{runtime_time(now)} ELSE updated_at END,
+          SET updated_at = CASE WHEN paused_at IS NOT NULL THEN #{runtime_now(now)} ELSE updated_at END,
               paused_at = NULL
           WHERE #{filter}
           RETURNING #{runtime_queue_columns}
@@ -448,12 +478,12 @@ module River::Driver
       end
     end
 
-    def queue_update(name, metadata:, now: Time.now.utc)
+    def queue_update(name, metadata:, now: nil)
       raise ArgumentError, "metadata must be a Hash" unless metadata.is_a?(Hash)
 
       transaction do
         row = runtime_query_rows(<<~SQL).first
-          UPDATE river_queue SET metadata = #{runtime_json(metadata)}, updated_at = #{runtime_time(now)}
+          UPDATE river_queue SET metadata = #{runtime_json(metadata)}, updated_at = #{runtime_now(now)}
           WHERE name = #{runtime_quote(name)} RETURNING #{runtime_queue_columns}
         SQL
         if row
@@ -463,12 +493,12 @@ module River::Driver
       end
     end
 
-    def queue_upsert(name, metadata: {}, now: Time.now.utc)
+    def queue_upsert(name, metadata: {}, now: nil)
       raise ArgumentError, "metadata must be a Hash" unless metadata.is_a?(Hash)
 
       row = runtime_query_rows(<<~SQL).first
         INSERT INTO river_queue (name, created_at, metadata, updated_at)
-        VALUES (#{runtime_quote(name)}, #{runtime_time(now)}, #{runtime_json(metadata)}, #{runtime_time(now)})
+        VALUES (#{runtime_quote(name)}, #{runtime_now(now)}, #{runtime_json(metadata)}, #{runtime_now(now)})
         ON CONFLICT (name) DO UPDATE SET updated_at = excluded.updated_at
         RETURNING #{runtime_queue_columns}
       SQL
@@ -537,7 +567,7 @@ module River::Driver
       runtime_query_jobs(<<~SQL, tolerate_decode_errors: true)
         UPDATE river_job
         SET attempt = CASE WHEN attempt < #{River::MAX_ATTEMPTS_LIMIT} THEN attempt + 1 ELSE attempt END,
-            attempted_at = #{runtime_time(now)},
+            attempted_at = #{runtime_now(now)},
             attempted_by = #{attempted_by_sql},
             state = 'running'
         WHERE id IN (
@@ -751,6 +781,16 @@ module River::Driver
       end
     end
 
+    # The current time as SQL, `plus` a number of seconds. Like River for Go,
+    # this is the database's own time unless the caller passes one, since clients
+    # on different machines share a database but not a clock.
+    private def runtime_now(now, plus: 0)
+      return runtime_time(now + plus) if now
+      return plus.zero? ? "now()" : "now() + make_interval(secs => #{Float(plus)})" if runtime_postgres?
+
+      plus.zero? ? "datetime('now', 'subsec')" : "datetime('now', 'subsec', '#{Float(plus)} seconds')"
+    end
+
     private def runtime_nullable_time(value)
       value ? runtime_time(value) : "NULL"
     end
@@ -771,9 +811,13 @@ module River::Driver
 
     # Runtime transitions must retain corrupt rows so the worker can fail the
     # affected attempt without losing the rest of a claimed batch.
+    private def runtime_decode_job(row)
+      runtime_postgres? ? runtime_decode_postgres_job(row) : runtime_decode_sqlite_job(row)
+    end
+
     private def runtime_query_jobs(sql, tolerate_decode_errors: false)
       runtime_query_rows(sql).map do |row|
-        runtime_postgres? ? runtime_decode_postgres_job(row) : runtime_decode_sqlite_job(row)
+        runtime_decode_job(row)
       rescue River::JobRowDecodeError => error
         raise unless tolerate_decode_errors
 
@@ -847,7 +891,7 @@ module River::Driver
     # That state's bit is cleared to prevent this. The key and its other states are
     # kept so that the job is still unique if it's retried.
     private def runtime_schedule_postgres(now, max)
-      now = runtime_time(now)
+      now = runtime_now(now)
       runtime_query_rows(<<~SQL).map { |row| runtime_value(row, :queue) }
         WITH jobs_to_schedule AS (
             SELECT id, state, unique_key, unique_states, priority, scheduled_at
@@ -916,7 +960,7 @@ module River::Driver
       rows = runtime_query_rows(<<~SQL)
         SELECT id, queue, unique_key IS NOT NULL AS has_unique_key
         FROM river_job
-        WHERE state IN ('retryable', 'scheduled') AND scheduled_at <= #{runtime_time(now)}
+        WHERE state IN ('retryable', 'scheduled') AND scheduled_at <= #{runtime_now(now)}
         ORDER BY priority, scheduled_at, id
         LIMIT #{max}
       SQL
@@ -952,7 +996,7 @@ module River::Driver
       unless discarded.empty?
         runtime_execute(<<~SQL)
           UPDATE river_job
-          SET state = 'discarded', finalized_at = #{runtime_time(now)},
+          SET state = 'discarded', finalized_at = #{runtime_now(now)},
               metadata = #{runtime_merge_metadata("unique_key_conflict" => "scheduler_discarded")},
               unique_states = unique_states & ~(1 << 3)
           WHERE id IN (#{discarded.join(",")})

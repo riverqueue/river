@@ -60,6 +60,75 @@ RSpec.shared_examples "driver timestamp precision" do
       expect(queue.updated_at).to be > queue.created_at
     end
   end
+
+  [["ahead of", 3_600], ["behind", -3_600]].each do |name, skew|
+    context "when this client's clock is #{name} the database's" do
+      let(:database_time) { Time.now.utc - skew }
+
+      around do |example|
+        original = Time.method(:now)
+        Time.define_singleton_method(:now) { |**options| original.call(**options) + skew }
+        example.run
+      ensure
+        Time.define_singleton_method(:now, original) if original
+      end
+
+      it "elects leaders by the database's clock" do
+        expect(driver.leader_acquire("current", now: database_time)).to be true
+        expect(driver.leader_acquire("other")).to be false
+        expect(driver.leader_renew("current")).to be true
+        expect(driver.leader_acquire("other", now: database_time + 20)).to be false
+
+        driver.leader_release("current")
+        expect(driver.leader_acquire("expired", now: database_time - 60)).to be true
+        expect(driver.leader_renew("expired")).to be false
+        expect(driver.leader_acquire("other")).to be true
+      end
+
+      it "inserts, claims, cancels, and retries jobs by the database's clock" do
+        single = client.insert(DriverRuntimeArgs.new(1)).job
+        bulk = client.insert_many([DriverRuntimeArgs.new(2)]).first.job
+        expect([single, bulk].map(&:scheduled_at)).to all(be_within(60).of(database_time))
+
+        later = client.insert(DriverRuntimeArgs.new(3), scheduled_at: database_time + 1_800).job
+        driver.job_update(later.id, River::JobUpdateParams.new(state: :available))
+        claimed = driver.job_get_available(attempted_by: "worker", max: 10, queue: "default")
+        expect(claimed.map(&:id)).to contain_exactly(single.id, bulk.id)
+        expect(claimed.map(&:attempted_at)).to all(be_within(60).of(database_time))
+        expect(driver.job_claim(id: later.id, attempted_by: "worker")).to be_nil
+
+        expect(client.job_cancel(later.id).finalized_at).to be_within(60).of(database_time)
+        expect(client.job_retry(later.id).scheduled_at).to be_within(60).of(database_time)
+
+        next_due = client.insert(DriverRuntimeArgs.new(4)).job
+        client.insert(DriverRuntimeArgs.new(5), scheduled_at: database_time + 1_800)
+        expect(driver.job_get_next_due_id("default")).to eq(later.id)
+        driver.job_cancel(later.id)
+        expect(driver.job_get_next_due_id("default")).to eq(next_due.id)
+
+        client.job_cancel(single.id)
+        cancelled = driver.job_set_state_if_running(id: single.id, scheduled_at: database_time, state: "retryable")
+        expect(cancelled).to have_attributes(finalized_at: be_within(60).of(database_time), state: "cancelled")
+
+        client.job_cancel(bulk.id)
+        client_time = Time.now.utc
+        exhausted = driver.job_set_state_if_running(id: bulk.id, finalized_at: client_time, state: "discarded")
+        expect(exhausted).to have_attributes(finalized_at: driver.normalize_time(client_time), state: "cancelled")
+      end
+
+      it "records queue changes by the database's clock" do
+        near_database_time = be_within(60).of(database_time)
+
+        expect(driver.queue_upsert("clock")).to have_attributes(created_at: near_database_time, updated_at: near_database_time)
+        driver.queue_upsert("clock", now: database_time - 600)
+        expect(driver.queue_pause("clock").first).to have_attributes(paused_at: near_database_time, updated_at: near_database_time)
+        driver.queue_upsert("clock", now: database_time - 600)
+        expect(driver.queue_resume("clock").first).to have_attributes(paused_at: nil, updated_at: near_database_time)
+        driver.queue_upsert("clock", now: database_time - 600)
+        expect(driver.queue_update("clock", metadata: {}).updated_at).to near_database_time
+      end
+    end
+  end
 end
 
 RSpec.shared_examples "overflowing metadata counters" do
@@ -1156,8 +1225,9 @@ RSpec.shared_examples "driver job state machine" do
       )
 
       expect(updated).to have_attributes(
-        finalized_at: be_within(0.001).of(now), state: "cancelled",
-        scheduled_at: inserted.scheduled_at, attempt: 1,
+        # Like Go, an outcome that finalizes the job keeps its own time.
+        finalized_at: be_within(0.001).of(%w[cancelled completed discarded].include?(state) ? now + 10 : now),
+        state: "cancelled", scheduled_at: inserted.scheduled_at, attempt: 1,
         errors: contain_exactly(have_attributes(error: "worker failed"))
       )
     end

@@ -1145,7 +1145,7 @@ pub(crate) async fn standard_claim(
                 kinds: inner.fetch_kinds.as_deref(),
                 limit,
                 max_attempted_by: ATTEMPTED_BY_MAX,
-                now: Timestamp::now(),
+                now: None,
                 queue,
             };
             Ok(crate::database::sqlite::claim(connection, &params)

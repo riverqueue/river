@@ -23,7 +23,7 @@ class RactorTestDriver
         id: @rows.length + 1, args: JSON.parse(params.encoded_args), attempt: 0,
         created_at: Time.now.utc, kind: params.kind, max_attempts: params.max_attempts,
         metadata: params.metadata.dup, priority: params.priority, queue: params.queue,
-        scheduled_at: params.scheduled_at, state: params.state, tags: params.tags,
+        scheduled_at: params.scheduled_at || Time.now.utc, state: params.state, tags: params.tags,
         unique_key: params.unique_key, unique_states: params.unique_states
       )
       @rows[row.id] = row
@@ -78,9 +78,9 @@ class RactorTestDriver
 
   def queue_upsert(_name) = nil
 
-  def leader_acquire(_id, now:) = true
+  def leader_acquire(_id, now: nil) = true
 
-  def leader_renew(_id, now:) = true
+  def leader_renew(_id, now: nil) = true
 
   def leader_release(_id) = nil
 

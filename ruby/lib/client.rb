@@ -38,7 +38,7 @@ module River
       @config = config || Config.new
       @driver = driver
       @runtime = ClientRuntime.new(self, driver, @config)
-      @time_now_utc = -> { Time.now.utc } # for test time stubbing
+      @time_now_utc = nil # for test time stubbing
     end
 
     # Internal extension point used by separately packaged batch workers after
@@ -211,7 +211,7 @@ module River
       # database commits but before the driver returns. The runtime checks the
       # persisted state because the caller may still roll back this transaction.
       job.__completion_attempted = true
-      now = @time_now_utc.call
+      now = time_now_utc
       claimed = job.__claimed_row
       completed = @driver.job_complete(id: claimed.id, finalized_at: now, expected_job: claimed, metadata: job.metadata_updates, now: now)
       raise JobCancelError if completed == :cancelled
@@ -463,7 +463,7 @@ module River
       raise ArgumentError, "invalid queue name: #{queue.inspect}" unless queue.match?(QUEUE_NAME_REGEX) && queue.length < 128
 
       scheduled_at = insert_opts.scheduled_at || args_insert_opts.scheduled_at
-      now = @time_now_utc.call
+      now = time_now_utc
       state = validate_insert_state(insert_opts.state || args_insert_opts.state || ((scheduled_at && scheduled_at > now) ? JOB_STATE_SCHEDULED : JOB_STATE_AVAILABLE))
 
       insert_params = Driver::JobInsertParams.new(
@@ -474,7 +474,9 @@ module River
         metadata: (args_insert_opts.metadata || {}).merge(insert_opts.metadata || {}),
         priority: insert_opts.priority || args_insert_opts.priority || PRIORITY_DEFAULT,
         queue: queue,
-        scheduled_at: scheduled_at&.getutc || now,
+        # Like River for Go, a job without a schedule takes the database's
+        # current time, unless a test stubs the client's.
+        scheduled_at: scheduled_at&.getutc || @time_now_utc&.call,
         state: state,
         tags: validate_tags(insert_opts.tags || args_insert_opts.tags || [])
       )
@@ -490,6 +492,10 @@ module River
         insert_params.scheduled_at = default_scheduled_at.getutc
       end
       insert_params
+    end
+
+    private def time_now_utc
+      @time_now_utc&.call || Time.now.utc
     end
 
     private def make_unique_key_and_bitmask(insert_params, unique_opts)
@@ -510,7 +516,7 @@ module River
       if unique_opts.by_period && unique_opts.by_period != 0
         raise ArgumentError, "by_period should not be less than 1 second" if unique_opts.by_period < 1
 
-        lower_period_bound = truncate_time(insert_params.scheduled_at || @time_now_utc.call, unique_opts.by_period).utc
+        lower_period_bound = truncate_time(insert_params.scheduled_at || Time.now.utc, unique_opts.by_period).utc
 
         unique_key += "&period=#{lower_period_bound.strftime("%FT%TZ")}"
       end

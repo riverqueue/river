@@ -401,7 +401,6 @@ module River
         expected_job: row,
         finalized_at: final ? now : nil,
         metadata: job.metadata_updates,
-        now: now,
         scheduled_at: scheduled_at,
         state: state
       )
@@ -556,7 +555,7 @@ module River
         end
 
         now = Time.now.utc
-        leader = leader ? @driver.leader_renew(@config.id, now: now) : @driver.leader_acquire(@config.id, now: now)
+        leader = leader ? @driver.leader_renew(@config.id) : @driver.leader_acquire(@config.id)
         @mutex.synchronize do
           @leader = leader
           @resign_requested = false unless leader

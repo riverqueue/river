@@ -8,7 +8,7 @@ module River
     @config: Config
     @driver: _Driver
     @runtime: ClientRuntime
-    @time_now_utc: ^() -> Time
+    @time_now_utc: (^() -> Time)?
 
     attr_reader config: Config
     attr_reader driver: _Driver
@@ -64,6 +64,7 @@ module River
 
     private def insert_and_check_unique_job: (Driver::JobInsertParams) -> JobInsertResult
     private def make_insert_params: (jobArgs, InsertOpts, ?Time?) -> Driver::JobInsertParams
+    private def time_now_utc: () -> Time
     private def make_unique_key_and_bitmask: (Driver::JobInsertParams, UniqueOpts) -> [String, String]
     private def run_insert_plugins: (Array[Driver::JobInsertParams]) { () -> Array[JobInsertResult] } -> Array[JobInsertResult]
     private def truncate_time: (Time, Integer | Rational) -> Time
