@@ -2208,15 +2208,16 @@ func (c *Client[TTx]) notifyProducerWithoutListenerJobFetchForQueues(queues []st
 	}
 }
 
-// InsertManyFast inserts many jobs at once using Postgres' `COPY FROM` mechanism,
-// making the operation quite fast and memory efficient. Each job is inserted as
+// InsertManyFast inserts many jobs at once without returning them, making the
+// operation quite fast and memory efficient, especially with the `riverpgxv5`
+// driver, which uses Postgres' `COPY FROM` mechanism. Each job is inserted as
 // an InsertManyParams tuple, which takes job args along with an optional set of
 // insert options, which override insert options provided by an
 // JobArgsWithInsertOpts.InsertOpts implementation or any client-level defaults.
 // The provided context is used for the underlying Postgres inserts and can be
 // used to cancel the operation or apply a timeout.
 //
-//	count, err := client.InsertMany(ctx, []river.InsertManyParams{
+//	count, err := client.InsertManyFast(ctx, []river.InsertManyParams{
 //		{Args: BatchInsertArgs{}},
 //		{Args: BatchInsertArgs{}, InsertOpts: &river.InsertOpts{Priority: 3}},
 //	})
@@ -2224,8 +2225,12 @@ func (c *Client[TTx]) notifyProducerWithoutListenerJobFetchForQueues(queues []st
 //		// handle error
 //	}
 //
-// Unlike with `InsertMany`, unique conflicts cannot be handled gracefully. If a
-// unique constraint is violated, the operation will fail and no jobs will be inserted.
+// Unlike with `InsertMany`, the jobs skipped for a unique conflict can't be told
+// apart from inserted ones, and what happens on a conflict depends on the driver.
+// With `riverpgxv5`, `COPY FROM` can't skip a job, so the operation fails with a
+// unique violation and no jobs are inserted. With `riverdatabasesql` and
+// `riversqlite`, conflicting jobs are skipped and the returned count doesn't
+// include them.
 func (c *Client[TTx]) InsertManyFast(ctx context.Context, params []InsertManyParams) (int, error) {
 	if !c.driver.PoolIsSet() {
 		return 0, errNoDriverDBPool
@@ -2253,15 +2258,16 @@ func (c *Client[TTx]) InsertManyFast(ctx context.Context, params []InsertManyPar
 	return len(res), nil
 }
 
-// InsertManyFastTx inserts many jobs at once using Postgres' `COPY FROM`
-// mechanism, making the operation quite fast and memory efficient. Each job is
-// inserted as an InsertManyParams tuple, which takes job args along with an
-// optional set of insert options, which override insert options provided by an
+// InsertManyFastTx inserts many jobs at once without returning them, making the
+// operation quite fast and memory efficient, especially with the `riverpgxv5`
+// driver, which uses Postgres' `COPY FROM` mechanism. Each job is inserted as
+// an InsertManyParams tuple, which takes job args along with an optional set of
+// insert options, which override insert options provided by an
 // JobArgsWithInsertOpts.InsertOpts implementation or any client-level defaults.
 // The provided context is used for the underlying Postgres inserts and can be
 // used to cancel the operation or apply a timeout.
 //
-//	count, err := client.InsertManyTx(ctx, tx, []river.InsertManyParams{
+//	count, err := client.InsertManyFastTx(ctx, tx, []river.InsertManyParams{
 //		{Args: BatchInsertArgs{}},
 //		{Args: BatchInsertArgs{}, InsertOpts: &river.InsertOpts{Priority: 3}},
 //	})
@@ -2273,9 +2279,12 @@ func (c *Client[TTx]) InsertManyFast(ctx context.Context, params []InsertManyPar
 // changes. An inserted job isn't visible to be worked until the transaction
 // commits, and if the transaction rolls back, so too is the inserted job.
 //
-// Unlike with `InsertManyTx`, unique conflicts cannot be handled gracefully. If
-// a unique constraint is violated, the operation will fail and no jobs will be
-// inserted.
+// Unlike with `InsertManyTx`, the jobs skipped for a unique conflict can't be
+// told apart from inserted ones, and what happens on a conflict depends on the
+// driver. With `riverpgxv5`, `COPY FROM` can't skip a job, so the operation fails
+// with a unique violation and no jobs are inserted, which also aborts tx. With
+// `riverdatabasesql` and `riversqlite`, conflicting jobs are skipped and the
+// returned count doesn't include them.
 func (c *Client[TTx]) InsertManyFastTx(ctx context.Context, tx TTx, params []InsertManyParams) (int, error) {
 	insertParams, err := c.insertManyParams(params)
 	if err != nil {
