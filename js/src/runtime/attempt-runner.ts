@@ -35,7 +35,7 @@ import type { JobArgsTransformer } from "../job-args-transform.js";
 import { transformJobArgsForRead } from "../job-args-transform.js";
 import { decodeJobArgs } from "../job-definition.js";
 import type { JobRow } from "../job.js";
-import type { JsonObject } from "../json.js";
+import type { JsonObject, JsonValue } from "../json.js";
 import { toJsonObject } from "../json.js";
 import type { Logger } from "../logger.js";
 import { createWorkLogger } from "../logger.js";
@@ -294,7 +294,7 @@ export class AttemptRunner {
       error: "Stuck job rescued by JobRescuer",
       trace: "",
     };
-    if (job.metadata.cancel_attempted_at !== undefined) {
+    if (isTimestamp(job.metadata.cancel_attempted_at)) {
       return {
         error,
         finalizedAt: now,
@@ -999,6 +999,23 @@ export class AttemptRunner {
 /** The key identifying one attempt: the job ID and its claiming client. */
 function attemptKey(id: bigint, attemptedBy: string): string {
   return `${id}:${attemptedBy}`;
+}
+
+/** A complete RFC 3339 time, of which `Temporal.Instant` accepts less. */
+const RFC_3339 =
+  /^\d{4}-\d\d-\d\dT\d\d:\d\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
+
+/** Go's zero time, which stands for no time. */
+const GO_ZERO_TIME = Temporal.Instant.from("0001-01-01T00:00:00Z");
+
+/** Whether a metadata value is an RFC 3339 time, as a cancellation writes. */
+function isTimestamp(value: JsonValue | undefined): boolean {
+  if (typeof value !== "string" || !RFC_3339.test(value)) return false;
+  try {
+    return !Temporal.Instant.from(value).equals(GO_ZERO_TIME);
+  } catch {
+    return false;
+  }
 }
 
 /** Abort `controller` with a timeout error after `timeoutMs`; returns the disposer. */

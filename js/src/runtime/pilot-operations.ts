@@ -15,6 +15,7 @@ import type {
   RuntimeJobCleanupParams,
   RuntimeJobRescue,
   RuntimeLeader,
+  RuntimeLog,
   RuntimeMaintenanceBatch,
 } from "../driver.js";
 import {
@@ -324,7 +325,8 @@ export class PilotOperations<Transaction = unknown> {
     attemptedBefore: Temporal.Instant,
     afterId: bigint,
     limit: number,
-    batch: RuntimeMaintenanceBatch
+    batch: RuntimeMaintenanceBatch,
+    log: RuntimeLog
   ): Promise<readonly JobRow[]> {
     const standard = async (): Promise<readonly JobRow[]> =>
       (await driver.maintenanceGetStuck?.(
@@ -332,7 +334,8 @@ export class PilotOperations<Transaction = unknown> {
         attemptedBefore,
         afterId,
         limit,
-        batch
+        batch,
+        log
       )) ?? [];
     const interceptor = this.#intercept.getStuck?.bind(this.#intercept);
     if (interceptor === undefined) return standard();
@@ -437,8 +440,12 @@ export class PilotOperations<Transaction = unknown> {
   ): Promise<number> {
     const interceptor = this.#intercept.rescue?.bind(this.#intercept);
     if (interceptor === undefined) {
+      // Like in Go, stopping cancels the update, but it has no time limit.
       return Promise.resolve(
-        driver.maintenanceRescue?.(leader, attemptedBefore, jobs) ?? 0
+        driver.maintenanceRescue?.(leader, attemptedBefore, jobs, undefined, {
+          signal,
+          timeoutMs: null,
+        }) ?? 0
       );
     }
     const database = this.#requireDatabase();

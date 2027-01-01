@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- River now rebuilds its indexes daily on SQLite too, like River for Go. The `reindexerIndexNames` and `reindexerSchedule` settings apply, but `reindexerTimeout` doesn't, because SQLite can't stop a rebuild. River logs a warning for configured indexes that don't exist, which on SQLite includes those of the default indexes that are only on Postgres. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- When a worker's or the client's `retryPolicy` throws, or returns something that isn't a `Temporal.Instant`, is in the past, or is after the year 9999, River now logs an error and uses the default schedule. Previously, nothing was logged, and the client's policy decided when a worker's failed. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - ⚠️ **Breaking:** Job arguments can now be any JSON value, not just an object, so TypeScript code that reads fields from unchecked arguments no longer compiles. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 
   **If your jobs have an object schema, you probably don't need to change anything.** The type of `job.args` in their workers is the same as before. You need to make changes if you read argument fields in a `decode` function, in a worker for a job without a schema or decoder, or from `job.rawArgs` or a job row such as a `client.jobs.get()` result.
@@ -45,6 +47,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed one stuck job with unusual data keeping every other stuck job from being rescued. This could happen with a rescue count in its metadata that wasn't a small whole number, a timestamp that SQLite couldn't read, or a retry date past the year 9999 on Postgres. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- The reindexer now goes on to the other indexes when it can't rebuild one, such as when a large index takes longer than `reindexerTimeout`. It also logs a warning when it skips an index because an earlier attempt left artifacts behind, which previously stopped that index from being rebuilt without any notice. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Scheduling, rescuing, and cleaning no longer pause when the system clock is set back. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed a stopping leader on Postgres holding up the next client's election until its maintenance query finished, which could take up to 30 seconds. The same happened when a maintenance query took longer than node-postgres's `query_timeout`. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Running jobs can now be cancelled by another client while their own client stops gracefully. Previously, the cancellation was never noticed and the job ran to completion. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 - A slow leadership resignation no longer holds up cancellations and other notifications. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 - Running jobs are now checked for cancellations once a minute even with notifications, in case one is lost. [PR #1653](https://github.com/riverqueue/river/pull/1653).

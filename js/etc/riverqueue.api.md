@@ -1815,11 +1815,14 @@ export interface MaintenanceOptions {
   readonly queueCleanerInterval?: DurationInput;
   /** Delete queues nothing has reported for this long. */
   readonly queueRetention?: DurationInput;
-  /** Indexes rebuilt by the Postgres reindexer. */
+  /**
+   * Indexes rebuilt by the reindexer. Ones that don't exist are logged and
+   * skipped, such as Postgres's on SQLite.
+   */
   readonly reindexerIndexNames?: readonly string[];
-  /** When the Postgres reindexer runs next after a given instant. */
+  /** When the reindexer runs next after a given instant. */
   readonly reindexerSchedule?: ReindexerSchedule;
-  /** Bound on one index rebuild. */
+  /** Bound on one index rebuild. SQLite can't stop one, so it has no effect there. */
   readonly reindexerTimeout?: DurationInput | null;
   /**
    * Rescue a running job whose attempt started longer ago than this (jobs
@@ -2380,7 +2383,7 @@ export type RegisteredTransaction = [keyof RiverTransactionRegistry] extends [
 ## `REINDEXER_INDEX_NAMES_DEFAULT`
 
 ```ts
-/** Postgres indexes River rebuilds by default to control table bloat. */
+/** Indexes River rebuilds by default to control table bloat. */
 export declare const REINDEXER_INDEX_NAMES_DEFAULT: readonly [
   "river_job_args_index",
   "river_job_kind",
@@ -3263,9 +3266,9 @@ export interface WorkerOptions {
   /**
    * When this worker's failed jobs run next. Consulted before the client's
    * `retryPolicy` once a job's arguments decode, both after a failed attempt
-   * and when the rescuer retries a stuck job. When it throws or returns
-   * something other than a `Temporal.Instant`, the client's policy decides; a
-   * time in the past uses River's default schedule.
+   * and when the rescuer retries a stuck job. When it throws, or returns
+   * something other than a `Temporal.Instant`, a time in the past, or one after
+   * the year 9999, River logs an error and uses its default schedule.
    */
   retryPolicy?: RetryPolicy;
   /**

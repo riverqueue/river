@@ -1,7 +1,33 @@
 # Intentional differences from Go
 
 River for JavaScript should behave like River for Go and run the same SQL. This
-page records where completing jobs differs, and why.
+page records where it differs, and why.
+
+## Maintenance
+
+On Postgres, every maintenance batch runs in a transaction that first locks the
+leader's row, so that it can't act after another client has been elected. Go has
+no such step. When a client stops or loses its leadership during a batch, River
+cancels the statement on the server, as Go does by cancelling its context.
+
+The queries are Go's, except that:
+
+- The rescuer takes its parameters from a common table expression, and returns a
+  constant for each job because it only needs to count them.
+- The cleaner keeps a state's jobs when its cutoff is null. Go passes a separate
+  flag for each state.
+- The reindexer starts its statement with the comment `/* river:reindex */`, by
+  which River recognizes it when it has to cancel it.
+- The rescuer skips stuck jobs on SQLite that it can't read at all, and treats a
+  timestamp it can't read as missing.
+- On SQLite, JSON columns are checked for malformed JSONB blobs as well as text,
+  so that one such value can't fail a whole query.
+
+`node:sqlite` can't interrupt a statement, so on SQLite `reindexerTimeout` has no
+effect, and the other maintenance timeouts don't stop one that has started.
+
+When an index can't be rebuilt, River emits a `maintenance_failed` event after
+it has tried the others. Go has no events for maintenance.
 
 ## Job completion
 

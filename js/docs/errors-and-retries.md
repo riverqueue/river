@@ -61,13 +61,13 @@ const client = new Client(new PgDriver(new Pool()), {
 });
 ```
 
-A policy that throws, or returns a time that is not a `Temporal.Instant` or
-is in the past, falls back to the default schedule.
+When a policy throws, or returns a time that is not a `Temporal.Instant`, is in
+the past, or is after the year 9999, River logs an error and uses the default
+schedule.
 
 A worker can set its own `retryPolicy`. It decides for that kind, both after a
 failed attempt and when the rescuer retries a stuck job, once the job's
-arguments decode; when it throws or returns something other than a
-`Temporal.Instant`, the client's policy decides:
+arguments decode:
 
 <!-- ts-setup
 import { defineJob, Workers } from "riverqueue";

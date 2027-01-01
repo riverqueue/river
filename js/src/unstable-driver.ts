@@ -153,6 +153,7 @@ export type {
   RuntimeJobCleanupParams,
   RuntimeJobRescue,
   RuntimeLeader,
+  RuntimeLog,
   RuntimeMaintenanceBatch,
   RuntimeNotification,
   RuntimeQueueCleanupParams,

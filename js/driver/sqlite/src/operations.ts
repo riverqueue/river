@@ -6,6 +6,7 @@ import type {
   JobCompletionResult,
   JobListParams,
   JobUpdateParams,
+  RuntimeLog,
 } from "riverqueue/unstable-driver";
 import type { JobListCursorValue } from "riverqueue/unstable-driver";
 import {
@@ -19,7 +20,7 @@ import { isExactJsonNumber } from "riverqueue";
 
 import {
   JOB_COLUMNS,
-  invalidJsonTextSql,
+  invalidJsonSql,
   nullableBytes,
   decodeJobRow,
   decodeJobRowPartial,
@@ -60,12 +61,15 @@ const MAX_ATTEMPTED_BY = 100;
  * SQL that appends the attempt error bound as `parameter` to `errors` like
  * Go's statements: SQL `NULL` starts a new array, and any other value that
  * isn't an array (another tool may have written one) is kept, wrapped in an
- * array, as a string when it is text that isn't valid JSON.
+ * array, as a string when it isn't valid JSON (in hex if it's a blob).
  */
 function appendErrorSql(parameter: string): string {
   return `CASE
-  WHEN ${invalidJsonTextSql("errors")}
-  THEN jsonb(json_array(errors, json(${parameter})))
+  WHEN ${invalidJsonSql("errors")}
+  THEN jsonb(json_array(
+    CASE typeof(errors) WHEN 'blob' THEN hex(errors) ELSE errors END,
+    json(${parameter})
+  ))
   WHEN coalesce(json_type(errors), 'array') <> 'array'
   THEN jsonb(json_array(json(errors), json(${parameter})))
   ELSE jsonb(json_insert(json(coalesce(errors, jsonb('[]'))), '$[#]', json(${parameter})))
@@ -74,12 +78,12 @@ END`;
 
 /**
  * `metadata` for metadata filters: SQL `NULL`, which matches no filter, when
- * it is text that isn't valid JSON.
+ * it isn't valid JSON.
  */
-const PREFILTER_METADATA_SQL = `(CASE WHEN ${invalidJsonTextSql("metadata")} THEN NULL ELSE metadata END)`;
+const PREFILTER_METADATA_SQL = `(CASE WHEN ${invalidJsonSql("metadata")} THEN NULL ELSE metadata END)`;
 
 /** SQL that is true when `metadata` can be read as JSON. */
-const VALID_METADATA_SQL = `NOT ${invalidJsonTextSql("metadata")}`;
+const VALID_METADATA_SQL = `NOT ${invalidJsonSql("metadata")}`;
 
 /**
  * Replace whole top-level values, including JSON null, like Postgres's `||`:
@@ -176,10 +180,10 @@ RETURNING ${JOB_COLUMNS}`;
  * Append the bound client ID to `attempted_by`, keeping the newest
  * `MAX_ATTEMPTED_BY - 1` (bound first) existing entries. Matches Go's
  * statement, except that a non-array value (Go may write JSON `null`) starts a
- * fresh array instead of producing `[null, id]`. Text that isn't valid JSON is
- * left in place, as in Go.
+ * fresh array instead of producing `[null, id]`. A value that isn't valid JSON
+ * is left in place, as Go does with text.
  */
-const ATTEMPTED_BY_APPEND_SQL = `CASE WHEN ${invalidJsonTextSql("attempted_by")}
+const ATTEMPTED_BY_APPEND_SQL = `CASE WHEN ${invalidJsonSql("attempted_by")}
 THEN attempted_by
 ELSE jsonb(json_insert(
   coalesce((
@@ -188,7 +192,7 @@ ELSE jsonb(json_insert(
       SELECT value FROM (
         SELECT key, value
         FROM json_each(
-          CASE WHEN ${invalidJsonTextSql("attempted_by")} THEN jsonb('[]')
+          CASE WHEN ${invalidJsonSql("attempted_by")} THEN jsonb('[]')
             WHEN json_type(attempted_by) IS 'array' THEN attempted_by
             ELSE jsonb('[]') END
         )
@@ -609,30 +613,63 @@ export function updateJob(
   return raw === undefined ? null : decodeJobRow(raw);
 }
 
-/** Fetch stuck running jobs in deterministic rescue order. */
+/** The names among `names` of indexes that exist. */
+export function existingIndexes(
+  database: DatabaseSync,
+  names: readonly string[]
+): ReadonlySet<unknown> {
+  const rows = resultStatement(
+    database,
+    `SELECT name FROM sqlite_master
+     WHERE type = 'index' AND name IN (SELECT value FROM json_each(?))`
+  ).all(JSON.stringify(names));
+  return new Set(rows.map((row) => row.name));
+}
+
+/**
+ * Fetch stuck running jobs in deterministic rescue order. Jobs that can't be
+ * read are logged to `log` and left out, so that they can't keep the rescuer
+ * from recovering the others.
+ */
 export function stuckJobs(
   database: DatabaseSync,
   params: {
     afterId?: bigint;
     attemptedBefore: Temporal.Instant;
     limit?: number;
-  }
+  },
+  log?: RuntimeLog
 ): readonly SqliteJobRow[] {
-  const afterId = validateInt64(params.afterId ?? 0n, "afterId");
+  let afterId = validateInt64(params.afterId ?? 0n, "afterId");
   const limit = validateSmallInteger(params.limit ?? 100, "limit", 0, 10_000);
-  if (limit === 0) return [];
-  return (
-    resultStatement(
-      database,
-      `SELECT ${JOB_COLUMNS} FROM river_job
+  const statement = resultStatement(
+    database,
+    `SELECT ${JOB_COLUMNS} FROM river_job
      WHERE state = 'running' AND id > ? AND attempted_at < ?
      ORDER BY id ASC LIMIT ?`
-    )
-      .all(afterId, sqliteTimestamp(params.attemptedBefore), limit)
-      // A row that can't be fully decoded is returned with those fields empty
-      // so it can't keep the rescuer from recovering every stuck job.
-      .map((raw) => decodeJobRowPartial(raw).job)
   );
+  const horizon = sqliteTimestamp(params.attemptedBefore);
+  const jobs: SqliteJobRow[] = [];
+  // Skipped jobs are made up for with later ones, because the rescuer takes a
+  // page with fewer jobs than the limit for the last one.
+  while (jobs.length < limit) {
+    const wanted = limit - jobs.length;
+    const rows = statement.all(afterId, horizon, wanted);
+    for (const raw of rows) {
+      afterId = raw.id as bigint;
+      try {
+        // Fields that can't be decoded are left empty.
+        jobs.push(decodeJobRowPartial(raw).job);
+      } catch (error: unknown) {
+        log?.error("River skipped a stuck job that it can't read", {
+          error: error instanceof Error ? error.message : String(error),
+          jobId: String(raw.id),
+        });
+      }
+    }
+    if (rows.length < wanted) break;
+  }
+  return jobs;
 }
 
 /**
