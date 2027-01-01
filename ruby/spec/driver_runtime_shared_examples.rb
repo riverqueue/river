@@ -874,6 +874,33 @@ RSpec.shared_examples "driver job state machine" do
     expect(driver.job_delete_if_running(untouched.id)).to be false
   end
 
+  # Returns the deleted jobs' values, in order.
+  def delete_many_in_order(**order) = driver.job_delete_many(River::JobListParams.new(kinds: ["driver_runtime"], **order)).map { |job| job.args["value"] }
+
+  def insert_finalized(value, time) = client.job_update(insert_job(value).id, finalized_at: time, state: "completed")
+
+  it "returns the jobs that it deletes from the earliest finalized to the latest, and then the rest" do
+    insert_finalized("late", now)
+    insert_job("unfinished")
+    insert_finalized("early", now - 10)
+    expect(delete_many_in_order(sort_by: :finalized_at, sort_order: :asc)).to eq(%w[early late unfinished])
+  end
+
+  it "returns the jobs that it deletes from the latest finalized to the earliest, and then the rest" do
+    insert_finalized("late", now)
+    insert_job("unfinished")
+    insert_finalized("early", now - 10)
+    expect(delete_many_in_order(sort_by: :finalized_at, sort_order: :desc)).to eq(%w[late early unfinished])
+  end
+
+  it "orders the jobs that it deletes by ID if they were finalized at the same time or not at all" do
+    insert_finalized("first", now)
+    insert_finalized("second", now)
+    insert_job("third")
+    insert_job("fourth")
+    expect(delete_many_in_order(sort_by: :finalized_at, sort_order: :desc)).to eq(%w[second first fourth third])
+  end
+
   it "retries exhausted finalized jobs but does not reset active attempts" do
     job = insert_job(1, max_attempts: 1, scheduled_at: now - 1)
     driver.job_get_available(attempted_by: "worker", max: 1, now: now, queue: "default")

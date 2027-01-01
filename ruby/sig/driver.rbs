@@ -233,7 +233,8 @@ module River
       def runtime_job_attempt_predicate: (untyped) -> String
       def runtime_job_columns: () -> String
       def runtime_job_list_without_params: () -> untyped
-      def runtime_job_list: (JobListParams, ?for_delete: bool) -> Array[JobRow]
+      def runtime_job_list: (JobListParams) -> Array[JobRow]
+      def runtime_job_list_clauses: (JobListParams, ?for_delete: bool) -> [String, String]
       def runtime_job_rows: (String) -> untyped
       def runtime_job_state_column: () -> String
       def runtime_json: (untyped) -> untyped
@@ -259,6 +260,9 @@ module River
       def runtime_raw_connection: () -> untyped
       def runtime_rescue_postgres: (untyped, untyped, untyped) -> untyped
       def runtime_rescue_sqlite: (untyped, untyped, untyped) -> untyped
+      def runtime_retry_assignments: (untyped) -> String
+      def runtime_retry_postgres: (Integer, untyped, String) -> untyped
+      def runtime_retry_sqlite: (Integer, untyped, String) -> untyped
       def runtime_returning_ids: (untyped) -> untyped
       def runtime_running_job_predicate: (untyped, ?expected_job: untyped, ?uncancelled: bool) -> String
       def runtime_schedule_postgres: (Time, Integer) -> Array[String]
