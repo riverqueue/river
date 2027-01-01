@@ -217,8 +217,6 @@ func (s *JobRescuer) runOnce(ctx context.Context) (*rescuerRunOnceResult, error)
 			return nil, fmt.Errorf("error fetching stuck jobs: %w", err)
 		}
 
-		s.reducedBatchSizeBreaker.ResetIfNotOpen()
-
 		s.TestSignals.FetchedBatch.Signal(struct{}{})
 		if len(stuckJobs) > 0 {
 			afterID = stuckJobs[len(stuckJobs)-1].ID
@@ -285,9 +283,17 @@ func (s *JobRescuer) runOnce(ctx context.Context) (*rescuerRunOnceResult, error)
 		if len(rescueManyParams.ID) > 0 {
 			_, err = s.rescueMany(ctx, &rescueManyParams)
 			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					s.reducedBatchSizeBreaker.Trip()
+				}
+
 				return nil, fmt.Errorf("error rescuing stuck jobs: %w", err)
 			}
 		}
+
+		// Only reset once the whole batch succeeds. Otherwise, each fetch would
+		// forget the previous update's timeout.
+		s.reducedBatchSizeBreaker.ResetIfNotOpen()
 
 		s.TestSignals.UpdatedBatch.Signal(struct{}{})
 
@@ -376,6 +382,9 @@ func (s *JobRescuer) makeRetryDecision(ctx context.Context, job *rivertype.JobRo
 }
 
 func (s *JobRescuer) rescueMany(ctx context.Context, params *riverdriver.JobRescueManyParams) (*struct{}, error) {
+	ctx, cancel := context.WithTimeout(ctx, riversharedmaintenance.TimeoutDefault)
+	defer cancel()
+
 	if pilot, ok := s.Config.Pilot.(riverpilot.PilotJobRescuer); ok {
 		return pilot.JobRescueMany(ctx, s.exec, params)
 	}

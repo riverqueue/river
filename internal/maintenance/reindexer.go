@@ -188,7 +188,10 @@ func (s *Reindexer) Start(ctx context.Context) error {
 }
 
 func (s *Reindexer) reindexableIndexNames(ctx context.Context) ([]string, error) {
-	indexesExist, err := s.exec.IndexesExist(ctx, &riverdriver.IndexesExistParams{
+	queryCtx, cancel := context.WithTimeout(ctx, riversharedmaintenance.TimeoutDefault)
+	defer cancel()
+
+	indexesExist, err := s.exec.IndexesExist(queryCtx, &riverdriver.IndexesExistParams{
 		IndexNames: s.Config.IndexNames,
 		Schema:     s.Config.Schema,
 	})

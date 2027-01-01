@@ -298,6 +298,8 @@ AND NOT EXISTS(SELECT 1 FROM pg_class a WHERE a.relnamespace=n.oid AND (a.relnam
 REINDEX INDEX CONCURRENTLY {index}
 -- name: periodic_scheduled_at
 UPDATE {schema}river_job SET scheduled_at=? WHERE id=?
+-- name: periodic_insert_timeout
+SET LOCAL statement_timeout = '30s'
 
 -- name: migration_line_delete
 DELETE FROM {schema}river_migration WHERE line=? AND version=?

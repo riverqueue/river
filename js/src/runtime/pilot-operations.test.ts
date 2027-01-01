@@ -459,7 +459,7 @@ describe("PilotOperations", () => {
         leader(),
         Temporal.Now.instant(),
         [rescue(7n), rescue(9n)],
-        new AbortController().signal
+        batch()
       )
     ).resolves.toBe(1);
     expect(bundle.log).toEqual(["begin tx1", "commit tx1"]);
@@ -494,11 +494,41 @@ describe("PilotOperations", () => {
           leader(),
           Temporal.Now.instant(),
           [rescue(7n), rescue(9n)],
-          new AbortController().signal
+          batch()
         )
       ).rejects.toBeInstanceOf(ExtensionError);
       expect(bundle.log).toEqual(["begin tx1", "rollback tx1"]);
     }
+  });
+
+  it("limits a rescue interceptor like River's own update", async () => {
+    const bundle = setup();
+    const ops = operations(bundle, {
+      // The interceptor's query never answers.
+      rescue: () => new Promise(() => undefined),
+    });
+    const driver = {
+      ...bundle.driver,
+      maintenanceTransaction: (
+        _leader: RuntimeLeader,
+        { signal, timeoutMs }: RuntimeMaintenanceBatch,
+        callback: (tx: Transaction) => Promise<unknown>
+      ) => {
+        void callback("tx");
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () =>
+            reject(new Error(`timed out after ${timeoutMs} ms`))
+          );
+        });
+      },
+    } as unknown as RuntimeDriver<Transaction>;
+
+    await expect(
+      ops.rescue(driver, leader(), Temporal.Now.instant(), [rescue(7n)], {
+        signal: AbortSignal.timeout(5),
+        timeoutMs: 5,
+      })
+    ).rejects.toThrow("timed out after 5 ms");
   });
 
   it("returns what River's rescue returned when the interceptor calls next", async () => {
@@ -513,7 +543,7 @@ describe("PilotOperations", () => {
         leader(),
         Temporal.Now.instant(),
         [rescue(7n)],
-        new AbortController().signal
+        batch()
       )
     ).resolves.toBe(1);
     expect(bundle.log).toEqual([

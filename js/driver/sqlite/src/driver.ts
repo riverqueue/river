@@ -1343,14 +1343,15 @@ export class SqliteRuntime implements RuntimeDriver<
     leader: RuntimeLeader,
     attemptedBefore: Temporal.Instant,
     jobs: readonly RuntimeJobRescue[],
-    options: InsertDriverOptions<DatabaseSync | SqliteRiverScope> = {}
+    options: InsertDriverOptions<DatabaseSync | SqliteRiverScope> = {},
+    batch?: RuntimeMaintenanceBatch
   ): Promise<number> {
     return (
       (await this.#withMaintenanceLeader(
         leader,
         "maintenance_rescue",
         (database) => rescueJobs(database, jobs, attemptedBefore).length,
-        undefined,
+        batch,
         options
       )) ?? 0
     );

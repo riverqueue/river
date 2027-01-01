@@ -2,7 +2,15 @@ import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import type { Client, ClientBase, Pool, PoolClient, QueryConfig } from "pg";
 import { types as globalPgTypes } from "pg";
-import { beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import {
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import {
   Client as RiverClient,
   ConfigurationError,
@@ -1033,78 +1041,199 @@ describe("PgDriver", () => {
     releaseFence();
   });
 
-  it("destroys a leader-fenced maintenance lease when its batch aborts", async () => {
-    const leased = mockLeasedPgClient();
-    // The connection went half-open after BEGIN: nothing else answers.
-    leased.query
-      .mockResolvedValueOnce({
-        command: "BEGIN",
-        fields: [],
-        oid: 0,
-        rowCount: 0,
-        rows: [],
-      })
-      .mockImplementation(() => new Promise(() => undefined));
-    const pool = {
-      ...mockPgClient(),
-      connect: vi.fn(async () => leased as unknown as PoolClient),
-      idleCount: 1,
-      options: { max: 4 },
-      totalCount: 1,
-    } as unknown as Pool;
-    const leaseDriver = testPgDriver(pool);
-    const abort = new AbortController();
-    const maintenance = leaseDriver.maintenanceSchedule(
-      {
+  it.each([
+    "maintenanceReindex",
+    "maintenanceSchedule",
+    "operationScope",
+  ] as const)(
+    "destroys a %s lease when its batch aborts",
+    async (operation) => {
+      const leased = mockLeasedPgClient();
+      // The connection went half-open after BEGIN: nothing else answers.
+      leased.query
+        .mockResolvedValueOnce({
+          command: "BEGIN",
+          fields: [],
+          oid: 0,
+          rowCount: 0,
+          rows: [],
+        })
+        .mockImplementation(() => new Promise(() => undefined));
+      const pool = {
+        ...mockPgClient(),
+        connect: vi.fn(async () => leased as unknown as PoolClient),
+        idleCount: 1,
+        options: { max: 4 },
+        totalCount: 1,
+      } as unknown as Pool;
+      const leaseDriver = testPgDriver(pool);
+      const abort = new AbortController();
+      const batch = { signal: abort.signal, timeoutMs: null };
+      const leader = {
         electedAt: CREATED_AT,
         expiresAt: CREATED_AT.add({ minutes: 1 }),
         leaderId: "leader",
-      },
-      {
-        allowInsertNotifications: allowEveryQueue,
-        limit: 10,
-        notificationHorizon: CREATED_AT,
-        now: CREATED_AT,
-        scheduledAtHorizon: CREATED_AT,
-      },
-      { signal: abort.signal, timeoutMs: null }
-    );
-    await vi.waitFor(() => expect(leased.query).toHaveBeenCalledTimes(2));
-    const reason = new Error("client is stopping");
-    abort.abort(reason);
+      };
+      // Only reindexing makes its own timeout, for its index lookups.
+      const timeout = vi
+        .spyOn(AbortSignal, "timeout")
+        .mockReturnValue(abort.signal);
+      onTestFinished(() => timeout.mockRestore());
+      const maintenance = {
+        maintenanceReindex: () =>
+          leaseDriver.maintenanceReindex(
+            leader,
+            ["river_job_kind"],
+            null,
+            new AbortController().signal
+          ),
+        maintenanceSchedule: () =>
+          leaseDriver.maintenanceSchedule(
+            leader,
+            {
+              allowInsertNotifications: allowEveryQueue,
+              limit: 10,
+              notificationHorizon: CREATED_AT,
+              now: CREATED_AT,
+              scheduledAtHorizon: CREATED_AT,
+            },
+            batch
+          ),
+        operationScope: () =>
+          leaseDriver.operationScope(undefined, () => Promise.resolve(), batch),
+      }[operation]();
+      await vi.waitFor(() => expect(leased.query).toHaveBeenCalledTimes(2));
+      const reason = new Error("client is stopping");
+      abort.abort(reason);
 
-    await expect(maintenance).rejects.toBe(reason);
-    expect(leased.release).toHaveBeenCalledWith(true);
-    expect(leased.query).toHaveBeenCalledTimes(2);
+      await expect(maintenance).rejects.toBe(reason);
+      expect(leased.release).toHaveBeenCalledWith(true);
+      expect(leased.query).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it("abandons a transaction cleanly whenever its batch aborts", async () => {
+    // Abort at each step up to the callback. Vitest reports a query left
+    // behind as an unhandled rejection.
+    for (let ticks = 0; ticks < 40; ticks++) {
+      const leased = mockLeasedPgClient();
+      leased.release.mockImplementation(() => {
+        leased.query.mockImplementation(() =>
+          Promise.reject(new Error("Client was closed and is not queryable"))
+        );
+      });
+      const abort = new AbortController();
+      const leaseDriver = testPgDriver({
+        ...mockPgClient(),
+        connect: () => {
+          void (async () => {
+            for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+            abort.abort(new Error("client is stopping"));
+          })();
+          return Promise.resolve(leased as unknown as PoolClient);
+        },
+        idleCount: 1,
+        options: { max: 4 },
+        totalCount: 1,
+      } as unknown as Pool);
+
+      await expect(
+        leaseDriver.operationScope(
+          undefined,
+          () => new Promise(() => undefined),
+          { signal: abort.signal, timeoutMs: null }
+        )
+      ).rejects.toThrow("client is stopping");
+      await vi.waitFor(() => expect(leased.release).toHaveBeenCalled());
+      if (leased.query.mock.calls.length > 0) {
+        expect(leased.release).toHaveBeenCalledWith(true);
+      }
+    }
+  });
+
+  it("starts no fenced callback once its batch aborts", async () => {
+    for (let ticks = 0; ticks < 60; ticks++) {
+      const leased = mockLeasedPgClient();
+      leased.query.mockResolvedValue({
+        command: "SELECT",
+        fields: [],
+        oid: 0,
+        rowCount: 1,
+        rows: [{ held: true }],
+      });
+      const abort = new AbortController();
+      const leaseDriver = testPgDriver({
+        ...mockPgClient(),
+        connect: () => {
+          void (async () => {
+            for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+            abort.abort(new Error("client is stopping"));
+          })();
+          return Promise.resolve(leased as unknown as PoolClient);
+        },
+        idleCount: 1,
+        options: { max: 4 },
+        totalCount: 1,
+      } as unknown as Pool);
+      const startedAborted: boolean[] = [];
+
+      await expect(
+        leaseDriver.maintenanceTransaction(
+          {
+            electedAt: Temporal.Now.instant(),
+            expiresAt: Temporal.Now.instant(),
+            leaderId: "client",
+          },
+          { signal: abort.signal, timeoutMs: null },
+          () => {
+            startedAborted.push(abort.signal.aborted);
+            return new Promise(() => undefined);
+          }
+        )
+      ).rejects.toThrow("client is stopping");
+      expect(startedAborted).not.toContain(true);
+    }
+  });
+
+  it("discards a connection whose transaction may have begun", async () => {
+    const leased = mockLeasedPgClient();
+    // node-postgres's own `query_timeout`, with the response still to come.
+    leased.query.mockRejectedValue(new Error("Query read timeout"));
+    const leaseDriver = testPgDriver({
+      ...mockPgClient(),
+      connect: () => Promise.resolve(leased as unknown as PoolClient),
+      idleCount: 1,
+      options: { max: 4 },
+      totalCount: 1,
+    } as unknown as Pool);
+
+    await expect(
+      leaseDriver.operationScope(undefined, () => Promise.resolve(), {
+        signal: new AbortController().signal,
+        timeoutMs: null,
+      })
+    ).rejects.toThrow("Query read timeout");
+    expect(leased.release).toHaveBeenCalledExactlyOnceWith(true);
   });
 
   it("supervises forcibly terminated reindex leases", async () => {
     const base = mockPgClient();
-    base.query.mockImplementation(async (config: QueryConfig<unknown[]>) => {
-      const rows = config.text.includes("AS index_name")
-        ? [{ exists: true, index_name: "river_job_kind" }]
-        : config.text.includes("AS artifact_name")
-          ? []
-          : [{ held: true }];
-      return {
-        command: "SELECT",
-        fields: [],
-        oid: 0,
-        rowCount: rows.length,
-        rows,
-      };
-    });
     const leased = mockLeasedPgClient();
     let releaseReindex!: () => void;
     leased.query.mockImplementation((config: QueryConfig<unknown[]>) => {
       const text = typeof config === "string" ? config : config.text;
-      if (text.includes("set_config")) {
+      if (!text.includes("REINDEX")) {
+        const rows = text.includes("AS index_name")
+          ? [{ exists: true, index_name: "river_job_kind" }]
+          : text.includes("AS artifact_name")
+            ? []
+            : [{ held: true }];
         return Promise.resolve({
           command: "SELECT",
           fields: [],
           oid: 0,
-          rowCount: 1,
-          rows: [],
+          rowCount: rows.length,
+          rows,
         });
       }
       return new Promise((resolve) => {
@@ -1138,6 +1267,12 @@ describe("PgDriver", () => {
       new AbortController().signal
     );
     await vi.waitFor(() => expect(releaseReindex).toBeTypeOf("function"));
+    // Both index lookups are limited.
+    expect(
+      leased.query.mock.calls.filter(([query]) =>
+        query.values?.includes("30000")
+      )
+    ).toHaveLength(2);
     leased.emit("error", failure);
 
     await expect(reindex).rejects.toBe(failure);

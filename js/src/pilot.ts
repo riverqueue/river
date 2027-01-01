@@ -245,7 +245,10 @@ export interface PilotStuckContext<Transaction> {
   readonly timeoutMs: number | null;
 }
 
-/** The rescuer's update of one page of stuck jobs. */
+/**
+ * The rescuer's update of one page of stuck jobs. Its transaction is fenced
+ * and bounded like {@link PilotDeleteBeforeContext}'s.
+ */
 export interface PilotRescueContext<
   Transaction,
 > extends PilotTransactionContext<Transaction> {

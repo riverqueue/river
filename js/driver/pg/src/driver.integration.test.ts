@@ -2813,7 +2813,7 @@ describe("PgDriver integration", () => {
     expect(deleted).not.toContain(recent);
   });
 
-  it("bounds scheduler, rescuer, and queue cleaner batches with a database timeout", async () => {
+  it("bounds periodic insert, scheduler, rescuer, and queue cleaner batches with a database timeout", async () => {
     const now = Temporal.Now.instant();
     const leader = (await driver.maintenanceLeaderAcquire(
       `${filePrefix}_batch_timeout`,
@@ -2845,6 +2845,30 @@ describe("PgDriver integration", () => {
       ).rejects.toMatchObject(timedOut);
       await expect(
         driver.maintenanceGetStuck(leader, now, 0n, 10, batch)
+      ).rejects.toMatchObject(timedOut);
+      await expect(
+        driver.maintenanceRescue(
+          leader,
+          now,
+          [
+            {
+              error: { at: now, attempt: 1, error: "stuck", trace: "" },
+              finalizedAt: null,
+              id: 1n,
+              scheduledAt: now,
+              state: "retryable",
+            },
+          ],
+          undefined,
+          batch
+        )
+      ).rejects.toMatchObject(timedOut);
+      await expect(
+        driver.operationScope(
+          undefined,
+          (tx) => driver.jobGet(1n, { tx }),
+          batch
+        )
       ).rejects.toMatchObject(timedOut);
       await expect(
         driver.maintenanceCleanQueues(

@@ -5,6 +5,7 @@ import type {
   RuntimeJobCleanupParams,
   RuntimeJobRescue,
   RuntimeLeader,
+  RuntimeMaintenanceBatch,
 } from "./driver.js";
 import { ConfigurationError } from "./errors.js";
 import type { RiverEvent } from "./events.js";
@@ -53,8 +54,6 @@ import {
 import { PilotOperations } from "./runtime/pilot-operations.js";
 
 const PERIODIC_KEEP_ALIVE_INTERVAL_MS = 10 * 60_000;
-/** How long one pass may go on starting inserts of periodic jobs that are due. */
-const PERIODIC_INSERT_LIMIT_MS = 30_000;
 const LEADER_LOCAL_DEADLINE_SAFETY_MS = 2_000;
 const LEADER_TTL_PADDING_MS = 10_000;
 const LEADER_RESIGN_ATTEMPTS = 3;
@@ -111,8 +110,9 @@ export interface MaintenanceSettings {
    */
   readonly leaderResignTimeoutMs?: number;
   /**
-   * Timeout of one batch for the scheduler, the rescuer's reads, and the
-   * queue and notification cleaners. Defaults to Go River's 30 s.
+   * Timeout of one batch for the scheduler, the rescuer, and the queue and
+   * notification cleaners, and of the periodic job enqueuer's queries.
+   * Defaults to Go River's 30 s.
    * @internal
    */
   readonly maintenanceTimeoutMs?: number;
@@ -261,6 +261,7 @@ export class RuntimeServices {
   readonly #batchers: Record<
     | "job_cleaner"
     | "notification_cleaner"
+    | "periodic"
     | "queue_cleaner"
     | "rescuer"
     | "scheduler",
@@ -304,6 +305,7 @@ export class RuntimeServices {
     this.#batchers = {
       job_cleaner: batcher(this.#maintenance.jobCleanerTimeoutMs),
       notification_cleaner: batcher(timeoutMs),
+      periodic: batcher(timeoutMs),
       queue_cleaner: batcher(timeoutMs),
       rescuer: batcher(timeoutMs),
       scheduler: batcher(timeoutMs),
@@ -767,10 +769,13 @@ export class RuntimeServices {
     signal: AbortSignal
   ): Promise<Map<string, Temporal.Instant> | null> {
     try {
+      const store = this.#periodicJobStore;
       const durableJobs =
-        this.#periodicJobStore === undefined
+        store === undefined
           ? []
-          : await this.#periodicJobStore.getAll({ signal });
+          : await this.#batchers.periodic.run(signal, (batch) =>
+              store.getAll({ signal: batch.signal })
+            );
       await this.#onPeriodicJobsStart({
         durableJobs: Object.freeze([...durableJobs]),
         periodicJobs: this.#periodicJobs,
@@ -825,12 +830,32 @@ export class RuntimeServices {
         });
       }
     }
-    const deadline = this.#timer.now() + PERIODIC_INSERT_LIMIT_MS;
+    return this.#batchers.periodic.run(signal, (bounds) =>
+      this.#insertPeriodicBatches(batch, items, term, signal, bounds)
+    );
+  }
+
+  /**
+   * Insert a batch's jobs together or, if that fails, one at a time. All of
+   * the inserts share the time limit in `bounds`.
+   */
+  async #insertPeriodicBatches(
+    batch: DuePeriodicBatch,
+    items: ReadonlyMap<DuePeriodicOccurrence, InsertManyItem>,
+    term: RuntimeLeader,
+    signal: AbortSignal,
+    bounds: RuntimeMaintenanceBatch
+  ): Promise<number> {
+    // Check the clock too, because SQLite can block the timer behind `bounds`.
+    const deadline = this.#timer.now() + (bounds.timeoutMs ?? Infinity);
+    const timeIsUp = () =>
+      bounds.signal.aborted || this.#timer.now() >= deadline;
     const together = await this.#insertPeriodicBatch(
       batch,
       items,
       term,
-      signal
+      signal,
+      bounds
     );
     if (together.error === undefined) return together.inserted;
     const runs = batch.split();
@@ -860,7 +885,7 @@ export class RuntimeServices {
       signal.throwIfAborted();
       // The failure may also come from the database, such as a lock timeout.
       // Don't hold up other schedules for long in that case.
-      if (this.#timer.now() >= deadline) {
+      if (timeIsUp()) {
         errors.push(
           new Error(`no time left for ${runs.length - index} periodic jobs`)
         );
@@ -870,12 +895,13 @@ export class RuntimeServices {
         run.batch,
         items,
         term,
-        signal
+        signal,
+        bounds
       );
       inserted += result.inserted;
       if (result.error === undefined) continue;
       errors.push(rejection(run.job, result.error));
-      if (!result.rejected) break;
+      if (!result.rejected && !timeIsUp()) break;
     }
     if (errors.length > 0) {
       throw new AggregateError(
@@ -889,16 +915,18 @@ export class RuntimeServices {
   /**
    * Insert a batch's jobs, with their insert middleware and hooks, and save
    * its next-run times in one transaction. An error is `rejected` when one of
-   * the jobs may have caused it. Otherwise the transaction couldn't be opened
-   * or committed, and a failed commit may have taken effect, so inserting its
-   * jobs again could duplicate them. SQLite opens the transaction at the first
-   * insert, so waiting too long for its write lock also counts as `rejected`.
+   * the jobs may have caused it. Otherwise time ran out, or the transaction
+   * couldn't be opened or committed, and a failed commit may have taken
+   * effect, so inserting its jobs again could duplicate them. SQLite opens the
+   * transaction at the first insert, so waiting too long for its write lock
+   * also counts as `rejected`.
    */
   async #insertPeriodicBatch(
     batch: DuePeriodicBatch,
     itemsByOccurrence: ReadonlyMap<DuePeriodicOccurrence, InsertManyItem>,
     term: RuntimeLeader,
-    signal: AbortSignal
+    signal: AbortSignal,
+    bounds: RuntimeMaintenanceBatch
   ): Promise<{ error?: Error; inserted: number; rejected: boolean }> {
     const items = batch.occurrences.flatMap(
       (occurrence) => itemsByOccurrence.get(occurrence) ?? []
@@ -919,15 +947,20 @@ export class RuntimeServices {
     try {
       const scope = this.#driver.operationScope?.bind(this.#driver);
       if (scope !== undefined) {
-        await scope(undefined, async (tx) => {
-          try {
-            if (items.length > 0) await this.#client.insertMany(items, { tx });
-            if (upserts.length > 0) await store?.upsertMany(tx, upserts);
-          } catch (error: unknown) {
-            rejected = true;
-            throw error;
-          }
-        });
+        await scope(
+          undefined,
+          async (tx) => {
+            try {
+              if (items.length > 0)
+                await this.#client.insertMany(items, { tx });
+              if (upserts.length > 0) await store?.upsertMany(tx, upserts);
+            } catch (error: unknown) {
+              rejected = !bounds.signal.aborted;
+              throw error;
+            }
+          },
+          bounds
+        );
       } else if (upserts.length > 0) {
         throw new ConfigurationError(
           "a periodic job store requires a driver with operation scopes"
@@ -955,7 +988,9 @@ export class RuntimeServices {
     if (periodicJobIds(this.#periodicJobs).length === 0) return;
     const ids = periodicJobKeepAliveIds(this.#periodicJobs);
     try {
-      await store.keepAliveAndReap(ids, { signal });
+      await this.#batchers.periodic.run(signal, (batch) =>
+        store.keepAliveAndReap(ids, { signal: batch.signal })
+      );
     } catch (error: unknown) {
       if (signal.aborted) return;
       this.#logger.error("River periodic job keep-alive failed", {
@@ -1197,18 +1232,21 @@ export class RuntimeServices {
     let total = 0;
     while (!signal.aborted && this.#ownsLeadership(term)) {
       const limit = batcher.batchSize;
-      // Like Go, the timeout bounds reading stuck jobs, not rescuing them.
-      const jobs = await batcher.run(signal, (batch) =>
-        this.#operations.getStuck(
-          this.#driver,
-          term,
-          attemptedBefore,
-          afterId,
-          limit,
-          batch
-        )
+      // Like Go, count the read and update as one batch. Otherwise each read
+      // would make the breaker forget the last update's timeout.
+      const jobs = await batcher.run(
+        signal,
+        (batch) =>
+          this.#operations.getStuck(
+            this.#driver,
+            term,
+            attemptedBefore,
+            afterId,
+            limit,
+            batch
+          ),
+        { finish: false }
       );
-      if (jobs.length === 0) break;
       const decisions = await mapConcurrentOrdered(
         jobs,
         RESCUE_DECISION_CONCURRENCY,
@@ -1219,13 +1257,17 @@ export class RuntimeServices {
         (decision): decision is RuntimeJobRescue => decision !== null
       );
       if (rescues.length > 0) {
-        total += await this.#operations.rescue(
-          this.#driver,
-          term,
-          attemptedBefore,
-          rescues,
-          signal
+        total += await batcher.run(signal, (batch) =>
+          this.#operations.rescue(
+            this.#driver,
+            term,
+            attemptedBefore,
+            rescues,
+            batch
+          )
         );
+      } else {
+        batcher.finish();
       }
       afterId = jobs.at(-1)?.id ?? afterId;
       if (jobs.length < limit) break;
