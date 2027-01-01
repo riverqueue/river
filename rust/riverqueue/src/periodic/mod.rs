@@ -7,15 +7,17 @@ pub use self::cron::{CronSchedule, CronScheduleParseError, CronTimeZone};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
+use futures_util::FutureExt;
 use jiff::Timestamp;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Client, Error, InsertOpts, JobArgs};
+use crate::{Client, Error, InsertOpts, JobArgs, error::panic_message};
 
 /// A schedule that calculates the next periodic run after a UTC instant.
 pub trait PeriodicSchedule: Send + Sync + 'static {
@@ -204,6 +206,22 @@ impl fmt::Debug for PeriodicJob {
             .debug_struct("PeriodicJob")
             .field("opts", &self.opts)
             .finish_non_exhaustive()
+    }
+}
+
+impl PeriodicJob {
+    /// Returns the next run time after `current`. A schedule that panics is
+    /// logged and doesn't run again until this client next becomes leader, so
+    /// it can't stop other periodic jobs.
+    fn next_run(&self, current: Timestamp) -> Option<Timestamp> {
+        catch_unwind(AssertUnwindSafe(|| self.schedule.next(current))).unwrap_or_else(|panic| {
+            tracing::error!(
+                error = panic_message(&panic),
+                periodic_job_id = self.opts.id,
+                "River periodic job schedule panicked; disabling the job until the next leadership term"
+            );
+            None
+        })
     }
 }
 
@@ -419,7 +437,7 @@ impl PeriodicJobs {
             for (handle, entry) in &mut registry.entries {
                 if entry.needs_initialization {
                     entry.needs_initialization = false;
-                    entry.next_run = entry.job.schedule.next(now);
+                    entry.next_run = entry.job.next_run(now);
                     if entry.job.opts.run_on_start {
                         due.push(DueJob {
                             advance_handle: None,
@@ -447,7 +465,11 @@ impl PeriodicJobs {
         };
 
         for due_job in due {
-            let result = (due_job.job.constructor)();
+            // A panic in a constructor, hook, or middleware fails only this
+            // occurrence, so other periodic jobs are still inserted.
+            let panicked = |panic| Error::runtime_context("periodic job", panic_message(&panic));
+            let result = catch_unwind(AssertUnwindSafe(|| (due_job.job.constructor)()))
+                .unwrap_or_else(|panic| Err(panicked(panic)));
             match result {
                 Ok(Some(insert)) => {
                     let mut opts = InsertOpts::resolve(
@@ -465,7 +487,9 @@ impl PeriodicJobs {
                     }
                     let insert = tokio::time::timeout(
                         INSERT_TIMEOUT,
-                        client.insert_periodic(insert, opts, due_job.target),
+                        AssertUnwindSafe(client.insert_periodic(insert, opts, due_job.target))
+                            .catch_unwind()
+                            .map(|result| result.unwrap_or_else(|panic| Err(panicked(panic)))),
                     );
                     let result = tokio::select! {
                         biased;
@@ -475,14 +499,14 @@ impl PeriodicJobs {
                     match result {
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) => {
-                            tracing::error!(error = %crate::error::Chain(&error), "River periodic job insertion failed");
+                            tracing::error!(error = %crate::error::Chain(&error), periodic_job_id = due_job.job.opts.id, "River periodic job insertion failed");
                         }
                         Err(_) => tracing::error!("River periodic job insertion timed out"),
                     }
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::error!(error = %crate::error::Chain(&error), "River periodic job constructor failed");
+                    tracing::error!(error = %crate::error::Chain(&error), periodic_job_id = due_job.job.opts.id, "River periodic job constructor failed");
                 }
             }
 
@@ -492,7 +516,7 @@ impl PeriodicJobs {
                     && !entry.needs_initialization
                     && entry.next_run == Some(due_job.target)
                 {
-                    entry.next_run = entry.job.schedule.next(due_job.target);
+                    entry.next_run = entry.job.next_run(due_job.target);
                 }
             }
         }
@@ -632,6 +656,69 @@ mod tests {
         assert_eq!(
             registry.entries.values().next().unwrap().next_run,
             Some(target + jiff::SignedDuration::from_secs(1))
+        );
+    }
+
+    /// A constructor or schedule that panics doesn't stop other jobs.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn panics_only_affect_their_own_job() {
+        struct PanickingSchedule;
+
+        impl PeriodicSchedule for PanickingSchedule {
+            fn next(&self, _current: Timestamp) -> Option<Timestamp> {
+                panic!("schedule")
+            }
+        }
+
+        let interval = || IntervalSchedule::new(Duration::from_secs(1)).unwrap();
+        let on_start = || PeriodicJobOpts::new().with_run_on_start(true);
+        let jobs = PeriodicJobs::from_jobs(
+            vec![
+                PeriodicJob::with_options(
+                    interval(),
+                    || -> TestArgs { panic!("constructor") },
+                    on_start(),
+                ),
+                PeriodicJob::new(PanickingSchedule, || TestArgs),
+                PeriodicJob::with_options(interval(), || TestArgs, on_start()),
+            ],
+            false,
+        )
+        .unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        riverqueue_migrate::SqliteMigrator::new(pool.clone())
+            .migrate_up()
+            .await
+            .unwrap();
+        let client = Client::builder(pool.clone()).build().unwrap();
+        let now = Timestamp::now();
+        let cancel = CancellationToken::new();
+
+        jobs.run_due(&client, now, &cancel).await;
+        jobs.run_due(&client, now + jiff::SignedDuration::from_secs(1), &cancel)
+            .await;
+
+        let inserted: i64 = sqlx::query_scalar("SELECT count(*) FROM river_job")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(inserted, 2);
+        // Only the job whose schedule panicked has no next run.
+        let registry = jobs.lock();
+        let mut scheduled = registry
+            .entries
+            .iter()
+            .map(|(handle, entry)| (*handle, entry.next_run.is_some()))
+            .collect::<Vec<_>>();
+        scheduled.sort_unstable();
+        assert_eq!(
+            scheduled.iter().map(|(_, has)| *has).collect::<Vec<_>>(),
+            [true, false, true]
         );
     }
 

@@ -23,7 +23,7 @@ use riverqueue::{
     JobListParams, JobRow, JobState, JobUpdateParams, MaintenanceConfig, PeriodicJob,
     PeriodicJobOpts, QueueConfig, QueueListParams, UniqueOpts, WorkContext, WorkError, WorkOutcome,
     Worker, WorkerTimeout, Workers,
-    database::{PostgresDatabase, PostgresReindexConfig, PostgresReindexSchedule},
+    database::{PostgresDatabase, ReindexConfig, ReindexSchedule},
 };
 use riverqueue_migrate::{Direction, MigrateOpts};
 use riverqueue_migrate::{MIGRATION_VERSION_LATEST, PostgresMigrator};
@@ -1291,9 +1291,9 @@ async fn maintenance_cleans_old_jobs_and_queues_and_reindexes() {
     cleanup_workers.add::<EchoArgs, _>(EchoWorker).unwrap();
     let cleanup_client = Client::builder(
         PostgresDatabase::new(pool.clone()).with_reindex(
-            PostgresReindexConfig::default()
+            ReindexConfig::default()
                 .with_index_names(["rust_maintenance_reindex_idx"])
-                .with_schedule(PostgresReindexSchedule::Interval(Duration::from_millis(50))),
+                .with_schedule(ReindexSchedule::Interval(Duration::from_millis(50))),
         ),
     )
     .id("rust-cleanup-client")
@@ -1656,7 +1656,7 @@ async fn rescuer_honors_worker_timeout_and_retry_overrides() {
     let client = Client::builder(
         PostgresDatabase::new(pool.clone())
             .with_schema(schema)
-            .with_reindex(PostgresReindexConfig::default().with_index_names([] as [&str; 0])),
+            .with_reindex(ReindexConfig::default().with_index_names([] as [&str; 0])),
     )
     .id("rust-rescuer-timeout-client")
     .job_timeout(Duration::from_millis(100))
@@ -1740,7 +1740,7 @@ async fn resumable_cursor_and_transactional_checkpoints() {
     let client = Client::builder(
         PostgresDatabase::new(pool.clone())
             .with_schema(schema)
-            .with_reindex(PostgresReindexConfig::default().with_index_names([] as [&str; 0])),
+            .with_reindex(ReindexConfig::default().with_index_names([] as [&str; 0])),
     )
     .id("rust-resumable-checkpoint-test")
     .maintenance(

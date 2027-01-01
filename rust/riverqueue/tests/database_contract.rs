@@ -71,6 +71,12 @@ fn transactions_implement_the_executor_contract() {
     ) = sqlite_transaction;
 }
 
+/// Compiles only while the constructor is const, which callers may rely on.
+#[cfg(feature = "sqlite")]
+const fn sqlite_database(pool: SqlitePool) -> SqliteDatabase {
+    SqliteDatabase::new(pool)
+}
+
 #[tokio::test]
 async fn pool_sources_preserve_backend_options() {
     #[cfg(feature = "postgres")]
@@ -90,7 +96,7 @@ async fn pool_sources_preserve_backend_options() {
         Some("river_other")
     );
     #[cfg(feature = "sqlite")]
-    let sqlite = require_source(SqliteDatabase::new(sqlite_pool.clone()));
+    let sqlite = require_source(sqlite_database(sqlite_pool.clone()));
     #[cfg(feature = "sqlite")]
     assert_eq!(sqlite.kind(), DatabaseKind::Sqlite);
     #[cfg(feature = "sqlite")]

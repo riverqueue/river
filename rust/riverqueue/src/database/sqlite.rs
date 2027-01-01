@@ -1708,7 +1708,7 @@ pub(crate) async fn stuck_jobs(
     after_id: i64,
     attempted_before: Timestamp,
     limit: i32,
-) -> Result<Vec<JobRow>, BackendError> {
+) -> Result<Vec<SqliteRow>, BackendError> {
     if limit <= 0 {
         return Ok(Vec::new());
     }
@@ -1723,13 +1723,12 @@ pub(crate) async fn stuck_jobs(
         LIMIT ?
         "#
     );
-    let records = sqlx::query(AssertSqlSafe(sql))
+    Ok(sqlx::query(AssertSqlSafe(sql))
         .bind(after_id)
         .bind(sqlite_time(attempted_before))
         .bind(limit)
         .fetch_all(&mut *connection)
-        .await?;
-    Ok(tolerant_rows(&records))
+        .await?)
 }
 
 /// Loads exactly the rescue candidates selected by an exact-version
@@ -1738,7 +1737,7 @@ pub(crate) async fn stuck_jobs(
 pub(crate) async fn jobs_by_ids(
     connection: &mut SqliteConnection,
     ids: &[i64],
-) -> Result<Vec<JobRow>, BackendError> {
+) -> Result<Vec<SqliteRow>, BackendError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1751,13 +1750,12 @@ pub(crate) async fn jobs_by_ids(
         }
     }
     query.push(") ORDER BY id ASC");
-    let records = query.build().fetch_all(&mut *connection).await?;
-    Ok(tolerant_rows(&records))
+    Ok(query.build().fetch_all(&mut *connection).await?)
 }
 
-/// Decodes rows for the rescuer, which like River Go's `JobGetStuck`
+/// Decodes rows for maintenance, which like River Go's `JobGetStuck`
 /// tolerates undecodable fields so a job stranded by one can be rescued.
-fn tolerant_rows(records: &[SqliteRow]) -> Vec<JobRow> {
+pub(crate) fn tolerant_rows(records: &[SqliteRow]) -> Vec<JobRow> {
     records
         .iter()
         .filter_map(|record| tolerant_row(decode_job_row(record)))
@@ -3161,7 +3159,7 @@ mod tests {
         let job2 = insert_test_job(&mut connection, JobState::Running, now).await;
         set_json_column(&mut connection, job1.id, "tags", r#"{"not":"an array"}"#).await;
 
-        let stuck = stuck_jobs(&mut connection, 0, now, 10).await.unwrap();
+        let stuck = tolerant_rows(&stuck_jobs(&mut connection, 0, now, 10).await.unwrap());
         assert_eq!(
             stuck.iter().map(|job| job.id).collect::<Vec<_>>(),
             [job1.id, job2.id]

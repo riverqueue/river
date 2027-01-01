@@ -246,6 +246,72 @@ impl RetryPolicy for RetryAnHourLater {
     }
 }
 
+/// Panics, or returns a delay that's longer than a timestamp can be.
+struct FailingRetryPolicy {
+    panics: bool,
+}
+
+impl RetryPolicy for FailingRetryPolicy {
+    fn next_retry(
+        &self,
+        _job: &JobRow,
+        _error: &riverqueue::WorkError,
+        _now: Timestamp,
+    ) -> Duration {
+        assert!(!self.panics, "retry policy");
+        Duration::MAX
+    }
+}
+
+/// A failed job whose retry policy panics is retried with the default policy
+/// rather than left `running`, and a delay that's too long is shortened.
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_retry_policies_still_retry() {
+    let delay = retry_at(FailingRetryPolicy { panics: true })
+        .await
+        .duration_since(Timestamp::now());
+    assert!(
+        (60..=90).contains(&delay.as_secs()),
+        "unexpected delay {delay:?}"
+    );
+    assert_eq!(
+        retry_at(FailingRetryPolicy { panics: false })
+            .await
+            .as_second(),
+        Timestamp::MAX.as_second()
+    );
+}
+
+async fn retry_at(policy: FailingRetryPolicy) -> Timestamp {
+    let database = TestDatabase::new(Duration::from_secs(5)).await;
+    let gate = Gate::default();
+    gate.release();
+    let client = Client::builder(database.pool.clone())
+        .queue("default", fast_queue())
+        .retry_policy(policy)
+        .workers(gated_workers(&gate))
+        .build()
+        .unwrap();
+    // The default policy waits about 81 seconds after three errors.
+    let job = client.insert(GatedArgs { fail: true }).await.unwrap();
+    set_json_column(
+        &database.pool,
+        job.id(),
+        "errors",
+        r#"[{"at":"2026-01-02T03:04:05Z","attempt":1,"error":"a","trace":""},
+            {"at":"2026-01-02T03:04:05Z","attempt":2,"error":"b","trace":""}]"#,
+    )
+    .await;
+    let mut run = client.start().unwrap();
+
+    wait_until(Duration::from_secs(10), "job retried", async || {
+        job_state(&database.pool, job.id()).await == "retryable"
+    })
+    .await;
+    run.stop().await.unwrap();
+    client.jobs().get(job.id()).await.unwrap().scheduled_at
+}
+
 async fn set_json_column(pool: &SqlitePool, id: i64, column: &str, json: &str) {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE river_job SET {column} = jsonb(?) WHERE id = ?"

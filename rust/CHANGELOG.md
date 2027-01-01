@@ -12,8 +12,19 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ⚠️ River no longer supports Postgres 14, which the Postgres project [stopped supporting](https://www.postgresql.org/support/versioning/) on November 12, 2026. The minimum version is now Postgres 15. Upgrade to it or a newer version, because River is no longer tested on Postgres 14. [PR #1674](https://github.com/riverqueue/river/pull/1674).
 
+### Added
+
+- SQLite clients that lead now rebuild River's indexes every day at midnight UTC, like River for Go. Configure or disable this with `SqliteDatabase::with_reindex`. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+
+### Changed
+
+- Renamed `PostgresReindexConfig` to `ReindexConfig` and `PostgresReindexSchedule` to `ReindexSchedule`, as they're now used for SQLite too. The former names still work, but are deprecated. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+
 ### Fixed
 
+- Fixed stuck jobs not being rescued while any one of them had a retry delay or timestamp too large to represent, or a `river:rescue_count` in its metadata that isn't a small integer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed a panic in a retry policy or a worker's `next_retry` leaving the failed job `running` until it was rescued, and then stopping the rescuer as well. River now logs the panic and uses its default retry policy. A retry delay that ends after the year 9999 now puts the job off until the end of that year, rather than for 292 years. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed a panic in a periodic job's constructor or schedule stopping all periodic jobs, and one in a `periodic_jobs_start` hook stopping all maintenance, until another client became leader. Only that job or hook is affected now, and any other maintenance service that panics is restarted. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed SQLite clients using their own clocks for leader election, fetching, and changes to jobs and queues. They now use SQLite's clock, like River for Go, so timestamps written by different clients of a database are comparable. [PR #1673](https://github.com/riverqueue/river/pull/1673).
 - Fixed uniqueness by arguments rejecting arguments that don't serialize to a JSON object, such as a list or string. They're now hashed whole, matching River for Go. If uniqueness is limited to selected fields, those fields match nothing in such arguments, so all of these jobs with the same kind count as duplicates. Unique keys for object arguments are unchanged. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 - Accept `sqlite:` URL hints in offline migration SQL export, matching migration commands and preserving the existing `sqlite://` forms. [PR #1588](https://github.com/riverqueue/river/pull/1588).

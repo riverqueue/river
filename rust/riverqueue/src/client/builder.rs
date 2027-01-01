@@ -11,7 +11,6 @@ use tokio::sync::{broadcast, watch};
 use crate::__private::Pilot;
 #[cfg(feature = "postgres")]
 use crate::SchemaName;
-#[cfg(feature = "postgres")]
 use crate::client::validate::validate_identifier;
 use crate::client::{ClientInner, EVENT_BUFFER_CAPACITY, InsertNotifyLimiter, validate_queue};
 use crate::database::Database;
@@ -728,28 +727,21 @@ impl ClientBuilder {
                 return Err(Error::configuration(format!("{name} must be positive")));
             }
         }
-        #[cfg(feature = "postgres")]
-        let reindex = self.database.postgres_reindex();
-        #[cfg(feature = "postgres")]
-        if reindex.is_some_and(|config| config.timeout().is_some_and(|timeout| timeout.is_zero())) {
+        let reindex = self.database.reindex();
+        if reindex.timeout().is_some_and(|timeout| timeout.is_zero()) {
             return Err(Error::configuration(
                 "reindexer timeout must be positive; use without_timeout to disable it".to_owned(),
             ));
         }
-        #[cfg(feature = "postgres")]
         if matches!(
-            reindex.map(crate::database::PostgresReindexConfig::schedule),
-            Some(crate::database::PostgresReindexSchedule::Interval(interval)) if interval.is_zero()
+            reindex.schedule(),
+            crate::database::ReindexSchedule::Interval(interval) if interval.is_zero()
         ) {
             return Err(Error::configuration(
                 "reindexer interval must be positive".to_owned(),
             ));
         }
-        #[cfg(feature = "postgres")]
-        for index_name in reindex
-            .into_iter()
-            .flat_map(crate::database::PostgresReindexConfig::index_names)
-        {
+        for index_name in reindex.index_names() {
             validate_identifier(index_name, "reindexer index")?;
         }
         if !self.queues.is_empty() && self.workers.kinds().is_empty() {
