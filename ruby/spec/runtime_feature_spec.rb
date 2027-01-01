@@ -602,7 +602,9 @@ RSpec.describe "River dynamic queues and maintenance features", database: :sqlit
       end
     end
     output = StringIO.new
-    client = build_client(worker, job_timeout: 10_800, rescue_stuck_jobs_after: 10_800, logger: Logger.new(output), queues: {"unused" => 1})
+    policy = Object.new
+    policy.define_singleton_method(:next_retry) { |_job, _error, now:| now + 1_000 }
+    client = build_client(worker, job_timeout: 10_800, rescue_stuck_jobs_after: 10_800, logger: Logger.new(output), queues: {"unused" => 1}, retry_policy: policy)
     now = Time.now.utc
     jobs = [0, nil, 20_000, 10_800, "invalid"].map do |timeout|
       row = client.insert(River::JobArgsHash.new("runtime_feature", {"timeout" => timeout}), scheduled_at: now - 14_400).job
@@ -643,7 +645,8 @@ RSpec.describe "River dynamic queues and maintenance features", database: :sqlit
     client.start
     wait_until { client.driver.job_get_by_id(expired.id).nil? && client.job_get(stuck.id).state != "running" }
 
-    expect(client.job_get(stuck.id)).to have_attributes(state: "retryable", scheduled_at: be > now)
+    # The default policy's first retry is so soon that it may be scheduled already.
+    expect(client.job_get(stuck.id)).to have_attributes(state: eq("retryable").or(eq("available")), scheduled_at: be > now)
     expect(output.string).to include("River retry scheduling failed", "broken rescue policy")
   end
 

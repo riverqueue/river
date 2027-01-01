@@ -570,6 +570,19 @@ RSpec.describe River::Maintenance do
     expect(batch_size.current).to eq(1_000)
   end
 
+  it "schedules smaller batches of jobs after timeouts" do
+    batches = []
+    driver.on(:job_schedule) do |max:, **|
+      batches << max
+      raise River::Driver::StatementTimeoutError if batches.length <= 3
+
+      0
+    end
+    3.times { expect { maintenance.send(:schedule_jobs, maintenance_term) }.to raise_error(River::Driver::StatementTimeoutError) }
+    maintenance.send(:schedule_jobs, maintenance_term)
+    expect(batches).to eq([10_000, 10_000, 10_000, 1_000])
+  end
+
   it "stops between batches when its term ends" do
     term = maintenance_term
     driver.on(:job_delete_finalized) { |max:, **|
