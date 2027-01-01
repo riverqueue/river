@@ -327,17 +327,19 @@ async fn polls_for_lost_queue_controls(backend: Backend, poll_only: bool) {
 
 /// A client without notifications cancels its running job once it polls the
 /// cancellation another client requested, including while it's stopping and
-/// waiting for that job.
+/// waiting for that job. So does a stopping client with notifications, which
+/// no longer receives them.
 async fn polls_for_remote_cancellation(backend: Backend) {
-    for while_stopping in [false, true] {
+    for (notifications, while_stopping) in [(false, false), (false, true), (true, true)] {
         let started = Arc::new(Semaphore::new(0));
-        let client = Client::builder(backend.database())
+        let mut builder = Client::builder(backend.database())
             .queue(riverqueue::QUEUE_DEFAULT, QueueConfig::new(1))
             .without_leader_election()
-            .without_notifications()
-            .workers(waiting_workers(&started))
-            .build()
-            .unwrap();
+            .workers(waiting_workers(&started));
+        if !notifications {
+            builder = builder.without_notifications();
+        }
+        let client = builder.build().unwrap();
         let other = Client::builder(backend.database()).build().unwrap();
         let mut events = client.subscribe(&[EventKind::JobCancelled]).unwrap();
         let mut run = client.start().unwrap();
@@ -352,7 +354,12 @@ async fn polls_for_remote_cancellation(backend: Backend) {
         if while_stopping {
             run.stopper().stop();
         }
-        other.jobs().cancel(id).await.unwrap();
+        if notifications {
+            // The listener could still receive a notification sent right now.
+            backend.request_cancellation_without_notification(id).await;
+        } else {
+            other.jobs().cancel(id).await.unwrap();
+        }
 
         let event = tokio::time::timeout(TIMEOUT, events.recv())
             .await
