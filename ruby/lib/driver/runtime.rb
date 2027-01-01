@@ -515,6 +515,19 @@ module River::Driver
       end
     end
 
+    # Records that a queue is in use. Returns false if it doesn't exist or, on Postgres, if another
+    # transaction is changing it.
+    def queue_touch(name, now: nil)
+      runtime_query_rows(<<~SQL).any?
+        UPDATE river_queue SET updated_at = #{runtime_now(now)}
+        WHERE name IN (
+          SELECT name FROM river_queue WHERE name = #{runtime_quote(name)}
+          #{"FOR UPDATE SKIP LOCKED" if runtime_postgres?}
+        )
+        RETURNING name
+      SQL
+    end
+
     def queue_upsert(name, metadata: {}, now: nil)
       raise ArgumentError, "metadata must be a Hash" unless metadata.is_a?(Hash)
 

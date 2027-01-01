@@ -509,6 +509,7 @@ module River
     CALLBACK_ERRORS: Array[singleton(Exception)]
     RFC3339_TIME: Regexp
     LATEST_RETRY: Time
+    QUEUE_REPORT_INTERVAL: Integer
 
     @client: Client
     @condition: ConditionVariable
@@ -525,6 +526,7 @@ module River
     @queue_configs: Hash[String, QueueConfig]
     @queue_generations: Hash[String, Integer]
     @queue_paused: Hash[String, bool]
+    @queue_reported_at: Hash[String, Float]
     @removed_queues: Hash[String, bool]
     @running: Hash[Integer, untyped]
     @started: bool

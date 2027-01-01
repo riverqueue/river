@@ -42,6 +42,7 @@ module River
     def queue_pause: (String, ?now: Time?) -> Array[Queue]
     def queue_resume: (String, ?now: Time?) -> Array[Queue]
     def queue_update: (String, metadata: Hash[untyped, untyped], ?now: Time?) -> Queue?
+    def queue_touch: (String, ?now: Time?) -> bool
     def queue_upsert: (String, ?metadata: Hash[untyped, untyped], ?now: Time?) -> Queue?
     def time_precision: () -> Rational
     def transaction: [T] () { () -> T } -> T
@@ -205,6 +206,7 @@ module River
       def queue_pause: (untyped, ?now: untyped) -> untyped
       def queue_resume: (untyped, ?now: untyped) -> untyped
       def queue_update: (untyped, metadata: untyped, ?now: untyped) -> untyped
+      def queue_touch: (untyped, ?now: untyped) -> untyped
       def queue_upsert: (untyped, ?metadata: untyped, ?now: untyped) -> untyped
 
       def time_precision: () -> Rational
