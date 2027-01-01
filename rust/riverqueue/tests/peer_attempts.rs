@@ -1736,6 +1736,49 @@ mod postgres {
         schema.cleanup().await;
     }
 
+    /// A coordinator waits for its peer's outcome to be stored, which a locked
+    /// row prevents, but that doesn't keep the client from stopping.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn locked_peers_do_not_block_stopping() {
+        let schema = PostgresSchema::new("peer_locked").await;
+        let options = schema.pool.connect_options();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_with((*options).clone().options([("lock_timeout", "100ms")]))
+            .await
+            .unwrap();
+        let builder =
+            Client::builder(PostgresDatabase::new(pool.clone()).with_schema(schema.schema.clone()));
+        let script: Script = Arc::new(|context, _row, env| {
+            Box::pin(async move {
+                env.claim(&context, Take::Claim, &env.peers).await.unwrap();
+                env.signals.raise("claimed");
+                env.gate.notified().await;
+                WorkOutcome::Complete
+            })
+        });
+        let run = Run::start(builder, db(&schema), 1, script).await;
+        run.env.signals.wait("claimed").await;
+        let (client, coordinator, peer) = (run.client.clone(), run.coordinator, run.env.peers[0]);
+        let mut lock = schema.pool.begin().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM {} WHERE id = $1 FOR UPDATE",
+            schema.table("river_job")
+        )))
+        .bind(peer)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+        run.env.gate.notify_one();
+
+        run.stop().await;
+        let state = async |id: i64| client.jobs().get(id).await.unwrap().state;
+        assert_eq!(state(coordinator).await, JobState::Completed);
+        assert_eq!(state(peer).await, JobState::Running);
+        lock.rollback().await.unwrap();
+        pool.close().await;
+        schema.cleanup().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn missing_outcomes_fail() {
         let schema = PostgresSchema::new("peer_missing").await;
