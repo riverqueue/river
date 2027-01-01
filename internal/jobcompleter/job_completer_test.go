@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/puddle/v2"
 	"github.com/stretchr/testify/require"
 
@@ -23,6 +26,7 @@ import (
 	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivershared/startstop"
 	"github.com/riverqueue/river/rivershared/testfactory"
+	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivertype"
 )
 
@@ -593,7 +597,7 @@ func TestBatchCompleter_BackpressureBeforeMaxBacklog(t *testing.T) {
 		return rows, nil
 	}
 
-	subscribeCh := make(chan []CompleterJobUpdated, 1)
+	subscribeCh := make(chan []CompleterJobUpdated, 10) // one per sub-batch
 	completer := NewBatchCompleter(riversharedtest.BaseServiceArchetype(t), "", execMock, &riverpilot.StandardPilot{}, subscribeCh)
 	completer.backlogWaitThreshold = 2
 	completer.completionMaxSize = 2
@@ -723,6 +727,342 @@ func TestBatchCompleter_BackpressureRequeuesBatchAfterCompletionFailure(t *testi
 	require.NoError(t, completer.handleBatch(ctx))
 	require.NoError(t, riversharedtest.WaitOrTimeout(t, errCh))
 }
+
+func TestBatchCompleter_RejectedResults(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	const numJobs = 25
+
+	type testBundle struct {
+		attempts    map[int64]int // number of tries to store each result on its own
+		errorsByID  map[int64]error
+		storedIDs   []int64
+		subscribeCh chan []CompleterJobUpdated
+	}
+
+	// Runs a test in a synctest bubble, in which time passes only while sleeping,
+	// and with a completer that has one batch of results waiting to be stored.
+	run := func(t *testing.T, completionMaxSize int, errorsByID map[int64]error, testFunc func(t *testing.T, completer *BatchCompleter, bundle *testBundle)) {
+		t.Helper()
+
+		synctest.Test(t, func(t *testing.T) {
+			t.Helper()
+
+			bundle := &testBundle{
+				attempts:    make(map[int64]int),
+				errorsByID:  errorsByID,
+				subscribeCh: make(chan []CompleterJobUpdated, 100),
+			}
+
+			execMock := &partialExecutorMock{}
+			execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+				if len(params.ID) == 1 {
+					bundle.attempts[params.ID[0]]++
+				}
+
+				jobRows := make([]*rivertype.JobRow, len(params.ID))
+				for i, id := range params.ID {
+					if err := bundle.errorsByID[id]; err != nil {
+						return nil, fmt.Errorf("error setting job state: %w", err)
+					}
+					jobRows[i] = &rivertype.JobRow{ID: id, State: params.State[i]}
+				}
+				bundle.storedIDs = append(bundle.storedIDs, params.ID...)
+				return jobRows, nil
+			}
+
+			completer := NewBatchCompleter(riversharedtest.BaseServiceArchetype(t), "", execMock, &riverpilot.StandardPilot{}, bundle.subscribeCh)
+			completer.completionMaxSize = completionMaxSize
+			for id := int64(1); id <= numJobs; id++ {
+				require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, riverdriver.JobSetStateCompleted(id, time.Now(), nil)))
+			}
+
+			testFunc(t, completer, bundle)
+		})
+	}
+
+	// Results other than the given ones must have been stored once and reported.
+	requireOthersStored := func(t *testing.T, bundle *testBundle, exceptIDs ...int64) {
+		t.Helper()
+
+		var expectedIDs, eventIDs []int64
+		for id := int64(1); id <= numJobs; id++ {
+			if !slices.Contains(exceptIDs, id) {
+				expectedIDs = append(expectedIDs, id)
+			}
+		}
+		for len(bundle.subscribeCh) > 0 {
+			for _, update := range <-bundle.subscribeCh {
+				eventIDs = append(eventIDs, update.Job.ID)
+			}
+		}
+		require.ElementsMatch(t, expectedIDs, bundle.storedIDs)
+		require.ElementsMatch(t, expectedIDs, eventIDs)
+	}
+
+	var (
+		rejectedErr    = &pgconn.PgError{Code: "22P05"} // null character
+		timeoutErr     = &pgconn.PgError{Code: "57014"}
+		unavailableErr = &pgconn.PgError{Code: "57P01"}
+	)
+
+	for _, completionMaxSize := range []int{5_000, 10} {
+		t.Run(fmt.Sprintf("DroppedWithMaxSize%d", completionMaxSize), func(t *testing.T) {
+			t.Parallel()
+
+			run(t, completionMaxSize, map[int64]error{3: rejectedErr, 4: rejectedErr, numJobs: rejectedErr}, func(t *testing.T, completer *BatchCompleter, bundle *testBundle) {
+				t.Helper()
+
+				start := time.Now()
+				require.NoError(t, completer.handleBatch(ctx))
+				require.Zero(t, time.Since(start)) // doesn't pause between tries
+
+				requireOthersStored(t, bundle, 3, 4, numJobs)
+				for id := range bundle.errorsByID {
+					require.Equal(t, numRetries, bundle.attempts[id])
+				}
+				require.Zero(t, completer.backlogSizeLocked())
+			})
+		})
+
+		// Other results are stored while two jobs' rows are locked by someone else.
+		// Those two are kept, and stored once the rows are released.
+		t.Run(fmt.Sprintf("RequeuedAfterStatementTimeoutWithMaxSize%d", completionMaxSize), func(t *testing.T) {
+			t.Parallel()
+
+			run(t, completionMaxSize, map[int64]error{3: timeoutErr, numJobs: timeoutErr}, func(t *testing.T, completer *BatchCompleter, bundle *testBundle) {
+				t.Helper()
+
+				start := time.Now()
+				require.ErrorIs(t, completer.handleBatch(ctx), timeoutErr)
+				requireOthersStored(t, bundle, 3, numJobs)
+				for id := range bundle.errorsByID {
+					require.Equal(t, 1, bundle.attempts[id])
+					require.Contains(t, completer.setStateParams, id)
+				}
+				require.Len(t, completer.setStateParams, 2)
+
+				// Results that came in since then are stored with one statement,
+				// before those that timed out are tried again.
+				var calls [][]int64
+				execMock := completer.exec.(*partialExecutorMock) //nolint:forcetypeassert
+				setStateFunc := execMock.JobSetStateIfRunningManyFunc
+				execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+					calls = append(calls, params.ID)
+					return setStateFunc(ctx, params)
+				}
+				newIDs := []int64{101, 102, 103}
+				for _, id := range newIDs {
+					require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, riverdriver.JobSetStateCompleted(id, time.Now(), nil)))
+				}
+				require.ErrorIs(t, completer.handleBatch(ctx), timeoutErr)
+				require.Len(t, calls, 4) // new ones, both that timed out, and each half
+				require.ElementsMatch(t, newIDs, calls[0])
+				require.Len(t, <-bundle.subscribeCh, len(newIDs))
+				require.Len(t, completer.setStateParams, 2)
+
+				clear(bundle.errorsByID)
+				require.NoError(t, completer.handleBatch(ctx))
+				require.Len(t, bundle.storedIDs, numJobs+len(newIDs))
+				require.Len(t, <-bundle.subscribeCh, 2)
+				require.Empty(t, completer.setStateParams)
+
+				require.Zero(t, time.Since(start)) // never pauses
+			})
+		})
+
+		// The database becomes unavailable after some results were stored. Only
+		// the rest are tried again.
+		t.Run(fmt.Sprintf("OnlyUnstoredRequeuedWithMaxSize%d", completionMaxSize), func(t *testing.T) {
+			t.Parallel()
+
+			run(t, completionMaxSize, map[int64]error{3: rejectedErr}, func(t *testing.T, completer *BatchCompleter, bundle *testBundle) {
+				t.Helper()
+
+				execMock := completer.exec.(*partialExecutorMock) //nolint:forcetypeassert
+				setStateFunc := execMock.JobSetStateIfRunningManyFunc
+				execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+					if len(bundle.storedIDs) > 0 {
+						return nil, unavailableErr
+					}
+					return setStateFunc(ctx, params)
+				}
+
+				require.ErrorIs(t, completer.handleBatch(ctx), unavailableErr)
+				require.NotEmpty(t, bundle.storedIDs)
+				for _, id := range bundle.storedIDs {
+					require.NotContains(t, completer.setStateParams, id)
+				}
+
+				_, rejectedRequeued := completer.setStateParams[3] // otherwise already dropped
+				numDropped := 1
+				if rejectedRequeued {
+					numDropped = 0
+				}
+				require.Len(t, completer.setStateParams, numJobs-len(bundle.storedIDs)-numDropped)
+
+				numEvents := 0
+				for len(bundle.subscribeCh) > 0 {
+					numEvents += len(<-bundle.subscribeCh)
+				}
+				require.Len(t, bundle.storedIDs, numEvents)
+			})
+		})
+	}
+
+	t.Run("UnavailableDatabaseKeepsBatchTogether", func(t *testing.T) {
+		t.Parallel()
+
+		run(t, 5_000, map[int64]error{3: unavailableErr}, func(t *testing.T, completer *BatchCompleter, bundle *testBundle) {
+			t.Helper()
+
+			require.ErrorIs(t, completer.handleBatch(ctx), unavailableErr)
+			require.Empty(t, bundle.attempts)
+			require.Empty(t, bundle.storedIDs)
+			require.Equal(t, numJobs, completer.backlogSizeLocked())
+		})
+	})
+}
+
+// More results than it takes to start another batch right away keep failing. The
+// completer must still stop, after storing those that it can.
+func TestBatchCompleter_StopsWhileResultsFail(t *testing.T) {
+	t.Parallel()
+
+	const (
+		failDuration = time.Hour // ends so that the test can't hang
+		numFailing   = 150
+		numHealthy   = 50
+	)
+
+	test := func(t *testing.T, err error, affectsAll bool) (int, map[int64]int) {
+		t.Helper()
+
+		var (
+			attempts   = make(map[int64]int) // while stopping, and on its own
+			ctx        = context.Background()
+			numStored  int
+			start      = time.Now()
+			stopping   atomic.Bool
+			completeID = func(completer *BatchCompleter, id int64) {
+				require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, riverdriver.JobSetStateCompleted(id, time.Now(), nil)))
+			}
+		)
+
+		execMock := &partialExecutorMock{}
+		execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+			time.Sleep(time.Millisecond) // lets time pass even if the completer doesn't pause
+			if stopping.Load() && len(params.ID) == 1 {
+				attempts[params.ID[0]]++
+			}
+			if time.Since(start) < failDuration && (affectsAll || slices.ContainsFunc(params.ID, func(id int64) bool { return id <= numFailing })) {
+				return nil, err
+			}
+			numStored += len(params.ID)
+			return sliceutil.Map(params.ID, func(id int64) *rivertype.JobRow {
+				return &rivertype.JobRow{ID: id, State: rivertype.JobStateCompleted}
+			}), nil
+		}
+
+		completer := NewBatchCompleter(riversharedtest.BaseServiceArchetype(t), "", execMock, &riverpilot.StandardPilot{}, make(chan []CompleterJobUpdated, 1_000))
+		for id := range int64(numFailing) {
+			completeID(completer, id+1)
+		}
+		require.NoError(t, completer.Start(ctx))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+
+		for id := range int64(numHealthy) {
+			completeID(completer, numFailing+id+1)
+		}
+
+		stopping.Store(true)
+		startStop := time.Now()
+		completer.Stop()
+		require.Less(t, time.Since(startStop), 30*time.Second)
+		return numStored, attempts
+	}
+
+	t.Run("StatementTimeouts", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			numStored, attempts := test(t, &pgconn.PgError{Code: "55P03"}, false)
+			require.Equal(t, numHealthy, numStored)
+			for id := range int64(numFailing) {
+				// One more if a batch was being handled when the completer was stopped.
+				require.Contains(t, []int{numRetries, numRetries + 1}, attempts[id+1])
+			}
+		})
+	})
+
+	t.Run("UnavailableDatabase", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			numStored, _ := test(t, &pgconn.PgError{Code: "57P01"}, true)
+			require.Zero(t, numStored)
+		})
+	})
+}
+
+func TestIsResultRejectedError(t *testing.T) {
+	t.Parallel()
+
+	for _, err := range []error{
+		nil,
+		context.DeadlineExceeded,
+		io.ErrUnexpectedEOF,
+		&pgconn.PgError{},
+		&pgconn.PgError{Code: "08006"},
+		&pgconn.PgError{Code: "21000"}, // cardinality violation
+		&pgconn.PgError{Code: "25006"}, // read-only transaction
+		&pgconn.PgError{Code: "26000"}, // unknown prepared statement
+		&pgconn.PgError{Code: "3F000"}, // unknown schema
+		&pgconn.PgError{Code: "40P01"}, // deadlock
+		&pgconn.PgError{Code: "42P01"}, // unknown table
+		&pgconn.PgError{Code: "53300"}, // too many connections
+		&pgconn.PgError{Code: "55P03"}, // lock timeout
+		&pgconn.PgError{Code: "57014"}, // statement timeout
+		&pgconn.PgError{Code: "57P01"}, // shutting down
+		&pgconn.PgError{Code: "XX000"}, // internal error
+		sqliteNoTableError{},
+		sqliteStubError(5),         // SQLITE_BUSY
+		sqliteStubError(6),         // SQLITE_LOCKED
+		sqliteStubError(8),         // SQLITE_READONLY
+		sqliteStubError(10 | 1<<8), // SQLITE_IOERR_READ
+		sqliteStubError(13),        // SQLITE_FULL
+		sqliteStubError(14),        // SQLITE_CANTOPEN
+	} {
+		require.False(t, isResultRejectedError(err), "%v", err)
+	}
+
+	for _, err := range []error{
+		&pgconn.PgError{Code: "22P05"}, // null character
+		&pgconn.PgError{Code: "23514"}, // check violation
+		&pgconn.PgError{Code: "44000"}, // check option violation
+		&pgconn.PgError{Code: "54001"}, // too deep JSON
+		&pgconn.PgError{Code: "P0001"}, // raised by a trigger
+		sqliteStubError(1),             // SQLITE_ERROR, including malformed JSON
+		sqliteStubError(19 | 1<<8),     // SQLITE_CONSTRAINT_CHECK
+	} {
+		require.True(t, isResultRejectedError(fmt.Errorf("wrapped: %w", err)), "%v", err)
+	}
+}
+
+// sqliteStubError is an error with a SQLite result code, like modernc's.
+type sqliteStubError int
+
+func (e sqliteStubError) Code() int     { return int(e) }
+func (e sqliteStubError) Error() string { return fmt.Sprintf("SQLite error %d", int(e)) }
+
+// sqliteNoTableError has the same code as an error about a statement's values.
+type sqliteNoTableError struct{}
+
+func (sqliteNoTableError) Code() int     { return 1 }
+func (sqliteNoTableError) Error() string { return "SQL logic error: no such table: river_job (1)" }
 
 func TestBatchCompleter_NonRetryableCompletionFailureDoesNotRequeueBatch(t *testing.T) {
 	t.Parallel()
