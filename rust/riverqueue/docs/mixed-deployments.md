@@ -104,6 +104,14 @@ in every process. Go clients sharing a SQLite file with Rust should open it with
 `_txlock=immediate` so that transactions that read before writing don't fail
 with `SQLITE_BUSY` when a Rust process commits in between.
 
+## Differences from River for Go
+
+- A Rust client logs a panic in maintenance and carries on, where Go's process
+  ends. A periodic job whose schedule panics isn't scheduled again until the
+  client next becomes leader.
+- The reindexer's default indexes on SQLite leave out the three that only
+  exist on Postgres. Go warns about them on each run.
+
 ## Rolling deployment
 
 1. Confirm that the Go and Rust clients support the same schema and job protocol, then run migrations.

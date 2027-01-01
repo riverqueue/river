@@ -22,7 +22,6 @@ mod maintainer;
 mod periodic_enqueuer;
 #[cfg(feature = "postgres")]
 mod postgres;
-#[cfg(feature = "postgres")]
 mod reindexer;
 mod rescuer;
 mod scheduler;

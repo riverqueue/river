@@ -5,10 +5,10 @@
 //! remain non-generic while preventing an accidental public driver SPI.
 
 use std::fmt;
-#[cfg(feature = "postgres")]
+#[cfg(feature = "sqlite")]
+use std::sync::LazyLock;
 use std::time::Duration;
 
-#[cfg(feature = "postgres")]
 use jiff::civil::Time;
 pub use riverqueue_migrate::{SchemaName, SchemaNameError};
 #[cfg(feature = "postgres")]
@@ -217,7 +217,7 @@ impl fmt::Display for DatabaseKind {
 pub struct PostgresDatabase {
     capabilities: postgres_capabilities::CapabilitiesCache,
     pool: PgPool,
-    reindex: PostgresReindexConfig,
+    reindex: ReindexConfig,
     schema: SchemaName,
 }
 
@@ -229,7 +229,7 @@ impl PostgresDatabase {
         Self {
             capabilities: postgres_capabilities::CapabilitiesCache::default(),
             pool,
-            reindex: PostgresReindexConfig::default(),
+            reindex: ReindexConfig::default(),
             schema: SchemaName::current(),
         }
     }
@@ -249,7 +249,7 @@ impl PostgresDatabase {
     /// Returns the database with Postgres's periodic concurrent index
     /// rebuilding configured.
     #[must_use]
-    pub fn with_reindex(mut self, reindex: PostgresReindexConfig) -> Self {
+    pub fn with_reindex(mut self, reindex: ReindexConfig) -> Self {
         self.reindex = reindex;
         self
     }
@@ -263,7 +263,7 @@ impl PostgresDatabase {
 
     /// Returns Postgres reindexer configuration.
     #[must_use]
-    pub const fn reindex(&self) -> &PostgresReindexConfig {
+    pub const fn reindex(&self) -> &ReindexConfig {
         &self.reindex
     }
 
@@ -293,23 +293,22 @@ impl fmt::Debug for PostgresDatabase {
     }
 }
 
-/// Postgres-specific concurrent reindexer configuration.
-#[cfg(feature = "postgres")]
+/// Configuration of the periodic rebuilding of River's indexes.
 #[derive(Clone, Debug)]
-pub struct PostgresReindexConfig {
+pub struct ReindexConfig {
     index_names: Vec<String>,
     /// Whether [`Self::with_index_names`] replaced River's default list.
     /// Add-on crates extend only a default list, so a custom schedule or
     /// timeout doesn't discard their indexes.
     index_names_explicit: bool,
-    schedule: PostgresReindexSchedule,
+    schedule: ReindexSchedule,
     timeout: Option<Duration>,
 }
 
-#[cfg(feature = "postgres")]
-impl PostgresReindexConfig {
+impl ReindexConfig {
     /// Appends add-on indexes unless the caller chose index names
     /// explicitly, including an empty list that disables the service.
+    #[cfg(feature = "postgres")]
     fn extend_default_index_names(&mut self, names: impl IntoIterator<Item = impl Into<String>>) {
         if self.index_names_explicit {
             return;
@@ -322,15 +321,31 @@ impl PostgresReindexConfig {
         }
     }
 
-    /// Returns configured index names.
+    /// Returns configured index names. The default includes indexes that
+    /// River creates only on Postgres, which a SQLite client leaves out.
     #[must_use]
     pub fn index_names(&self) -> &[String] {
         &self.index_names
     }
 
+    /// Returns the index names to rebuild on SQLite.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sqlite_index_names(&self) -> Vec<&str> {
+        const POSTGRES_ONLY: [&str; 3] = [
+            "river_job_args_index",
+            "river_job_metadata_index",
+            "river_job_pkey",
+        ];
+        self.index_names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| self.index_names_explicit || !POSTGRES_ONLY.contains(name))
+            .collect()
+    }
+
     /// Returns the reindex schedule.
     #[must_use]
-    pub const fn schedule(&self) -> PostgresReindexSchedule {
+    pub const fn schedule(&self) -> ReindexSchedule {
         self.schedule
     }
 
@@ -352,7 +367,7 @@ impl PostgresReindexConfig {
 
     /// Replaces the reindex schedule.
     #[must_use]
-    pub const fn with_schedule(mut self, schedule: PostgresReindexSchedule) -> Self {
+    pub const fn with_schedule(mut self, schedule: ReindexSchedule) -> Self {
         self.schedule = schedule;
         self
     }
@@ -375,8 +390,7 @@ impl PostgresReindexConfig {
     }
 }
 
-#[cfg(feature = "postgres")]
-impl Default for PostgresReindexConfig {
+impl Default for ReindexConfig {
     fn default() -> Self {
         Self {
             index_names: vec![
@@ -389,35 +403,47 @@ impl Default for PostgresReindexConfig {
                 "river_job_unique_idx".to_owned(),
             ],
             index_names_explicit: false,
-            schedule: PostgresReindexSchedule::default(),
+            schedule: ReindexSchedule::default(),
             timeout: Some(Duration::from_mins(1)),
         }
     }
 }
 
-/// Schedule used by Postgres's concurrent reindexer.
-#[cfg(feature = "postgres")]
+/// When River rebuilds its indexes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub enum PostgresReindexSchedule {
+pub enum ReindexSchedule {
     /// Run each day at the supplied UTC wall-clock time.
     DailyUtc(Time),
     /// Run after each elapsed interval from client startup.
     Interval(Duration),
 }
 
-#[cfg(feature = "postgres")]
-impl Default for PostgresReindexSchedule {
+impl Default for ReindexSchedule {
     fn default() -> Self {
         Self::DailyUtc(Time::MIN)
     }
 }
+
+/// Former name of [`ReindexConfig`].
+#[cfg(feature = "postgres")]
+#[deprecated(since = "0.7.0", note = "renamed to `ReindexConfig`")]
+pub type PostgresReindexConfig = ReindexConfig;
+
+// Not an alias, which variants can't be imported from. The compiler doesn't warn
+// about deprecated re-exports, so only the documentation says it.
+/// Former name of [`ReindexSchedule`]. Deprecated.
+#[cfg(feature = "postgres")]
+#[doc(no_inline)]
+pub use self::ReindexSchedule as PostgresReindexSchedule;
 
 /// A SQLite source and its backend-specific River options.
 #[cfg(feature = "sqlite")]
 #[derive(Clone)]
 pub struct SqliteDatabase {
     pool: SqlitePool,
+    /// `None` for the default, so that `new` can be const.
+    reindex: Option<ReindexConfig>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -425,13 +451,33 @@ impl SqliteDatabase {
     /// Uses a SQLite pool.
     #[must_use]
     pub const fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            reindex: None,
+        }
     }
 
     /// Returns the underlying SQLx pool.
     #[must_use]
     pub const fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Returns the database with its periodic index rebuilding configured.
+    ///
+    /// SQLite can't rebuild an index concurrently, so each rebuild locks out
+    /// other writers until it finishes or its timeout passes.
+    #[must_use]
+    pub fn with_reindex(mut self, reindex: ReindexConfig) -> Self {
+        self.reindex = Some(reindex);
+        self
+    }
+
+    /// Returns the reindexer configuration.
+    #[must_use]
+    pub fn reindex(&self) -> &ReindexConfig {
+        static DEFAULT: LazyLock<ReindexConfig> = LazyLock::new(ReindexConfig::default);
+        self.reindex.as_ref().unwrap_or(&DEFAULT)
     }
 }
 
@@ -440,6 +486,7 @@ impl fmt::Debug for SqliteDatabase {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SqliteDatabase")
+            .field("reindex", self.reindex())
             .finish_non_exhaustive()
     }
 }

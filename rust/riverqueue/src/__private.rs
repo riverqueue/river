@@ -186,7 +186,7 @@ pub fn sqlite_timestamp(time: Timestamp) -> String {
 /// Adds an add-on crate's indexes to Postgres's default reindexer list.
 ///
 /// Names already in the list are skipped. A caller who chose index names
-/// explicitly with `PostgresReindexConfig::with_index_names`, including an
+/// explicitly with `ReindexConfig::with_index_names`, including an
 /// empty list that disables the reindexer, keeps exactly that list. A
 /// custom schedule or timeout alone still receives add-on indexes. SQLite
 /// sources are returned unchanged.

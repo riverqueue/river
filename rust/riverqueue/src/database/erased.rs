@@ -8,12 +8,12 @@ use std::fmt;
 use super::SqliteDatabase;
 use crate::__private::DatabaseConnection;
 
+#[cfg(feature = "postgres")]
+use super::PostgresDatabase;
 use super::{
     ClientDatabase, DatabaseExecutor, DatabaseKind, DatabaseMismatch, DatabasePool,
-    DatabaseTransactionExecutor, IntoDatabase, SchemaName, into_database, private,
+    DatabaseTransactionExecutor, IntoDatabase, ReindexConfig, SchemaName, into_database, private,
 };
-#[cfg(feature = "postgres")]
-use super::{PostgresDatabase, PostgresReindexConfig};
 
 /// A type-erased built-in River database source.
 ///
@@ -125,19 +125,12 @@ impl Database {
         }
     }
 
-    #[cfg(feature = "postgres")]
-    #[cfg_attr(
-        not(feature = "sqlite"),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "another backend may be compiled in"
-        )
-    )]
-    pub(crate) fn postgres_reindex(&self) -> Option<&PostgresReindexConfig> {
+    pub(crate) fn reindex(&self) -> &ReindexConfig {
         match &self.inner {
-            DatabaseInner::Postgres(source) => Some(source.reindex()),
+            #[cfg(feature = "postgres")]
+            DatabaseInner::Postgres(source) => source.reindex(),
             #[cfg(feature = "sqlite")]
-            DatabaseInner::Sqlite(_) => None,
+            DatabaseInner::Sqlite(source) => source.reindex(),
         }
     }
 
@@ -307,7 +300,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        __private::database_with_default_postgres_reindex_names, database::PostgresReindexSchedule,
+        __private::database_with_default_postgres_reindex_names, database::ReindexSchedule,
     };
 
     fn lazy_pool() -> PgPool {
@@ -318,15 +311,15 @@ mod tests {
     async fn add_on_reindex_names_are_kept_by_schedule_and_timeout_changes() {
         let pool = lazy_pool();
         for config in [
-            PostgresReindexConfig::default().with_timeout(Duration::from_secs(5)),
-            PostgresReindexConfig::default()
-                .with_schedule(PostgresReindexSchedule::Interval(Duration::from_hours(1))),
+            ReindexConfig::default().with_timeout(Duration::from_secs(5)),
+            ReindexConfig::default()
+                .with_schedule(ReindexSchedule::Interval(Duration::from_hours(1))),
         ] {
             let database = database_with_default_postgres_reindex_names(
                 Database::from_source(PostgresDatabase::new(pool.clone()).with_reindex(config)),
                 ["add_on_hot_index"],
             );
-            let names = database.postgres_reindex().unwrap().index_names();
+            let names = database.reindex().index_names();
             assert!(names.contains(&"river_job_pkey".to_owned()));
             assert!(names.contains(&"add_on_hot_index".to_owned()));
         }
@@ -338,7 +331,7 @@ mod tests {
             Database::from_source(PostgresDatabase::new(lazy_pool())),
             ["river_job_pkey", "add_on_hot_index"],
         );
-        let names = database.postgres_reindex().unwrap().index_names();
+        let names = database.reindex().index_names();
         assert!(names.contains(&"add_on_hot_index".to_owned()));
         assert_eq!(
             names
@@ -354,7 +347,7 @@ mod tests {
         let pool = lazy_pool();
         for explicit in [vec!["custom_index"], vec![]] {
             let configured = PostgresDatabase::new(pool.clone()).with_reindex(
-                PostgresReindexConfig::default()
+                ReindexConfig::default()
                     .with_timeout(Duration::from_secs(5))
                     .with_index_names(explicit.clone()),
             );
@@ -362,7 +355,7 @@ mod tests {
                 Database::from_source(configured),
                 ["add_on_hot_index"],
             );
-            assert_eq!(database.postgres_reindex().unwrap().index_names(), explicit);
+            assert_eq!(database.reindex().index_names(), explicit);
         }
     }
 
@@ -376,6 +369,9 @@ mod tests {
             ["add_on_hot_index"],
         );
         assert_eq!(database.kind(), DatabaseKind::Sqlite);
-        assert!(database.postgres_reindex().is_none());
+        assert_eq!(
+            database.reindex().index_names(),
+            ReindexConfig::default().index_names()
+        );
     }
 }

@@ -83,7 +83,6 @@ pub(crate) fn validate_queue(queue: &str) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(feature = "postgres")]
 pub(super) fn validate_identifier(identifier: &str, description: &str) -> Result<(), Error> {
     let mut characters = identifier.chars();
     if identifier.is_empty()
