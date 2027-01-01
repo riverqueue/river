@@ -18,6 +18,50 @@ RSpec.shared_examples "driver query efficiency" do
     expect(claimed).to all(have_attributes(attempt: 1, attempted_by: ["test"], state: "running"))
   end
 
+  # SQLite chooses plans using statistics from ANALYZE, so check without them,
+  # with current ones, and with ones from before the table grew.
+  %i[current none outdated].each do |statistics|
+    it "reads a bounded number of jobs to claim a batch on SQLite with #{statistics} statistics" do
+      skip "SQLite only" unless @driver.migration_backend == :sqlite
+
+      insert_jobs = lambda do |count, priority, state, due, distinct_due_times: false|
+        @driver.send(:runtime_execute, <<~SQL)
+          WITH RECURSIVE numbers(number) AS (SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < #{count})
+          INSERT INTO river_job (finalized_at, kind, priority, scheduled_at, state)
+          SELECT #{(state == "completed") ? "datetime('now')" : "NULL"}, 'kind', #{priority},
+                 datetime('now', '#{due}', '-' || #{distinct_due_times ? "number" : 0} || ' seconds'), '#{state}'
+          FROM numbers
+        SQL
+      end
+
+      if statistics == :outdated
+        insert_jobs.call(5, 1, "completed", "-1 hour", distinct_due_times: true)
+        @driver.send(:runtime_execute, "ANALYZE")
+      end
+      insert_jobs.call(1_000, 1, "completed", "-1 hour")
+      insert_jobs.call(1_000, 1, "available", "+1 hour")
+      insert_jobs.call(1_000, 2, "available", "-1 hour")
+      @driver.send(:runtime_execute, "ANALYZE") if statistics == :current
+
+      [nil, ["kind"]].each do |kinds|
+        claimed = nil
+        statements = sql_statements(@driver) do
+          claimed = @driver.job_get_available(queue: "default", max: 10, attempted_by: "test", kinds: kinds)
+        end
+        expect(claimed.map(&:priority)).to eq([2] * 10)
+
+        expect(statements.length).to eq(1)
+
+        # Trimming one job's attempted_by sorts too, in a subquery.
+        plan = @driver.send(:runtime_query_rows, "EXPLAIN QUERY PLAN #{statements.first[/INSERT INTO river_job.*/m]}").filter_map do |row|
+          detail = @driver.send(:runtime_value, row, :detail)
+          detail if detail.include?("river_job") || (@driver.send(:runtime_value, row, :parent) == 0 && detail.include?("TEMP B-TREE"))
+        end
+        expect(plan).to eq(["SEARCH river_job USING INDEX river_job_prioritized_fetching_index (state=? AND queue=? AND priority=? AND scheduled_at<?)"])
+      end
+    end
+  end
+
   it "claims each job once across concurrent batches" do
     jobs = client.insert_many(Array.new(20) { River::InsertManyParams.new(args) }).map(&:job)
     start = Queue.new

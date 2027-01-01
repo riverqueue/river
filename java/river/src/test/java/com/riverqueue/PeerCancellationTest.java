@@ -76,16 +76,14 @@ class PeerCancellationTest {
                           TYPE,
                           connection -> {
                             var jobs = new ArrayList<Client.Decoded>();
-                            var now = database.timestamp(Instant.now());
                             try (var statement =
-                                    Sql.prepare(
+                                    Sql.prepareNamed(
                                         connection,
                                         Sql.query(database, "claim"),
-                                        now,
-                                        "batch",
-                                        "peers",
-                                        now,
-                                        1);
+                                        Sql.param("client_id", "batch"),
+                                        Sql.param("max", 1),
+                                        Sql.param("now", database.timestamp(Instant.now())),
+                                        Sql.param("queue", "peers"));
                                 var rows = statement.executeQuery()) {
                               while (rows.next()) jobs.add(client.readPartial(rows));
                             }
@@ -192,16 +190,14 @@ class PeerCancellationTest {
                             TYPE,
                             connection -> {
                               var jobs = new ArrayList<Client.Decoded>();
-                              var now = database.timestamp(Instant.now());
                               try (var statement =
-                                      Sql.prepare(
+                                      Sql.prepareNamed(
                                           connection,
                                           Sql.query(database, "claim"),
-                                          now,
-                                          "batch",
-                                          "peers",
-                                          now,
-                                          1);
+                                          Sql.param("client_id", "batch"),
+                                          Sql.param("max", 1),
+                                          Sql.param("now", database.timestamp(Instant.now())),
+                                          Sql.param("queue", "peers"));
                                   var rows = statement.executeQuery()) {
                                 while (rows.next()) jobs.add(client.readPartial(rows));
                               }

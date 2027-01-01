@@ -143,6 +143,24 @@ RETURNING *;
 -- LOCKED`. It doesn't exist in SQLite, but more aptly, there's only one writer
 -- on SQLite at a time, so nothing else has the rows locked.
 --
+-- This never inserts a job. It selects jobs along with their new values, and
+-- because every ID already exists, `ON CONFLICT` stores those values in the
+-- existing rows. SQLite always finds a conflicting row by its primary key. With
+-- `UPDATE ... WHERE id IN (...)`, it may instead read the whole table, depending
+-- on its statistics from `ANALYZE`. Updating jobs one at a time avoids that too,
+-- but it's slower, and a transaction that reads before it writes fails right
+-- away if another connection writes in between, even with a busy timeout. This is
+-- one statement, so a busy timeout lets it wait for other writers.
+--
+-- `INDEXED BY` and the list of every priority let SQLite search by
+-- `scheduled_at` within each priority and stop at the limit. Otherwise, it may
+-- read every job that isn't due yet but has a more urgent priority than the
+-- ones that are.
+--
+-- The new values are computed in the `SELECT` because sqlc doesn't expand
+-- parameters in `DO UPDATE`, and Turso doesn't support subqueries there. `kind`
+-- is only selected because the column requires a value.
+--
 -- JSON columns can be changed out of band to text that isn't valid JSON, which
 -- makes SQLite's JSON functions fail with "malformed JSON", including the
 -- `json()` sqlc wraps each JSON column in when expanding `RETURNING *`. One
@@ -157,27 +175,37 @@ RETURNING *;
 -- The value of `attempted_by` is replaced in the driver to work around sqlc bugs
 -- for SQLite. See comments there for more details.
 -- name: JobGetAvailable :many
-UPDATE /* TEMPLATE: schema */river_job
-SET
-    attempt = river_job.attempt + 1,
-    attempted_at = coalesce(cast(sqlc.narg('now') AS text), datetime('now', 'subsec')),
-    attempted_by = /* TEMPLATE_BEGIN: attempted_by_clause */ attempted_by /* TEMPLATE_END */,
-    state = 'running'
-WHERE id IN (
-    SELECT id
-    FROM /* TEMPLATE: schema */river_job
-    WHERE
-        priority >= 0
-        AND river_job.queue = @queue
-        AND (NOT cast(@kind_filter AS boolean) OR kind IN (SELECT value FROM json_each(cast(@kind AS blob))))
-        AND scheduled_at <= coalesce(cast(sqlc.narg('now') AS text), datetime('now', 'subsec'))
-        AND state = 'available'
-    ORDER BY
-        priority ASC,
-        scheduled_at ASC,
-        id ASC
-    LIMIT @max_to_lock
+INSERT INTO /* TEMPLATE: schema */river_job (
+    id,
+    attempt,
+    attempted_at,
+    attempted_by,
+    kind
 )
+SELECT
+    river_job.id,
+    river_job.attempt + 1,
+    coalesce(cast(sqlc.narg('now') AS text), datetime('now', 'subsec')),
+    /* TEMPLATE_BEGIN: attempted_by_clause */ river_job.attempted_by /* TEMPLATE_END */,
+    river_job.kind
+FROM /* TEMPLATE: schema */river_job INDEXED BY river_job_prioritized_fetching_index
+WHERE
+    river_job.priority IN (1, 2, 3, 4)
+    AND river_job.queue = @queue
+    AND (NOT cast(@kind_filter AS boolean) OR river_job.kind IN (SELECT value FROM json_each(cast(@kind AS blob))))
+    AND river_job.scheduled_at <= coalesce(cast(sqlc.narg('now') AS text), datetime('now', 'subsec'))
+    AND river_job.state = 'available'
+ORDER BY
+    river_job.priority ASC,
+    river_job.scheduled_at ASC,
+    river_job.id ASC
+LIMIT @max_to_lock
+ON CONFLICT (id) DO UPDATE
+SET
+    attempt = excluded.attempt,
+    attempted_at = excluded.attempted_at,
+    attempted_by = excluded.attempted_by,
+    state = 'running'
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,

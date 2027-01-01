@@ -6,14 +6,17 @@ import (
 	"database/sql/driver"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
+	"golang.org/x/sync/errgroup"
 	_ "modernc.org/sqlite"
 	_ "turso.tech/database/tursogo"
 
+	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverdrivertest"
@@ -22,6 +25,7 @@ import (
 	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivershared/util/randutil"
 	"github.com/riverqueue/river/rivershared/util/testutil"
+	"github.com/riverqueue/river/rivertype"
 )
 
 type sqliteOpenFunc func(context.Context, testing.TB, string) *sql.DB
@@ -149,6 +153,203 @@ func exerciseSQLite(t *testing.T, openFunc sqliteOpenFunc) {
 			t.Cleanup(func() { require.NoError(t, tx.Rollback(context.WithoutCancel(ctx))) })
 			return driver.UnwrapExecutor(driver.UnwrapTx(tx)), driver
 		})
+}
+
+// Clients of a SQLite database take turns writing. With a busy timeout, a claim
+// has to wait for its turn instead of failing, and never claim a job that another
+// client already has.
+func TestDriverRiverSQLiteJobGetAvailableConcurrentClients(t *testing.T) {
+	t.Parallel()
+
+	for _, testCase := range []struct {
+		name     string
+		openFunc sqliteOpenFunc
+	}{
+		{"ModernC", riversharedtest.DBPoolSQLite},
+		{"Turso", riversharedtest.DBPoolTurso},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			const (
+				numClients = 4
+				numJobs    = 200
+			)
+
+			ctx := t.Context()
+
+			// Each client gets its own connection, as if it were in its own process.
+			var schema string
+			riverdbtest.TestSchema(ctx, t, riversqlite.New(nil), &riverdbtest.TestSchemaOpts{
+				DisableReuse: true,
+				ProcurePool: func(ctx context.Context, newSchema string) (any, string) {
+					schema = newSchema
+					return testCase.openFunc(ctx, t, schema), ""
+				},
+			})
+			execs := make([]riverdriver.Executor, numClients)
+			for i := range execs {
+				dbPool := testCase.openFunc(ctx, t, schema)
+				_, err := dbPool.ExecContext(ctx, "PRAGMA busy_timeout = 10000")
+				require.NoError(t, err)
+				execs[i] = riversqlite.New(dbPool).GetExecutor()
+			}
+
+			require.NoError(t, execs[0].Exec(ctx, `
+				WITH RECURSIVE numbers(number) AS (
+					SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < ?
+				)
+				INSERT INTO river_job (kind, scheduled_at)
+				SELECT 'kind', datetime('now', '-1 hour') FROM numbers
+			`, numJobs))
+
+			var (
+				claimedJobs = make([][]*rivertype.JobRow, numClients)
+				errGroup    errgroup.Group
+			)
+			for i, exec := range execs {
+				errGroup.Go(func() error {
+					for {
+						res, err := exec.JobGetAvailable(ctx, &riverdriver.JobGetAvailableParams{
+							ClientID:       "client" + strconv.Itoa(i),
+							MaxAttemptedBy: 10,
+							MaxToLock:      3,
+							Queue:          river.QueueDefault,
+						})
+						if err != nil || len(res.Jobs) < 1 {
+							return err
+						}
+						claimedJobs[i] = append(claimedJobs[i], res.Jobs...)
+					}
+				})
+			}
+			require.NoError(t, errGroup.Wait())
+
+			jobIDs := make(map[int64]struct{}, numJobs)
+			for i, jobs := range claimedJobs {
+				for _, job := range jobs {
+					require.Equal(t, 1, job.Attempt)
+					require.Equal(t, []string{"client" + strconv.Itoa(i)}, job.AttemptedBy)
+					require.NotContains(t, jobIDs, job.ID)
+					jobIDs[job.ID] = struct{}{}
+				}
+			}
+			require.Len(t, jobIDs, numJobs)
+		})
+	}
+}
+
+// Checks that claiming jobs reads a bounded number of rows. SQLite chooses plans
+// using statistics from ANALYZE, so check without them, with current ones, and
+// with ones from before the table grew.
+func TestDriverRiverSQLiteJobGetAvailableQueryPlan(t *testing.T) {
+	t.Parallel()
+
+	// The generated query is checked against its source by `make verify/sqlc`.
+	source, err := os.ReadFile("../riversqlite/internal/dbsqlc/river_job.sql")
+	require.NoError(t, err)
+	_, query, found := strings.Cut(string(source), "-- name: JobGetAvailable :many\n")
+	require.True(t, found)
+	query, _, found = strings.Cut(query, ";")
+	require.True(t, found)
+	query = strings.ReplaceAll(query, "sqlc.narg('now')", "@now")
+
+	// The driver replaces the value of `attempted_by`, so do the same.
+	driverSource, err := os.ReadFile("../riversqlite/river_sqlite_driver.go")
+	require.NoError(t, err)
+	_, attemptedBySQL, found := strings.Cut(string(driverSource), "var jobGetAvailableAttemptedBySQL = strings.TrimSpace(`")
+	require.True(t, found)
+	attemptedBySQL, _, found = strings.Cut(attemptedBySQL, "`)")
+	require.True(t, found)
+	beforeClause, afterClause, found := strings.Cut(query, "/* TEMPLATE_BEGIN: attempted_by_clause */")
+	require.True(t, found)
+	_, afterClause, found = strings.Cut(afterClause, "/* TEMPLATE_END */")
+	require.True(t, found)
+	query = beforeClause + attemptedBySQL + afterClause
+
+	setup := sqliteFixture(t, riversharedtest.DBPoolSQLite)
+
+	for _, testCase := range []struct {
+		name          string
+		analyzeAfter  bool
+		analyzeBefore bool
+	}{
+		{name: "CurrentStatistics", analyzeAfter: true},
+		{name: "NoStatistics"},
+		{name: "OutdatedStatistics", analyzeBefore: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			driver, _ := setup(ctx, t)
+			exec := driver.GetExecutor()
+
+			if testCase.analyzeBefore {
+				// Distinct due times make the statistics say that a due time
+				// identifies a job, which stops being true below.
+				require.NoError(t, exec.Exec(ctx, `
+					INSERT INTO river_job (finalized_at, kind, scheduled_at, state)
+					SELECT datetime('now'), 'kind', datetime('now', '-' || value || ' seconds'), 'completed'
+					FROM json_each('[1, 2, 3, 4, 5]')
+				`))
+				require.NoError(t, exec.Exec(ctx, "ANALYZE"))
+			}
+
+			// Completed jobs, more urgent jobs that aren't due yet, and due
+			// jobs. Each group shares a due time.
+			require.NoError(t, exec.Exec(ctx, `
+				WITH RECURSIVE numbers(number) AS (
+					SELECT 1 UNION ALL SELECT number + 1 FROM numbers WHERE number < 1000
+				)
+				INSERT INTO river_job (finalized_at, kind, priority, scheduled_at, state)
+				SELECT datetime('now'), 'kind', 1, datetime('now', '-1 hour'), 'completed' FROM numbers
+				UNION ALL
+				SELECT NULL, 'kind', 1, datetime('now', '+1 hour'), 'available' FROM numbers
+				UNION ALL
+				SELECT NULL, 'kind', 2, datetime('now', '-1 hour'), 'available' FROM numbers
+			`))
+			if testCase.analyzeAfter {
+				require.NoError(t, exec.Exec(ctx, "ANALYZE"))
+			}
+
+			tx, err := exec.Begin(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback(ctx)
+			rows, err := driver.UnwrapTx(tx).QueryContext(ctx, "EXPLAIN QUERY PLAN "+query,
+				sql.Named("attempted_by", "client"),
+				sql.Named("kind", []byte(`["kind"]`)),
+				sql.Named("kind_filter", true),
+				sql.Named("max_attempted_by", 10),
+				sql.Named("max_to_lock", 10),
+				sql.Named("now", nil),
+				sql.Named("queue", river.QueueDefault),
+			)
+			require.NoError(t, err)
+			defer rows.Close()
+
+			var plan []string
+			for rows.Next() {
+				var (
+					detail               string
+					id, parentID, unused int
+				)
+				require.NoError(t, rows.Scan(&id, &parentID, &unused, &detail))
+				// Leaves out reading the list of kinds, which is a parameter, and
+				// subqueries that trim and sort one job's attempted_by.
+				if strings.Contains(detail, "river_job") || (parentID == 0 && strings.Contains(detail, "TEMP B-TREE")) {
+					plan = append(plan, detail)
+				}
+			}
+			require.NoError(t, rows.Err())
+
+			// Jobs are only read by due time within each priority, and in order,
+			// so that reading stops at the limit.
+			require.Equal(t, []string{
+				"SEARCH river_job USING INDEX river_job_prioritized_fetching_index (state=? AND queue=? AND priority=? AND scheduled_at<?)",
+			}, plan)
+		})
+	}
 }
 
 func TestSQLiteFixture(t *testing.T) {

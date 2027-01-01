@@ -541,27 +541,16 @@ public final class RunHandle implements AutoCloseable {
                         ignored -> {
                           var result = new ArrayList<Client.Decoded>();
                           try (var statement =
-                                  Sql.prepare(
+                                  Sql.prepareNamed(
                                       c,
                                       Sql.query(
                                           river.database(),
                                           config.fetchOnlyKnownKinds ? "claim_known" : "claim"),
-                                      config.fetchOnlyKnownKinds
-                                          ? new Object[] {
-                                            river.database().timestamp(Instant.now()),
-                                            id,
-                                            queue,
-                                            river.database().timestamp(Instant.now()),
-                                            Json.encode(config.handlers.keySet()),
-                                            count
-                                          }
-                                          : new Object[] {
-                                            river.database().timestamp(Instant.now()),
-                                            id,
-                                            queue,
-                                            river.database().timestamp(Instant.now()),
-                                            count
-                                          });
+                                      Sql.param("client_id", id),
+                                      Sql.param("kinds", Json.encode(config.handlers.keySet())),
+                                      Sql.param("max", count),
+                                      Sql.param("now", river.database().timestamp(Instant.now())),
+                                      Sql.param("queue", queue));
                               var rows = statement.executeQuery()) {
                             while (rows.next()) result.add(river.readPartial(rows));
                           }

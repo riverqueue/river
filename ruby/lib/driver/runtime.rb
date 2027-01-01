@@ -156,7 +156,13 @@ module River::Driver
 
       predicate = "state = 'available' AND queue = #{runtime_quote(queue)} AND scheduled_at <= #{runtime_now(now)}"
       predicate += " AND #{runtime_in_clause("kind", kinds)}" if kinds
-      runtime_claim_jobs(predicate, max, attempted_by, now)
+      return runtime_claim_jobs(predicate, max, attempted_by, now) if runtime_postgres?
+
+      # Naming the index and every priority lets SQLite search by scheduled_at
+      # within each priority and stop at the limit. Otherwise, it may read every
+      # job that isn't due yet but has a more urgent priority than the ones that
+      # are.
+      runtime_claim_jobs("priority IN (1, 2, 3, 4) AND #{predicate}", max, attempted_by, now, sqlite_index: "river_job_prioritized_fetching_index")
     end
 
     def job_get_cancelled_ids(ids)
@@ -542,42 +548,62 @@ module River::Driver
       runtime_postgres? ? "metadata ? 'cancel_attempted_at'" : "(CASE WHEN json_valid(metadata, 10) THEN metadata -> 'cancel_attempted_at' END) IS NOT NULL"
     end
 
-    private def runtime_claim_jobs(predicate, max, attempted_by, now)
-      attempted_by_sql = if runtime_postgres?
-        "array_append(CASE WHEN cardinality(attempted_by) >= 100 THEN attempted_by[(cardinality(attempted_by) - 98):] ELSE attempted_by END, #{runtime_quote(attempted_by)})"
-      else
-        # Preserve corrupt history so decoding can fail this attempt instead
-        # of silently repairing it or aborting the entire claim batch. Trim
-        # to the newest 99 entries before appending, preserving JSON types.
-        <<~SQL
-          CASE WHEN NOT json_valid(attempted_by, 10) AND attempted_by IS NOT NULL THEN attempted_by
-               ELSE jsonb(json_insert(json(
-                 CASE WHEN json_array_length(attempted_by) >= 100 THEN (
-                   SELECT json_group_array(json(value)) FROM (
-                     SELECT attempted_by -> ('$[' || key || ']') AS value FROM json_each(attempted_by)
-                     WHERE key >= json_array_length(attempted_by) - 99 ORDER BY key
-                   )
-                 ) ELSE coalesce(attempted_by, jsonb('[]')) END
-               ), '$[#]', #{runtime_quote(attempted_by)})) END
+    private def runtime_claim_jobs(predicate, max, attempted_by, now, sqlite_index: nil)
+      # An administratively requeued job may already be at the counter limit.
+      # Saturate instead of letting that row abort the entire claim batch.
+      attempt_sql = "CASE WHEN attempt < #{River::MAX_ATTEMPTS_LIMIT} THEN attempt + 1 ELSE attempt END"
+
+      if runtime_postgres?
+        return runtime_query_jobs(<<~SQL, tolerate_decode_errors: true)
+          UPDATE river_job
+          SET attempt = #{attempt_sql},
+              attempted_at = #{runtime_now(now)},
+              attempted_by = array_append(CASE WHEN cardinality(attempted_by) >= 100 THEN attempted_by[(cardinality(attempted_by) - 98):] ELSE attempted_by END, #{runtime_quote(attempted_by)}),
+              state = 'running'
+          WHERE id IN (
+            SELECT id FROM river_job
+            WHERE #{predicate}
+            ORDER BY priority ASC, scheduled_at ASC, id ASC
+            LIMIT #{Integer(max)}
+            FOR UPDATE SKIP LOCKED
+          )
+          RETURNING #{runtime_job_columns}
         SQL
       end
 
-      lock_clause = runtime_postgres? ? "FOR UPDATE SKIP LOCKED" : ""
-      # An administratively requeued job may already be at the counter limit.
-      # Saturate instead of letting that row abort the entire claim batch.
+      # Preserve corrupt history so decoding can fail this attempt instead
+      # of silently repairing it or aborting the entire claim batch. Trim
+      # to the newest 99 entries before appending, preserving JSON types.
+      attempted_by_sql = <<~SQL
+        CASE WHEN NOT json_valid(attempted_by, 10) AND attempted_by IS NOT NULL THEN attempted_by
+             ELSE jsonb(json_insert(json(
+               CASE WHEN json_array_length(attempted_by) >= 100 THEN (
+                 SELECT json_group_array(json(value)) FROM (
+                   SELECT attempted_by -> ('$[' || key || ']') AS value FROM json_each(attempted_by)
+                   WHERE key >= json_array_length(attempted_by) - 99 ORDER BY key
+                 )
+               ) ELSE coalesce(attempted_by, jsonb('[]')) END
+             ), '$[#]', #{runtime_quote(attempted_by)})) END
+      SQL
+
+      # This never inserts a job. It selects jobs along with their new values,
+      # and because every ID already exists, ON CONFLICT stores those values in
+      # the existing rows. SQLite always finds a conflicting row by its primary
+      # key. With `UPDATE ... WHERE id IN (...)`, it may instead read the whole
+      # table, depending on its statistics from ANALYZE. kind is only selected
+      # because the column requires a value.
       runtime_query_jobs(<<~SQL, tolerate_decode_errors: true)
-        UPDATE river_job
-        SET attempt = CASE WHEN attempt < #{River::MAX_ATTEMPTS_LIMIT} THEN attempt + 1 ELSE attempt END,
-            attempted_at = #{runtime_now(now)},
-            attempted_by = #{attempted_by_sql},
+        INSERT INTO river_job (id, attempt, attempted_at, attempted_by, kind)
+        SELECT id, #{attempt_sql}, #{runtime_now(now)}, #{attempted_by_sql}, kind
+        FROM river_job #{"INDEXED BY #{sqlite_index}" if sqlite_index}
+        WHERE #{predicate}
+        ORDER BY priority ASC, scheduled_at ASC, id ASC
+        LIMIT #{Integer(max)}
+        ON CONFLICT (id) DO UPDATE
+        SET attempt = excluded.attempt,
+            attempted_at = excluded.attempted_at,
+            attempted_by = excluded.attempted_by,
             state = 'running'
-        WHERE id IN (
-          SELECT id FROM river_job
-          WHERE #{predicate}
-          ORDER BY priority ASC, scheduled_at ASC, id ASC
-          LIMIT #{Integer(max)}
-          #{lock_clause}
-        )
         RETURNING #{runtime_job_columns}
       SQL
     end

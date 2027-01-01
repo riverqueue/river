@@ -225,19 +225,44 @@ SET
 WHERE name = @name
 RETURNING name,created_at,CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata,paused_at,updated_at
 
+-- Notes on claim and claim_known:
+--
+-- These never insert a job. They select jobs along with their new values, and
+-- because every ID already exists, `ON CONFLICT` stores those values in the
+-- existing rows. SQLite always finds a conflicting row by its primary key. With
+-- `UPDATE ... WHERE id IN (...)`, it may instead read the whole table, depending
+-- on its statistics from `ANALYZE`.
+--
+-- `INDEXED BY` and the list of every priority let SQLite search by
+-- `scheduled_at` within each priority and stop at the limit. Otherwise, it may
+-- read every job that isn't due yet but has a more urgent priority than the ones
+-- that are. A paused queue sets the limit to zero because a condition in `WHERE`
+-- would still be checked against every due job.
+--
+-- `kind` is only selected because the column requires a value.
 -- name: claim
-UPDATE river_job SET state='running',attempt=attempt+1,attempted_at=?,
-attempted_by=CASE WHEN typeof(attempted_by)='text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE jsonb_insert(CASE WHEN json_array_length(attempted_by)>=100 THEN jsonb_remove(attempted_by,'$[0]') ELSE coalesce(attempted_by,jsonb('[]')) END,'$[#]',?) END
-WHERE id IN (SELECT id FROM river_job WHERE queue=? AND state='available' AND scheduled_at<=?
-AND NOT EXISTS(SELECT 1 FROM river_queue q WHERE q.name=river_job.queue AND paused_at IS NOT NULL)
-ORDER BY priority,scheduled_at,id LIMIT ?) RETURNING {columns}
+INSERT INTO river_job (id,attempt,attempted_at,attempted_by,kind)
+SELECT id,attempt+1,@now,
+CASE WHEN typeof(attempted_by)='text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE jsonb_insert(CASE WHEN json_array_length(attempted_by)>=100 THEN jsonb_remove(attempted_by,'$[0]') ELSE coalesce(attempted_by,jsonb('[]')) END,'$[#]',@client_id) END,
+kind
+FROM river_job INDEXED BY river_job_prioritized_fetching_index
+WHERE priority IN (1,2,3,4) AND queue=@queue AND state='available' AND scheduled_at<=@now
+ORDER BY priority,scheduled_at,id
+LIMIT CASE WHEN EXISTS(SELECT 1 FROM river_queue WHERE name=@queue AND paused_at IS NOT NULL) THEN 0 ELSE @max END
+ON CONFLICT (id) DO UPDATE SET state='running',attempt=excluded.attempt,attempted_at=excluded.attempted_at,attempted_by=excluded.attempted_by
+RETURNING {columns}
 -- name: claim_known
-UPDATE river_job SET state='running',attempt=attempt+1,attempted_at=?,
-attempted_by=CASE WHEN typeof(attempted_by)='text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE jsonb_insert(CASE WHEN json_array_length(attempted_by)>=100 THEN jsonb_remove(attempted_by,'$[0]') ELSE coalesce(attempted_by,jsonb('[]')) END,'$[#]',?) END
-WHERE id IN (SELECT id FROM river_job WHERE queue=? AND state='available' AND scheduled_at<=?
-AND NOT EXISTS(SELECT 1 FROM river_queue q WHERE q.name=river_job.queue AND paused_at IS NOT NULL)
-AND kind IN (SELECT value FROM json_each(?))
-ORDER BY priority,scheduled_at,id LIMIT ?) RETURNING {columns}
+INSERT INTO river_job (id,attempt,attempted_at,attempted_by,kind)
+SELECT id,attempt+1,@now,
+CASE WHEN typeof(attempted_by)='text' AND NOT json_valid(attempted_by) THEN attempted_by ELSE jsonb_insert(CASE WHEN json_array_length(attempted_by)>=100 THEN jsonb_remove(attempted_by,'$[0]') ELSE coalesce(attempted_by,jsonb('[]')) END,'$[#]',@client_id) END,
+kind
+FROM river_job INDEXED BY river_job_prioritized_fetching_index
+WHERE priority IN (1,2,3,4) AND queue=@queue AND state='available' AND scheduled_at<=@now
+AND kind IN (SELECT value FROM json_each(@kinds))
+ORDER BY priority,scheduled_at,id
+LIMIT CASE WHEN EXISTS(SELECT 1 FROM river_queue WHERE name=@queue AND paused_at IS NOT NULL) THEN 0 ELSE @max END
+ON CONFLICT (id) DO UPDATE SET state='running',attempt=excluded.attempt,attempted_at=excluded.attempted_at,attempted_by=excluded.attempted_by
+RETURNING {columns}
 -- name: checkpoint
 UPDATE river_job SET metadata=jsonb_set(metadata,'$."river:resumable_step"',?,'$."river:resumable_cursor"',jsonb(?))
 WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING {columns}

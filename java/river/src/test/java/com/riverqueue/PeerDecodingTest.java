@@ -90,16 +90,14 @@ class PeerDecodingTest {
                               TYPE,
                               connection -> {
                                 var jobs = new ArrayList<Client.Decoded>();
-                                var now = database.timestamp(Instant.now());
                                 try (var statement =
-                                        Sql.prepare(
+                                        Sql.prepareNamed(
                                             connection,
                                             Sql.query(database, "claim"),
-                                            now,
-                                            "batch",
-                                            "peers",
-                                            now,
-                                            3);
+                                            Sql.param("client_id", "batch"),
+                                            Sql.param("max", 3),
+                                            Sql.param("now", database.timestamp(Instant.now())),
+                                            Sql.param("queue", "peers"));
                                     var rows = statement.executeQuery()) {
                                   while (rows.next()) {
                                     var decoded = client.readPartial(rows);

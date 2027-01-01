@@ -74,14 +74,13 @@ class ClientTest {
         client.transaction(
             connection -> {
               try (var statement =
-                      Sql.prepare(
+                      Sql.prepareNamed(
                           connection,
                           Sql.query(database, "claim"),
-                          database.timestamp(NOW),
-                          "worker",
-                          "default",
-                          database.timestamp(NOW),
-                          1);
+                          Sql.param("client_id", "worker"),
+                          Sql.param("max", 1),
+                          Sql.param("now", database.timestamp(NOW)),
+                          Sql.param("queue", "default"));
                   var rows = statement.executeQuery()) {
                 assertTrue(rows.next());
                 return client.read(rows);
@@ -185,14 +184,13 @@ class ClientTest {
         client.transaction(
             connection -> {
               try (var statement =
-                      Sql.prepare(
+                      Sql.prepareNamed(
                           connection,
                           Sql.query(database, "claim"),
-                          database.timestamp(NOW),
-                          "old-worker",
-                          "default",
-                          database.timestamp(NOW),
-                          1);
+                          Sql.param("client_id", "old-worker"),
+                          Sql.param("max", 1),
+                          Sql.param("now", database.timestamp(NOW)),
+                          Sql.param("queue", "default"));
                   var rows = statement.executeQuery()) {
                 assertTrue(rows.next());
                 return client.read(rows);

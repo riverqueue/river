@@ -214,18 +214,18 @@ WHERE name = @name
 RETURNING name,created_at,metadata,paused_at,updated_at
 
 -- name: claim
-UPDATE {schema}river_job SET state='running',attempt=attempt+1,attempted_at=?,
-attempted_by=array_append(CASE WHEN array_length(attempted_by,1)>=100 THEN attempted_by[array_length(attempted_by,1)-98:] ELSE attempted_by END,?::text)
-WHERE id IN (SELECT id FROM {schema}river_job WHERE queue=? AND state='available' AND scheduled_at<=?
+UPDATE {schema}river_job SET state='running',attempt=attempt+1,attempted_at=@now,
+attempted_by=array_append(CASE WHEN array_length(attempted_by,1)>=100 THEN attempted_by[array_length(attempted_by,1)-98:] ELSE attempted_by END,@client_id::text)
+WHERE id IN (SELECT id FROM {schema}river_job WHERE queue=@queue AND state='available' AND scheduled_at<=@now
 AND NOT EXISTS(SELECT 1 FROM {schema}river_queue q WHERE q.name=river_job.queue AND paused_at IS NOT NULL)
-ORDER BY priority,scheduled_at,id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING {columns}
+ORDER BY priority,scheduled_at,id LIMIT @max FOR UPDATE SKIP LOCKED) RETURNING {columns}
 -- name: claim_known
-UPDATE {schema}river_job SET state='running',attempt=attempt+1,attempted_at=?,
-attempted_by=array_append(CASE WHEN array_length(attempted_by,1)>=100 THEN attempted_by[array_length(attempted_by,1)-98:] ELSE attempted_by END,?::text)
-WHERE id IN (SELECT id FROM {schema}river_job WHERE queue=? AND state='available' AND scheduled_at<=?
+UPDATE {schema}river_job SET state='running',attempt=attempt+1,attempted_at=@now,
+attempted_by=array_append(CASE WHEN array_length(attempted_by,1)>=100 THEN attempted_by[array_length(attempted_by,1)-98:] ELSE attempted_by END,@client_id::text)
+WHERE id IN (SELECT id FROM {schema}river_job WHERE queue=@queue AND state='available' AND scheduled_at<=@now
 AND NOT EXISTS(SELECT 1 FROM {schema}river_queue q WHERE q.name=river_job.queue AND paused_at IS NOT NULL)
-AND kind IN (SELECT jsonb_array_elements_text(?::jsonb))
-ORDER BY priority,scheduled_at,id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING {columns}
+AND kind IN (SELECT jsonb_array_elements_text(@kinds::jsonb))
+ORDER BY priority,scheduled_at,id LIMIT @max FOR UPDATE SKIP LOCKED) RETURNING {columns}
 -- name: checkpoint
 UPDATE {schema}river_job SET metadata=metadata || jsonb_build_object('river:resumable_step',?::text,'river:resumable_cursor',?::jsonb)
 WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING {columns}

@@ -45,6 +45,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed fetching jobs on SQLite reading far more of `river_job` than needed, which got slower as the table grew. [PR #1676](https://github.com/riverqueue/river/pull/1676).
+
+  If the statistics that SQLite stores when it runs `ANALYZE` were from when the table was small, every fetch could read the whole table, even for an empty queue. Even with no statistics or current ones, a fetch could read every job that wasn't due yet but had a more urgent priority than the jobs that were. Each fetch now reads only about as many jobs as it can claim. The same applies to loading the jobs that were just claimed, which could also read the whole table. Checking a paused queue no longer reads all of its due jobs either.
+
+  A client that fetches only the kinds it knows still reads past due jobs of other kinds that come first in the queue. SQLite could sometimes avoid that after running `ANALYZE`, so fetching a rare kind from a queue with thousands of other due jobs can now be slower, by a few milliseconds per 20,000 jobs in our tests.
+
+  No migration or configuration change is needed, but the `river_job_prioritized_fetching_index` index that River's migrations create is now required. Also, if you added your own `BEFORE INSERT` trigger to `river_job`, it now runs when jobs are fetched too, with default values for most columns.
 - Fixed large batches of completed jobs being slow to save on Postgres. The time grew with the square of the batch size, so it mostly affected clients that set `completionBatchSize` far above its default of 100. Saving 5,000 jobs now takes about 50 ms instead of 670 ms in our benchmark. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 - Fixed a job's output and metadata being lost on Postgres when the job was rescued at the same moment as its result was being saved. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 - Fixed a job's earlier attempt changing the job when it finished after the same client had started a later attempt with the same number. [PR #1671](https://github.com/riverqueue/river/pull/1671).

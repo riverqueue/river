@@ -228,31 +228,50 @@ export function claimJobs(
       kindFilter = ` AND kind IN (${placeholders(params.kinds.length)})`;
       values.push(...params.kinds);
     }
-    values.push(limit);
+    values.push(queue.name, limit);
+    // This never inserts a job. It selects jobs along with their new values,
+    // and because every ID already exists, `ON CONFLICT` stores those values
+    // in the existing rows. SQLite always finds a conflicting row by its
+    // primary key. With `UPDATE ... WHERE id IN (...)`, it may instead read the
+    // whole table, depending on its statistics from `ANALYZE`.
+    //
+    // `INDEXED BY` and the list of every priority let SQLite search by
+    // `scheduled_at` within each priority and stop at the limit. Otherwise, it
+    // may read every job that isn't due yet but has a more urgent priority than
+    // the ones that are. A paused queue sets the limit to zero because a
+    // condition in `WHERE` would still be checked against every due job.
+    //
+    // `kind` is only selected because the column requires a value.
     const rows = resultStatement(
       database,
       `
-      UPDATE river_job
+      INSERT INTO river_job (id, attempt, attempted_at, attempted_by, kind)
+      SELECT
+        river_job.id,
+        river_job.attempt + 1,
+        datetime('now', 'subsec'),
+        ${ATTEMPTED_BY_APPEND_SQL},
+        river_job.kind
+      FROM river_job INDEXED BY river_job_prioritized_fetching_index
+      WHERE priority IN (1, 2, 3, 4)
+        AND queue = ?
+        AND scheduled_at <= datetime('now', 'subsec')
+        AND state = 'available'
+        ${kindFilter}
+      ORDER BY priority ASC, scheduled_at ASC, id ASC
+      LIMIT CASE
+        WHEN EXISTS (
+          SELECT 1 FROM river_queue
+          WHERE river_queue.name = ? AND river_queue.paused_at IS NOT NULL
+        ) THEN 0
+        ELSE ?
+      END
+      ON CONFLICT (id) DO UPDATE
       SET
-        attempt = attempt + 1,
-        attempted_at = datetime('now', 'subsec'),
-        attempted_by = ${ATTEMPTED_BY_APPEND_SQL},
+        attempt = excluded.attempt,
+        attempted_at = excluded.attempted_at,
+        attempted_by = excluded.attempted_by,
         state = 'running'
-      WHERE id IN (
-        SELECT river_job.id
-        FROM river_job
-        WHERE queue = ?
-          AND scheduled_at <= datetime('now', 'subsec')
-          AND state = 'available'
-          ${kindFilter}
-          AND NOT EXISTS (
-            SELECT 1 FROM river_queue
-            WHERE river_queue.name = river_job.queue
-              AND river_queue.paused_at IS NOT NULL
-          )
-        ORDER BY priority ASC, scheduled_at ASC, id ASC
-        LIMIT ?
-      )
       RETURNING ${JOB_COLUMNS}
       `
     ).all(...values);
@@ -287,23 +306,21 @@ export function loadClaimedJobs(
   const jobs: SqliteJobRow[] = [];
   const decodeErrors = new Map<bigint, Error>();
   if (ids.length === 0) return { jobs };
-  const rows = resultStatement(
+  // One lookup per ID always uses the primary key. Given a list of IDs, SQLite
+  // may instead read the whole table, depending on its statistics from
+  // `ANALYZE`.
+  const statement = resultStatement(
     database,
-    `SELECT ${JOB_COLUMNS} FROM river_job
-     WHERE id IN (SELECT value FROM json_each(?))`
-  ).all(`[${ids.map((id) => id.toString(10)).join(",")}]`);
-  const byId = new Map<bigint, ReturnType<typeof decodeJobRowPartial>>();
-  for (const row of rows) {
-    const decoded = decodeJobRowPartial(row);
-    byId.set(decoded.job.id, decoded);
-  }
+    `SELECT ${JOB_COLUMNS} FROM river_job WHERE id = ?`
+  );
   for (const id of ids) {
-    const decoded = byId.get(id);
-    if (decoded === undefined) {
+    const row = statement.get(id);
+    if (row === undefined) {
       throw invalidRowError("load_claimed", `claimed job ${id} has no row`);
     }
-    jobs.push(decoded.job);
-    if (decoded.error !== undefined) decodeErrors.set(id, decoded.error);
+    const { error, job } = decodeJobRowPartial(row);
+    jobs.push(job);
+    if (error !== undefined) decodeErrors.set(id, error);
   }
   return decodeErrors.size === 0 ? { jobs } : { decodeErrors, jobs };
 }

@@ -451,6 +451,53 @@ func exerciseJobRead[TTx any](ctx context.Context, t *testing.T, executorWithTx 
 			require.Equal(t, 3, jobRows[0].Priority, "expected final job to have priority 3")
 		})
 
+		t.Run("PrioritizedAmongDueJobs", func(t *testing.T) {
+			t.Parallel()
+
+			exec, _ := setup(ctx, t)
+
+			now := time.Now().UTC()
+
+			insertJob := func(priority int, scheduledAt time.Time) *rivertype.JobRow {
+				return testfactory.Job(ctx, t, exec, &testfactory.JobOpts{
+					Priority:    &priority,
+					ScheduledAt: &scheduledAt,
+				})
+			}
+
+			// More urgent than every other job, but not due yet.
+			_ = insertJob(1, now.Add(1*time.Minute))
+			_ = insertJob(1, now.Add(2*time.Minute))
+
+			priority4 := insertJob(4, now.Add(-10*time.Minute))
+			priority3Later := insertJob(3, now.Add(-1*time.Minute))
+			priority3Earlier1 := insertJob(3, now.Add(-2*time.Minute))
+			priority3Earlier2 := insertJob(3, now.Add(-2*time.Minute))
+			priority2 := insertJob(2, now.Add(-1*time.Second))
+
+			// Claimed one at a time, because not every driver returns a batch
+			// of jobs in order.
+			for _, expected := range []*rivertype.JobRow{priority2, priority3Earlier1, priority3Earlier2, priority3Later, priority4} {
+				jobRows := getAvailable(t, exec, &riverdriver.JobGetAvailableParams{
+					ClientID:       testClientID,
+					MaxAttemptedBy: maxAttemptedBy,
+					MaxToLock:      1,
+					Now:            &now,
+					Queue:          rivercommon.QueueDefault,
+				})
+				require.Len(t, jobRows, 1)
+				require.Equal(t, expected.ID, jobRows[0].ID)
+			}
+
+			require.Empty(t, getAvailable(t, exec, &riverdriver.JobGetAvailableParams{
+				ClientID:       testClientID,
+				MaxAttemptedBy: maxAttemptedBy,
+				MaxToLock:      maxToLock,
+				Now:            &now,
+				Queue:          rivercommon.QueueDefault,
+			}))
+		})
+
 		t.Run("AttemptedByAtMaxTruncated", func(t *testing.T) {
 			t.Parallel()
 
