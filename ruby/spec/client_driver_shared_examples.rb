@@ -6,15 +6,16 @@ require_relative "recorded_output_shared_examples"
 require_relative "runtime_draining_shared_examples"
 require_relative "runtime_finishing_shared_examples"
 require_relative "support/json_args"
+require_relative "support/maintenance_helpers"
 require_relative "superseded_attempt_shared_examples"
 require_relative "transactional_completion_shared_examples"
 
 RSpec.shared_examples "Postgres state update races" do
-  it "does not clean a job retried while cleanup waits for its row lock" do
+  it "does not clean a job that's being retried" do
     client = River::Client.new(@driver)
     job = client.insert(River::JobArgsHash.new(:race, {})).job
     client.job_update(job.id, state: :completed, finalized_at: Time.now.utc - 120)
-    locked, release, started = Queue.new, Queue.new, Queue.new
+    locked, release = Queue.new, Queue.new
     retrier = Thread.new do
       @driver.transaction do
         client.job_retry(job.id)
@@ -23,31 +24,13 @@ RSpec.shared_examples "Postgres state update races" do
       end
     end
     Timeout.timeout(5) { locked.pop }
-    cleaner = Thread.new do
-      @driver.transaction do
-        @driver.send(:runtime_execute, "SET LOCAL statement_timeout = '5s'")
-        pid = @driver.send(:runtime_query_rows, "SELECT pg_backend_pid() AS pid").first.values.first
-        started << pid
-        @driver.job_delete_finalized(retention: {completed: 60})
-      end
-    end
-    pid = Timeout.timeout(5) { started.pop }
-    Timeout.timeout(5) do
-      loop do
-        blockers = @driver.send(:runtime_query_rows, "SELECT cardinality(pg_blocking_pids(#{Integer(pid)})) AS count").first.values.first
-        break if blockers.positive?
-
-        Thread.pass
-      end
-    end
+    expect(@driver.with_statement_limit(5) { @driver.job_delete_finalized(retention: {completed: 60}) }).to eq(0)
     release << true
-
-    expect(Timeout.timeout(5) { cleaner.value }).to eq(0)
+    retrier.join
     expect(client.job_get(job.id).state).to eq("available")
   ensure
     release << true if release
     retrier&.join
-    cleaner&.join
   end
 
   it "skips a concurrent retry when selecting jobs for bulk deletion" do
@@ -283,15 +266,18 @@ RSpec.shared_examples "Postgres rescue concurrency" do
       end
 
       expected = Timeout.timeout(5) { locked.pop }
-      expect(@driver.job_rescue_stuck(horizon: now - 60, max: 1, now: now, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(1)
-      expect(@driver.job_get_by_id(second.id).state).to eq("retryable")
+      rescuer = Thread.new { rescue_stuck(@driver, horizon: now - 60, now: now) }
+      expect(rescuer.join(0.3)).to be_nil
       release << true
       writer.value
+      rescuer.value
       expect(@driver.send(:runtime_query_rows, "SELECT * FROM river_job WHERE id = #{first.id}")).to eq(expected)
-      expect(@driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(0)
+      expect(@driver.job_get_by_id(second.id).state).to eq("retryable")
+      expect(rescue_stuck(@driver, horizon: now - 60, now: now)).to eq(0)
     ensure
       release << true if release
       writer&.join
+      rescuer&.join
     end
   end
 end

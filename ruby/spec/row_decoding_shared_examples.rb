@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "support/maintenance_helpers"
+
 RSpec.shared_examples "historical attempt error decoding" do
   it "isolates non-object metadata across reads, unique inserts, claims, and finalization" do
     rows = [[], "invalid metadata", 7, true].map.with_index do |metadata, index|
@@ -20,7 +22,7 @@ RSpec.shared_examples "historical attempt error decoding" do
     expect(claimed.reject(&:__decode_error).map(&:id)).to eq([healthy.id])
     claimed.select(&:__decode_error).each do |row|
       client.__finish_claimed_job(row, row.__decode_error)
-      failed = driver.send(:runtime_read_job, row.id)
+      failed = read_job(driver, row.id)
       expect(failed).to have_attributes(state: "discarded", errors: contain_exactly(have_attributes(error: include("metadata"))))
     end
   end
@@ -132,10 +134,10 @@ RSpec.shared_examples "SQLite corrupt job isolation" do
       corrupt(row, :metadata, "'{'")
       driver.job_claim(id: row.id, attempted_by: "test", now: now - 120)
 
-      expect(driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(1)
-      partial = driver.send(:runtime_read_job, row.id)
+      expect(rescue_stuck(driver, horizon: now - 60, now: now)).to eq(1)
+      partial = read_job(driver, row.id)
       expect(partial).to have_attributes(state: "retryable", __decode_error: be_a(River::JobRowDecodeError))
-      expect(partial.errors.last.error).to eq("Stuck job rescued by River")
+      expect(partial.errors.last.error).to eq("Stuck job rescued by JobRescuer")
       expect(partial.errors.length).to eq((old_errors == "NULL") ? 1 : 2)
       expect(partial.errors.first.error).to eq("invalid JSONB: 1BFF") if old_errors == "X'1BFF'"
       expect(driver.send(:runtime_query_rows, "SELECT metadata FROM river_job WHERE id = #{row.id}").first.values).to eq(["{"])
@@ -155,8 +157,8 @@ RSpec.shared_examples "SQLite corrupt job isolation" do
     healthy = decoding_insert(state: :scheduled, scheduled_at: now - 60)
 
     expect(driver.job_schedule(now: now)).to eq(3)
-    expect(driver.send(:runtime_read_job, collision.id).state).to eq("discarded")
-    expect(driver.send(:runtime_read_job, bad.id).state).to eq("available")
+    expect(read_job(driver, collision.id).state).to eq("discarded")
+    expect(read_job(driver, bad.id).state).to eq("available")
     expect(client.job_get(healthy.id).state).to eq("available")
     expect(driver.send(:runtime_query_rows, "SELECT metadata FROM river_job WHERE id = #{collision.id}").first.values).to eq(["{"])
   end

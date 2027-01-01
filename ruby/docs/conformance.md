@@ -71,6 +71,10 @@ publish an event for the attempt. If a worker completes its job in a transaction
 and the job is then retried, Ruby drops metadata recorded after the completion,
 while Go stores it until the job is claimed again.
 
+On SQLite, maintenance statements have no time limit, and stopping a client
+doesn't cancel them, since the `sqlite3` gem blocks all of Ruby's threads while
+one runs.
+
 Transactions are connection-scoped blocks. Workers use exceptions and thread
 interruption. List cursors encode the selected field explicitly. Historical
 error timestamps accept Ruby's `Time.parse` formats, and metadata must decode

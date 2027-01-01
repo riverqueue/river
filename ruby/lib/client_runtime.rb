@@ -6,6 +6,12 @@ module River
   class ClientRuntime
     class Interrupted < StandardError; end
 
+    # Replaces any later retry time, like one that means to never retry. SQLite
+    # compares times as text, which only works for years with four digits, and
+    # clients in Rust can't read times after this second.
+    LATEST_RETRY = Time.utc(9_999, 12, 30, 22).freeze
+    private_constant :LATEST_RETRY
+
     # Keep wall time for queue latency and error timestamps, and monotonic time
     # for execution and completion durations. Externally executed jobs start
     # with no locally observed execution time. Snapshot queue latency before
@@ -21,6 +27,15 @@ module River
       end
     end
 
+    # What code of the application may raise when it's asked about a job. That
+    # only matters to this job, unlike signals and the like.
+    CALLBACK_ERRORS = [StandardError, NoMemoryError, ScriptError, SystemExit, SystemStackError].freeze
+    private_constant :CALLBACK_ERRORS
+
+    # Go marks cancelled jobs with such a time.
+    RFC3339_TIME = /\A(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\z/
+    private_constant :RFC3339_TIME
+
     attr_reader :periodic_jobs
 
     def initialize(client, driver, config)
@@ -29,9 +44,6 @@ module River
       @config = config
       @driver = driver
       @fetching_queues = {}
-      @leader = false
-      @maintenance_condition = ConditionVariable.new
-      @maintenance_generation = 0
       @mutex = Mutex.new
       @notifications_disabled = false
       @producer_threads = {}
@@ -39,7 +51,6 @@ module River
       @queue_generations = Hash.new(0)
       @queue_paused = {}
       @removed_queues = {}
-      @resign_requested = false
       @running = {}
       @started = false
       @stopped = true
@@ -47,6 +58,8 @@ module River
       @threads = []
       @periodic_jobs = PeriodicJobBundle.new(config.periodic_jobs,
         enabled: !config.leader_election_disabled, wake: method(:periodic_jobs_changed))
+      @maintenance = Maintenance.new(client: client, config: config, driver: driver,
+        periodic_jobs: @periodic_jobs, stuck_job_outcome: method(:stuck_job_outcome))
     end
 
     def finish_claimed(row, error = nil)
@@ -120,7 +133,7 @@ module River
     def healthy?
       @mutex.synchronize do
         @stop_requested || (@producer_threads.all? { |name, thread| @removed_queues[name] || thread.alive? } &&
-          (!@maintenance_thread || @maintenance_thread.alive?) &&
+          @maintenance.healthy? &&
           (!@notification_thread || @notifications_disabled || @notification_thread.alive?))
       end
     end
@@ -220,16 +233,16 @@ module River
     def stop(cancel: false, wait: true)
       threads = @mutex.synchronize do
         return self if @stopped
-        if wait && (@threads.include?(Thread.current) || @running.any? { |_id, entry| entry[:thread] == Thread.current })
+        if wait && (@threads.include?(Thread.current) || @maintenance.running_here? || @running.any? { |_id, entry| entry[:thread] == Thread.current })
           raise ThreadError, "cannot wait for client stop from its own runtime thread; use wait: false"
         end
 
         @stop_requested = true
         @condition.broadcast
-        @maintenance_condition.broadcast
         @running.values.each { |entry| entry[:thread].raise(Interrupted) if cancel && entry[:working] }
         @threads.dup
       end
+      @maintenance.stop
 
       return self unless wait
 
@@ -238,16 +251,13 @@ module River
       running_threads = @mutex.synchronize { @running.values.map { |entry| entry[:thread] } }
       running_threads.each(&:join)
 
-      @driver.leader_release(@config.id) unless @config.leader_election_disabled
+      @maintenance.join
       @mutex.synchronize do
         @started = false
         @stopped = true
         @threads.clear
         @producer_threads.clear
-        @maintenance_thread = nil
         @notification_thread = nil
-        @leader = false
-        @resign_requested = false
       end
 
       self
@@ -285,6 +295,15 @@ module River
       end
 
       raise interruption if interruption
+    end
+
+    # Like Go, ignores a value that isn't a complete and valid time, or is the one
+    # that Go uses for none.
+    private def cancellation_time?(value)
+      match = RFC3339_TIME.match(value) if value.is_a?(String)
+      return false unless match && Date.valid_date?(match[1].to_i, match[2].to_i, match[3].to_i, Date::GREGORIAN)
+
+      Time.iso8601(value) != Driver::JobRowDecoder::ZERO_TIME
     end
 
     private def check_remote_cancellations(queue)
@@ -542,70 +561,6 @@ module River
       gate.push(true)
     end
 
-    private def maintenance_loop
-      leader = false
-      next_election = 0.0
-      next_schedule = next_rescue = next_cleanup = Time.at(0)
-      until stopping?
-        generation, resign = @mutex.synchronize { [@maintenance_generation, @resign_requested] }
-        if resign && leader
-          @driver.leader_release(@config.id)
-          leader = false
-          @mutex.synchronize do
-            @leader = false
-            @resign_requested = false
-          end
-          # Give followers a chance to acquire the term we just released.
-          next_election = monotonic_now + 5
-        end
-        if !leader && (delay = next_election - monotonic_now).positive?
-          wait_for_maintenance(delay, generation)
-          next
-        end
-
-        now = Time.now.utc
-        leader = leader ? @driver.leader_renew(@config.id) : @driver.leader_acquire(@config.id)
-        @mutex.synchronize do
-          @leader = leader
-          @resign_requested = false unless leader
-        end
-        if leader
-          if now >= next_schedule
-            @driver.job_schedule(now: now)
-            run_periodic(now)
-            @config.maintenance_services.each do |service|
-              service.run(@client, @driver, now)
-            rescue => error
-              @config.logger.error("River maintenance service failed (#{service.class}): #{error.full_message}")
-            end
-            next_schedule = now + 5
-          end
-
-          if now >= next_rescue
-            @driver.job_rescue_stuck(horizon: now - 3_600, logger: @config.logger, now: now,
-              rescue_if: method(:rescue_job?), retry_policy: @config.retry_policy)
-            next_rescue = now + 30
-          end
-
-          if now >= next_cleanup
-            @driver.job_delete_finalized(now: now, retention: {
-              JOB_STATE_CANCELLED => @config.cancelled_job_retention_period,
-              JOB_STATE_COMPLETED => @config.completed_job_retention_period,
-              JOB_STATE_DISCARDED => @config.discarded_job_retention_period
-            })
-            @driver.notification_delete_before(horizon: now - 300) if @driver.respond_to?(:notification_delete_before)
-            next_cleanup = now + 30
-          end
-        end
-
-        wait_for_maintenance(5, generation)
-      end
-    rescue => error
-      @config.logger.error("River maintenance stopped: #{error.full_message}")
-      wait(5, condition: @maintenance_condition)
-      retry unless stopping?
-    end
-
     # The job stopped running before its attempt finished, such as by being
     # rescued, so its state is already decided. Metadata recorded by the attempt
     # is still stored, unless a later attempt has replaced it.
@@ -623,9 +578,10 @@ module River
 
       retry_at = custom || @config.retry_policy.next_retry(row, error, now: now)
       raise ArgumentError, "next_retry must return a Time" unless retry_at.is_a?(Time)
+      return LATEST_RETRY if retry_at > LATEST_RETRY
 
       (retry_at < now) ? DefaultClientRetryPolicy.new.next_retry(row, error, now: now) : retry_at
-    rescue => retry_error
+    rescue *CALLBACK_ERRORS => retry_error
       @config.logger.error("River retry scheduling failed; using default backoff: #{retry_error.full_message}")
       DefaultClientRetryPolicy.new.next_retry(row, error, now: now)
     end
@@ -661,7 +617,7 @@ module River
               # Poll durable state after reconnecting: Postgres messages sent
               # while disconnected cannot be replayed.
               wake
-              wake_maintenance
+              @maintenance.leadership_vacated
             end
             listener.poll(0.1).each { |topic, payload| receive_notification(topic, payload) }
             retry_delay = 0.1
@@ -703,7 +659,8 @@ module River
 
     private def periodic_jobs_changed
       start_maintenance
-      wake_maintenance
+      # Jobs from the configuration are added before it exists.
+      @maintenance&.periodic_jobs_changed
     end
 
     private def producer_loop(queue, queue_config)
@@ -817,15 +774,9 @@ module River
       when "river_leadership"
         case message["action"]
         when "request_resign"
-          @mutex.synchronize do
-            if @leader
-              @resign_requested = true
-              @maintenance_generation += 1
-              @maintenance_condition.broadcast
-            end
-          end
+          @maintenance.request_resign
         when "resigned"
-          wake_maintenance if message["leader_id"].is_a?(String) && message["leader_id"] != @config.id
+          @maintenance.leadership_vacated if message["leader_id"].is_a?(String) && message["leader_id"] != @config.id
         end
       end
     rescue JSON::ParserError, TypeError => error
@@ -834,19 +785,6 @@ module River
 
     private def remove_subscription(subscription)
       @mutex.synchronize { @subscriptions.delete(subscription) }
-    end
-
-    private def rescue_job?(row, now)
-      return true if row.__decode_error
-
-      worker = @config.workers[row.kind]
-      worker = worker.new if worker.is_a?(Class)
-      timeout = worker_timeout(worker, Job.new(@client, row))
-      attempted_at = row.attempted_at #: Time
-      !timeout.nil? && now - attempted_at >= timeout
-    rescue => error
-      @config.logger.error("River rescue timeout check failed; rescuing attempt: #{error.full_message}")
-      true
     end
 
     private def resolve_worker(kind)
@@ -862,24 +800,6 @@ module River
       true
     end
 
-    private def run_periodic(now)
-      due = @periodic_jobs.__due_with_times(now) do |job, error|
-        @config.logger.error("River periodic job schedule failed (id=#{job.id.inspect}): #{error.full_message}")
-      end
-      due.each do |periodic_job, scheduled_at|
-        value = periodic_job.constructor.call
-        next unless value
-
-        args, opts = value.is_a?(Array) ? value : [value, nil]
-        opts = (opts || InsertOpts.new).dup
-        opts.metadata = (opts.metadata || {}).merge("periodic" => true)
-        opts.metadata["river:periodic_job_id"] = periodic_job.id if periodic_job.id && !periodic_job.id.empty?
-        @client.__insert_with_default_scheduled_at(args, opts, scheduled_at)
-      rescue => error
-        @config.logger.error("River periodic job failed to insert: #{error.full_message}")
-      end
-    end
-
     private def running_count(queue)
       @mutex.synchronize { @running.count { |_id, entry| entry[:queue] == queue } }
     end
@@ -888,12 +808,7 @@ module River
       return if @config.leader_election_disabled
 
       @mutex.synchronize do
-        return unless @started && !@stop_requested
-        return if @maintenance_thread&.alive?
-
-        thread = Thread.new { maintenance_loop }
-        @maintenance_thread = thread
-        @threads << thread
+        @maintenance.start if @started && !@stop_requested
       end
     end
 
@@ -927,18 +842,37 @@ module River
       end
     end
 
-    private def stopping?
-      @mutex.synchronize { @stop_requested }
-    end
+    # Decides what happens to a job that was claimed long ago, by the same rules as
+    # Go. Returns its new state and, if it will run again, when. Returns nil if it
+    # may still be running.
+    private def stuck_job_outcome(row, error, now)
+      return [JOB_STATE_CANCELLED, nil] if cancellation_time?(row.metadata["cancel_attempted_at"])
 
-    private def wait(duration, condition: @condition)
-      @mutex.synchronize { condition.wait(@mutex, duration) unless @stop_requested }
-    end
-
-    private def wait_for_maintenance(duration, generation)
-      @mutex.synchronize do
-        @maintenance_condition.wait(@mutex, duration) if !@stop_requested && @maintenance_generation == generation
+      unless @config.workers.include?(row.kind)
+        @config.logger.error("River discards stuck job #{row.id} because its kind has no worker: #{row.kind}")
+        return [JOB_STATE_DISCARDED, nil]
       end
+
+      worker = nil #: untyped
+      # The worker can't tell about a job whose arguments can't be read.
+      unless row.__decode_error&.fields&.include?(:args)
+        begin
+          worker = resolve_worker(row.kind)
+        rescue *CALLBACK_ERRORS => worker_error
+          @config.logger.error("River worker initialization failed for a stuck job: #{worker_error.full_message}")
+        end
+        timeout = worker_timeout(worker, Job.new(@client, row))
+        attempted_at = row.attempted_at || raise(ArgumentError, "attempted_at isn't a valid time")
+        return if timeout.nil? || now - attempted_at < timeout
+      end
+      return [JOB_STATE_DISCARDED, nil] if row.attempt >= row.max_attempts
+
+      # Retry policies get an exception, as they do after a failed attempt.
+      [JOB_STATE_RETRYABLE, next_retry(row, Error.new(error.error), now, worker: worker)]
+    end
+
+    private def wait(duration)
+      @mutex.synchronize { @condition.wait(@mutex, duration) unless @stop_requested }
     end
 
     private def wait_for_queue(queue, duration, generation)
@@ -958,13 +892,6 @@ module River
       end
     end
 
-    private def wake_maintenance
-      @mutex.synchronize do
-        @maintenance_generation += 1
-        @maintenance_condition.broadcast
-      end
-    end
-
     private def wake_queue(queue)
       @mutex.synchronize do
         @queue_configs.each_key { |name| @queue_generations[name] += 1 if queue == "*" || queue == name }
@@ -979,6 +906,11 @@ module River
       raise ArgumentError, "worker timeout must be finite and nonnegative, or nil" if timeout && (!timeout.finite? || timeout.negative?)
 
       timeout
+    rescue Interrupted, JobCancelError
+      raise
+    rescue *CALLBACK_ERRORS => error
+      @config.logger.error("River worker timeout failed; using the client's job timeout: #{error.full_message}")
+      @config.job_timeout
     end
   end
 end

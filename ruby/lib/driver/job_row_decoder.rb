@@ -7,7 +7,6 @@ module River::Driver
   # Historical error entries must not make an otherwise valid job unreadable.
   class JobRowDecoder
     ZERO_TIME = Time.utc(1).freeze
-    private_constant :ZERO_TIME
 
     def self.attempt_error(value)
       value = value.__getobj__ if value.respond_to?(:__getobj__)
@@ -50,7 +49,7 @@ module River::Driver
     end
 
     def initialize
-      @errors = []
+      @errors = {}
     end
 
     # `default` replaces a missing value or one that can't be decoded. `null`
@@ -61,7 +60,7 @@ module River::Driver
 
       decoded(field, JSON.parse(raw), type: type, strings: strings, default: default, null: null)
     rescue JSON::ParserError, TypeError => error
-      @errors << "#{field}: #{error.message}"
+      @errors[field] = error.message
       default
     end
 
@@ -75,14 +74,24 @@ module River::Driver
 
       value
     rescue TypeError => error
-      @errors << "#{field}: #{error.message}"
+      @errors[field] = error.message
+      default
+    end
+
+    # Returns the time that the block reads, or the default if there's none or it
+    # isn't a time.
+    def time(field, default: nil)
+      yield || default
+    rescue ArgumentError => error
+      @errors[field] = error.message
       default
     end
 
     def finish(job)
-      raise River::JobRowDecodeError.new(job, @errors.join("; ")) unless @errors.empty?
+      return job if @errors.empty?
 
-      job
+      detail = @errors.map { |field, message| "#{field}: #{message}" }.join("; ")
+      raise River::JobRowDecodeError.new(job, detail, fields: @errors.keys)
     end
   end
 end

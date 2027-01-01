@@ -9,14 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ⚠️ River no longer supports Postgres 14, which the Postgres project [stopped supporting](https://www.postgresql.org/support/versioning/) on November 12, 2026. The minimum version is now Postgres 15. Upgrade to it or a newer version, because River is no longer tested on Postgres 14. [PR #1674](https://github.com/riverqueue/river/pull/1674).
 
+### Added
+
+- The leader now rebuilds River's indexes that grow with use once a day at midnight UTC, like River for Go. Use `reindexer_index_names`, `reindexer_schedule`, and `reindexer_timeout` in `River::Config` to change this, or `reindexer_index_names: []` to turn it off. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- The leader now deletes queues that no client has used for a day, like River for Go. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Added `rescue_stuck_jobs_after` to `River::Config`, which sets how long a job can run before the leader checks whether it's stuck. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+
 ### Changed
 
+- Maintenance now runs each of its services on a thread of its own, with the intervals and time limits of River for Go, so a slow service no longer holds up the others or makes the client lose its leadership. This takes more connections from your pool: see [Maintenance services and retention](docs/README.md#maintenance-services-and-retention). Custom `maintenance_services` can now run at the same time as each other. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Stuck jobs are now rescued by the same rules as in River for Go. The worker's `next_retry` is used, a job whose kind has no worker is discarded instead of retried, and with a `job_timeout` above a minute, a job is rescued after an hour plus that timeout instead of an hour. Retry policies now get an exception for a stuck job, as they do for a failed one. A client's `retry_policy` that reads `error.error` for a stuck job has to read `error.message` instead. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Periodic jobs now start over when a client becomes leader, like in River for Go: jobs with `run_on_start` are inserted then, rather than only once per process, and others wait for the next time of their schedule. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- A worker's `timeout` that raises or isn't valid is now logged, and the client's `job_timeout` is used instead of failing the job. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - ⚠️ **Breaking:** `job.args` is now `nil` instead of `{}` for a job whose stored arguments are `null`. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 
   A worker couldn't tell `null` from an empty object, although any River client can store either. If a job's arguments can be `null`, check for `nil` before reading from `job.args`: `job.args["id"]` used to return `nil` for these jobs, and now raises `NoMethodError`. Jobs with any other arguments need no changes.
 
 ### Fixed
 
+- Fixed each periodic job being inserted once more when another client became leader, if it had been due while that client wasn't the leader. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed periodic jobs running a little later each time. Each run is now scheduled from the time of the previous one, rather than from when it was inserted. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed two clients running maintenance at the same time when one of them took too long to renew its leadership. A leader that can't renew it in time now starts no more maintenance and cancels the queries that it's running on Postgres. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Cleaning up more than 1,000 jobs, or rescuing more than 1,000, no longer takes several rounds of maintenance 30 seconds apart. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed one stuck job keeping others from being rescued because of a malformed time on SQLite, or a `timeout` or `next_retry` that raises an error like `NotImplementedError` or returns a time that can't be stored. A `next_retry` after the year 9999 is now lowered to the end of that year. An infinite time on Postgres only affects its own job with Active Record, but still holds up others with Sequel. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The job could then resume from the wrong step or cursor. `resumable_checkpoint` now raises `River::Error` when a later attempt has started. Until then, an attempt whose job was rescued can keep saving its progress, where previously only its first checkpoint worked.

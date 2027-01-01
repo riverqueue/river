@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "delegate"
+require_relative "support/maintenance_helpers"
 require_relative "support/transaction_helpers"
 
 class DriverRuntimeArgs
@@ -74,15 +75,17 @@ RSpec.shared_examples "driver timestamp precision" do
       end
 
       it "elects leaders by the database's clock" do
-        expect(driver.leader_acquire("current", now: database_time)).to be true
-        expect(driver.leader_acquire("other")).to be false
-        expect(driver.leader_renew("current")).to be true
-        expect(driver.leader_acquire("other", now: database_time + 20)).to be false
+        elected_at = driver.leader_acquire("current", now: database_time)
+        expect(elected_at).to be_within(0.001).of(database_time)
+        expect(driver.leader_acquire("other")).to be_nil
+        expect(driver.leader_renew("current", elected_at: elected_at)).to be true
+        expect(driver.leader_acquire("other", now: database_time + 10)).to be_nil
 
-        driver.leader_release("current")
-        expect(driver.leader_acquire("expired", now: database_time - 60)).to be true
-        expect(driver.leader_renew("expired")).to be false
-        expect(driver.leader_acquire("other")).to be true
+        driver.leader_release("current", elected_at: elected_at)
+        elected_at = driver.leader_acquire("expired", now: database_time - 60)
+        expect(elected_at).to be_within(0.001).of(database_time - 60)
+        expect(driver.leader_renew("expired", elected_at: elected_at)).to be false
+        expect(driver.leader_acquire("other")).to be_within(60).of(database_time)
       end
 
       it "inserts, claims, cancels, and retries jobs by the database's clock" do
@@ -141,11 +144,8 @@ RSpec.shared_examples "overflowing metadata counters" do
     driver.send(:runtime_execute, "UPDATE river_job SET metadata = #{encoded} WHERE id = #{inserted.id}")
     driver.job_claim(id: inserted.id, attempted_by: "worker", now: now - 120)
 
-    expect(driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(1)
-    # Postgres expands the exponent into an exact integer; SQLite retains it
-    # as a floating-point value that Ruby decodes as infinity.
-    expected = driver.send(:runtime_postgres?) ? 10**999 + 1 : 1
-    expect(client.job_get(inserted.id)).to have_attributes(state: "retryable", metadata: include("river:rescue_count" => expected))
+    expect(rescue_stuck(driver, horizon: now - 60, now: now)).to eq(1)
+    expect(client.job_get(inserted.id)).to have_attributes(state: "retryable", metadata: include("river:rescue_count" => 1))
   end
 
   it "snoozes a job whose JSON snooze counter overflows a Ruby float" do
@@ -1325,31 +1325,31 @@ RSpec.shared_examples "driver job state machine" do
       expect(client.job_complete_tx(River::Job.new(client, claimed)).state).to eq("completed")
       driver.job_cancel(insert_job(6, queue: queue).id, now: now)
       driver.job_retry(retried.id, now: now)
-      driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: River::DefaultClientRetryPolicy.new)
+      rescue_stuck(driver, horizon: now - 60, now: now)
       driver.job_delete_many(River::JobListParams.new(kinds: ["driver_runtime"], queues: [queue], states: [River::JOB_STATE_CANCELLED]))
       driver.queue_pause(queue, now: now)
       driver.queue_resume(queue, now: now)
       driver.queue_update(queue, metadata: {"updated" => true}, now: now)
-      driver.leader_acquire("no-savepoints", now: now)
-      driver.leader_release("no-savepoints")
+      driver.leader_release("no-savepoints", elected_at: driver.leader_acquire("no-savepoints", now: now))
+      driver.with_statement_limit(30) { driver.queue_delete_expired(retention: 3_600) }
       driver.request_resign
     end
 
     expect(savepoints).to eq([])
   end
 
-  it "continues past ineligible rescue candidates without consuming the limit" do
+  it "finds stuck jobs in batches" do
     jobs = 3.times.map do |index|
       inserted = insert_job(index, scheduled_at: now - 120)
       driver.job_claim(id: inserted.id, attempted_by: "worker", now: now - 120)
     end
-    eligible = ->(job, _now) { job.id == jobs.last.id }
 
-    expect(driver.job_rescue_stuck(horizon: now - 60, max: 1, now: now,
-      rescue_if: eligible, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(1)
-    expect(jobs.map { |job| client.job_get(job.id).state }).to eq(%w[running running retryable])
-    expect(driver.job_rescue_stuck(horizon: now - 60, now: now,
-      rescue_if: eligible, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(0)
+    ids, rows = driver.job_get_stuck(horizon: now - 60, max: 2)
+    expect(ids).to eq(jobs.first(2).map(&:id))
+    expect(rows.map(&:id)).to eq(ids)
+    ids, rows = driver.job_get_stuck(after_id: ids.last, horizon: now - 60, max: 2)
+    expect(ids).to eq([jobs.last.id])
+    expect(rows.map(&:id)).to eq(ids)
   end
 
   it "rescues a stuck job for retry" do
@@ -1358,11 +1358,11 @@ RSpec.shared_examples "driver job state machine" do
     retry_policy = Object.new
     retry_policy.define_singleton_method(:next_retry) { |_job, _error, now:| now + 60 }
 
-    expect(driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: retry_policy)).to eq(1)
+    expect(rescue_stuck(driver, horizon: now - 60, now: now, retry_policy: retry_policy)).to eq(1)
     rescued = driver.job_get_by_id(running.id)
 
     expect(rescued).to have_attributes(
-      errors: contain_exactly(have_attributes(error: "Stuck job rescued by River")),
+      errors: contain_exactly(have_attributes(error: "Stuck job rescued by JobRescuer")),
       metadata: have_attributes(to_h: include("river:rescue_count" => 1)),
       state: River::JOB_STATE_RETRYABLE
     )
@@ -1383,10 +1383,10 @@ RSpec.shared_examples "driver job state machine" do
         retry_result
       end
 
-      expect(driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: policy)).to eq(2)
+      expect(rescue_stuck(driver, horizon: now - 60, now: now, retry_policy: policy)).to eq(2)
       expect(client.job_get(jobs.first.id)).to have_attributes(
         state: "retryable", scheduled_at: be > now,
-        errors: contain_exactly(have_attributes(error: "Stuck job rescued by River"))
+        errors: contain_exactly(have_attributes(error: "Stuck job rescued by JobRescuer"))
       )
       expect(client.job_get(jobs.last.id)).to have_attributes(state: "retryable", scheduled_at: be_within(0.001).of(now + 60))
     end
@@ -1399,8 +1399,8 @@ RSpec.shared_examples "driver job state machine" do
       driver.job_claim(id: inserted.id, attempted_by: "worker", now: now - 120)
     end
 
-    expect(driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(jobs.length)
-    expect(jobs.map { |job| client.job_get(job.id).metadata.fetch("river:rescue_count") }).to eq([1, 1, 1, 1, 1, 1, 6, 3])
+    expect(rescue_stuck(driver, horizon: now - 60, now: now)).to eq(jobs.length)
+    expect(jobs.map { |job| client.job_get(job.id).metadata.fetch("river:rescue_count") }).to eq([1, 1, 1, 1, 1, 1, 6, 1])
     expect(jobs.map { |job| client.job_get(job.id).state }.uniq).to eq([River::JOB_STATE_RETRYABLE])
   end
 
@@ -1410,7 +1410,7 @@ RSpec.shared_examples "driver job state machine" do
     stuck = insert_job(2, scheduled_at: now - 120)
     driver.job_get_available(attempted_by: "worker", max: 1, now: now - 120, queue: "default")
 
-    expect(driver.job_rescue_stuck(horizon: now - 60, max: 1, now: now, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(1)
+    expect(rescue_stuck(driver, horizon: now - 60, max: 1, now: now)).to eq(1)
     expect(client.job_get(stuck.id).state).to eq(River::JOB_STATE_RETRYABLE)
     expect(client.job_get(healthy.id).state).to eq(River::JOB_STATE_RUNNING)
   end
@@ -1419,7 +1419,7 @@ RSpec.shared_examples "driver job state machine" do
     inserted = insert_job(1, max_attempts: 1, scheduled_at: now - 120)
     running = driver.job_get_available(attempted_by: "worker", max: 1, now: now - 120, queue: "default").first
 
-    driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: River::DefaultClientRetryPolicy.new)
+    rescue_stuck(driver, horizon: now - 60, now: now)
 
     expect(driver.job_get_by_id(inserted.id)).to have_attributes(
       attempt: running.attempt,
@@ -1433,7 +1433,7 @@ RSpec.shared_examples "driver job state machine" do
     running = driver.job_get_available(attempted_by: "worker", max: 1, now: now - 120, queue: "default").first
     driver.job_cancel(running.id, now: now - 100)
 
-    driver.job_rescue_stuck(horizon: now - 60, now: now, retry_policy: River::DefaultClientRetryPolicy.new)
+    rescue_stuck(driver, horizon: now - 60, now: now)
 
     expect(driver.job_get_by_id(inserted.id)).to have_attributes(
       finalized_at: be_within(0.001).of(now),
@@ -1445,11 +1445,7 @@ RSpec.shared_examples "driver job state machine" do
     inserted = insert_job(1, scheduled_at: now - 10)
     driver.job_get_available(attempted_by: "worker", max: 1, now: now - 10, queue: "default")
 
-    expect(driver.job_rescue_stuck(
-      horizon: now - 60,
-      now: now,
-      retry_policy: River::DefaultClientRetryPolicy.new
-    )).to eq(0)
+    expect(rescue_stuck(driver, horizon: now - 60, now: now)).to eq(0)
     expect(driver.job_get_by_id(inserted.id)).to have_attributes(state: River::JOB_STATE_RUNNING)
   end
 
@@ -1460,7 +1456,7 @@ RSpec.shared_examples "driver job state machine" do
       driver.job_claim(id: row.id, attempted_by: "worker", now: horizon + Rational(milliseconds, 1_000))
     end
 
-    expect(driver.job_rescue_stuck(horizon: horizon, now: now, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(1)
+    expect(rescue_stuck(driver, horizon: horizon, now: now)).to eq(1)
     expect(driver.job_get_by_id(jobs.first.id).state).to eq("retryable")
     jobs.drop(1).each do |job|
       expect(driver.job_get_by_id(job.id)).to have_attributes(state: "running", attempted_at: job.attempted_at, errors: job.errors, metadata: job.metadata)
@@ -1636,7 +1632,7 @@ RSpec.shared_examples "driver queue and leadership state" do
     driver.queue_upsert("priority")
     driver.queue_upsert("paused")
     driver.queue_pause("paused", now: now)
-    driver.leader_acquire("leader")
+    elected_at = driver.leader_acquire("leader")
     driver.define_singleton_method(:runtime_notify) { |*| raise "notification failed" }
     expect { savepoint(driver) { driver.queue_pause("priority") } }.to raise_error("notification failed")
     expect(driver.queue_get("priority").paused_at).to be_nil
@@ -1644,8 +1640,8 @@ RSpec.shared_examples "driver queue and leadership state" do
     expect(driver.queue_get("paused").paused_at).to be_within(0.001).of(now)
     expect { savepoint(driver) { driver.queue_update("priority", metadata: {"changed" => true}) } }.to raise_error("notification failed")
     expect(driver.queue_get("priority").metadata).to eq({})
-    expect { savepoint(driver) { driver.leader_release("leader") } }.to raise_error("notification failed")
-    expect(driver.leader_renew("leader")).to be true
+    expect { savepoint(driver) { driver.leader_release("leader", elected_at: elected_at) } }.to raise_error("notification failed")
+    expect(driver.leader_renew("leader", elected_at: elected_at)).to be true
   end
 
   it "does not create a missing queue when asked to pause or resume it" do
@@ -1680,11 +1676,11 @@ RSpec.shared_examples "driver queue and leadership state" do
   end
 
   it "does not release another client's leadership" do
-    driver.leader_acquire("one", now: now)
-    driver.leader_release("two")
+    elected_at = driver.leader_acquire("one", now: now)
+    driver.leader_release("two", elected_at: elected_at)
 
-    expect(driver.leader_acquire("two", now: now)).to be false
-    expect(driver.leader_renew("one", now: now)).to be true
+    expect(driver.leader_acquire("two", now: now)).to be_nil
+    expect(driver.leader_renew("one", elected_at: elected_at, now: now)).to be true
   end
 
   it "upserts a queue without replacing its metadata" do
@@ -1723,34 +1719,51 @@ RSpec.shared_examples "driver queue and leadership state" do
   end
 
   it "elects only one live leader" do
-    expect(driver.leader_acquire("one", now: now, ttl: 30)).to be true
-    expect(driver.leader_acquire("two", now: now, ttl: 30)).to be false
+    expect(driver.leader_acquire("one", now: now, ttl: 30)).to be_within(0.001).of(now)
+    expect(driver.leader_acquire("two", now: now, ttl: 30)).to be_nil
   end
 
   it "allows a new leader after expiration" do
     driver.leader_acquire("one", now: now, ttl: 10)
 
-    expect(driver.leader_acquire("two", now: now + 11, ttl: 30)).to be true
+    expect(driver.leader_acquire("two", now: now + 11, ttl: 30)).to be_within(0.001).of(now + 11)
   end
 
-  it "recognizes the same leader without extending its lease" do
-    expect(driver.leader_acquire("one", now: now, ttl: 10)).to be true
-    expect(driver.leader_acquire("one", now: now + 5, ttl: 30)).to be true
-    expect(driver.leader_acquire("two", now: now + 11, ttl: 30)).to be true
+  it "does not elect a leader again during its term" do
+    expect(driver.leader_acquire("one", now: now, ttl: 10)).to be_within(0.001).of(now)
+    expect(driver.leader_acquire("one", now: now + 5, ttl: 30)).to be_nil
   end
 
   it "renews only the current unexpired leader" do
-    driver.leader_acquire("one", now: now, ttl: 10)
+    elected_at = driver.leader_acquire("one", now: now, ttl: 10)
 
-    expect(driver.leader_renew("one", now: now + 5, ttl: 30)).to be true
-    expect(driver.leader_renew("two", now: now + 5, ttl: 30)).to be false
-    expect(driver.leader_renew("one", now: now + 40, ttl: 30)).to be false
+    expect(driver.leader_renew("one", elected_at: elected_at, now: now + 5, ttl: 30)).to be true
+    expect(driver.leader_renew("two", elected_at: elected_at, now: now + 5, ttl: 30)).to be false
+    expect(driver.leader_renew("one", elected_at: elected_at, now: now + 40, ttl: 30)).to be false
+  end
+
+  it "neither renews nor releases a later term of the same client" do
+    earlier = driver.leader_acquire("one", now: now, ttl: 10)
+    current = driver.leader_acquire("one", now: now + 11, ttl: 10)
+
+    expect(driver.leader_renew("one", elected_at: earlier, now: now + 12)).to be false
+    driver.leader_release("one", elected_at: earlier)
+    expect(driver.leader_renew("one", elected_at: current, now: now + 12)).to be true
   end
 
   it "releases leadership" do
-    driver.leader_acquire("one", now: now)
-    driver.leader_release("one")
+    driver.leader_release("one", elected_at: driver.leader_acquire("one", now: now))
 
-    expect(driver.leader_acquire("two", now: now)).to be true
+    expect(driver.leader_acquire("two", now: now)).to be_within(0.001).of(now)
+  end
+
+  it "deletes queues that weren't used during the retention period" do
+    %w[a b c].each { |name| driver.queue_upsert(name, now: now - 3_601) }
+    driver.queue_upsert("used", now: now - 3_599)
+
+    expect(driver.queue_delete_expired(max: 2, now: now, retention: 3_600)).to eq(2)
+    expect(driver.queue_list.map(&:name)).to eq(%w[c used])
+    expect(driver.queue_delete_expired(now: now, retention: 3_600)).to eq(1)
+    expect(driver.queue_list.map(&:name)).to eq(%w[used])
   end
 end

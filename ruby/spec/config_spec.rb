@@ -71,6 +71,39 @@ RSpec.describe River::Config do
     end
   end
 
+  it "rebuilds Go's default indexes every day at midnight UTC" do
+    config = described_class.new
+    expect(config).to have_attributes(reindexer_index_names: %w[
+      river_job_args_index river_job_kind river_job_metadata_index river_job_pkey river_job_prioritized_fetching_index
+      river_job_state_and_finalized_at_index river_job_unique_idx
+    ], reindexer_timeout: 60.0)
+    schedule = config.reindexer_schedule
+    expect(schedule.next(Time.new(2026, 1, 2, 20, 0, 0, "-05:00"))).to eq(Time.utc(2026, 1, 4))
+    expect(schedule.next(Time.utc(2026, 1, 2))).to eq(Time.utc(2026, 1, 3))
+  end
+
+  it "configures rebuilding indexes" do
+    schedule = ->(time) { time + 1 }
+    config = described_class.new(reindexer_index_names: [:one], reindexer_schedule: schedule, reindexer_timeout: 5).with(id: "copy")
+    expect(config).to have_attributes(reindexer_index_names: ["one"], reindexer_schedule: schedule, reindexer_timeout: 5.0)
+    [-1, nil].each { |timeout| expect(config.with(reindexer_timeout: timeout).reindexer_timeout).to be_nil }
+    expect { config.with(reindexer_schedule: Object.new) }.to raise_error(ArgumentError, /reindexer_schedule must respond/)
+    [0, -2, Float::INFINITY].each do |timeout|
+      expect { config.with(reindexer_timeout: timeout) }.to raise_error(ArgumentError, /reindexer_timeout must be finite/)
+    end
+  end
+
+  it "rescues jobs after an hour more than a job timeout that isn't the default" do
+    expect(described_class.new.rescue_stuck_jobs_after).to eq(3_600)
+    expect(described_class.new(job_timeout: nil).rescue_stuck_jobs_after).to eq(3_600)
+    config = described_class.new(job_timeout: 7_200)
+    expect(config.rescue_stuck_jobs_after).to eq(10_800)
+    expect(config.with(job_timeout: 300).rescue_stuck_jobs_after).to eq(3_900)
+    expect(config.with(rescue_stuck_jobs_after: 7_200).with(id: "copy").rescue_stuck_jobs_after).to eq(7_200)
+    expect { config.with(rescue_stuck_jobs_after: 7_199) }.to raise_error(ArgumentError, /cannot be less than job_timeout/)
+    expect { config.with(rescue_stuck_jobs_after: 0) }.to raise_error(ArgumentError, /greater than zero/)
+  end
+
   it "copies its maintenance service list without freezing the caller's array" do
     service = Object.new
     services = [service]

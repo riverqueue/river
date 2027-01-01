@@ -119,7 +119,7 @@ RSpec.describe "upstream runtime parity", database: :sqlite do
     worker = Class.new { def work(_job) = nil }
     client = build_client(workers: River::Workers.new.add(:known, worker), leader_election_disabled: true)
     maintenance_calls = Queue.new
-    [:leader_acquire, :leader_renew, :leader_release, :job_schedule, :job_rescue_stuck, :job_delete_finalized, :notification_delete_before].each do |method|
+    [:leader_acquire, :leader_renew, :leader_release, :job_schedule, :job_get_stuck, :job_rescue_many, :queue_delete_expired, :job_delete_finalized, :notification_delete_before].each do |method|
       @driver.define_singleton_method(method) { |*args, **options| maintenance_calls << method }
     end
     expect { client.periodic_jobs }.to raise_error(ArgumentError, /leader_election_disabled/)

@@ -6,6 +6,10 @@ module River
   # considered to be for internal use only and subject to change. API stability
   # is not guaranteed.
   module Driver
+    # A statement took longer than its time limit.
+    class StatementTimeoutError < Error
+    end
+
     # Insert parameters for a job. This is sent to underlying drivers and is meant
     # for internal use only. Its interface is subject to change.
     class JobInsertParams
@@ -49,6 +53,7 @@ module River
 end
 
 require_relative "driver/postgres_capabilities"
+require_relative "driver/indexes"
 require_relative "driver/job_row_decoder"
 require_relative "driver/notification_listener"
 require_relative "driver/runtime"

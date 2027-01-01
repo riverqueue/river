@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
-require "timeout"
+require_relative "support/maintenance_helpers"
 require "stringio"
+require "timeout"
 
 RSpec.shared_examples "notification receiving" do |backend|
   def observe_fetches
@@ -161,8 +162,8 @@ RSpec.shared_examples "notification receiving" do |backend|
     River::Client.new(@driver).request_resign
 
     expect(receive_signal(elected)).to eq(second.id)
-    expect(@driver.leader_renew(first.id)).to be false
-    expect(@driver.leader_renew(second.id)).to be true
+    leader = @driver.send(:runtime_query_rows, "SELECT leader_id FROM river_leader").first
+    expect(@driver.send(:runtime_value, leader, :leader_id)).to eq(second.id)
   ensure
     first&.stop_and_cancel
     second&.stop_and_cancel

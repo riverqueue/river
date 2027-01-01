@@ -142,10 +142,12 @@ RSpec.describe "Ractor compatibility" do
           constructor: -> { River::JobArgsHash.new(:ractor_test, value: 21) }
         )]
       )
-      client = River::Client.new(RactorTestDriver.new, config: config)
+      driver = RactorTestDriver.new
+      client = River::Client.new(driver, config: config)
       events = client.subscribe(:job_completed, :job_failed)
       begin
         client.start
+        driver.schedules.pop
         event = events.pop
         raise "work failed: #{event.job.errors.inspect}" unless event.kind == :job_completed
         raise "output" unless event.job.metadata["output"] == 42
