@@ -853,64 +853,79 @@ export function scheduleJobs(
       id: validateInt64(raw.id as bigint, "id"),
       uniqueKey: nullableBytes(raw.unique_key, "unique_key"),
     }));
-  const results: SqliteScheduleResult[] = [];
-  for (const candidate of candidates) {
-    let collision = false;
-    if (candidate.uniqueKey !== null) {
-      collision =
-        resultStatement(
-          database,
-          `SELECT EXISTS (
-            SELECT 1 FROM river_job
-            WHERE id != ? AND unique_key = ? AND unique_states IS NOT NULL
-              AND CASE state
-                WHEN 'available' THEN unique_states & (1 << 0)
-                WHEN 'cancelled' THEN unique_states & (1 << 1)
-                WHEN 'completed' THEN unique_states & (1 << 2)
-                WHEN 'discarded' THEN unique_states & (1 << 3)
-                WHEN 'pending' THEN unique_states & (1 << 4)
-                WHEN 'retryable' THEN unique_states & (1 << 5)
-                WHEN 'running' THEN unique_states & (1 << 6)
-                WHEN 'scheduled' THEN unique_states & (1 << 7)
-                ELSE 0 END >= 1
-          ) AS present`
-        ).get(candidate.id, candidate.uniqueKey)?.present === 1n;
+  const available: bigint[] = [];
+  const discarded: bigint[] = [];
+  const results = new Map<bigint, SqliteScheduleResult>();
+  // A row that can't be fully decoded is still scheduled and returned with
+  // those fields empty.
+  const add = (
+    raw: Record<string, unknown>,
+    conflictDiscarded: boolean
+  ): void => {
+    const { job } = decodeJobRowPartial(raw);
+    results.set(job.id, { conflictDiscarded, job });
+  };
+  const setAvailable = (ids: readonly bigint[]): void => {
+    for (const raw of resultStatement(
+      database,
+      `UPDATE river_job SET state = 'available'
+       WHERE id IN (SELECT value FROM json_each(?))
+       RETURNING ${JOB_COLUMNS}`
+    ).all(`[${ids.join(",")}]`)) {
+      add(raw, false);
     }
+  };
+  for (const { id, uniqueKey } of candidates) {
+    if (uniqueKey === null) {
+      available.push(id);
+      continue;
+    }
+    const collision = resultStatement(
+      database,
+      `SELECT id FROM river_job
+       WHERE id != ? AND unique_key = ? AND unique_states IS NOT NULL
+         AND CASE state
+           WHEN 'available' THEN unique_states & (1 << 0)
+           WHEN 'cancelled' THEN unique_states & (1 << 1)
+           WHEN 'completed' THEN unique_states & (1 << 2)
+           WHEN 'discarded' THEN unique_states & (1 << 3)
+           WHEN 'pending' THEN unique_states & (1 << 4)
+           WHEN 'retryable' THEN unique_states & (1 << 5)
+           WHEN 'running' THEN unique_states & (1 << 6)
+           WHEN 'scheduled' THEN unique_states & (1 << 7)
+           ELSE 0 END >= 1`
+    ).get(id, uniqueKey);
+    if (collision !== undefined) {
+      discarded.push(id);
+    } else {
+      // Immediately, so that a later job with the same key collides with it.
+      setAvailable([id]);
+    }
+  }
+  if (discarded.length > 0) {
     // Clear the discarded bit of unique_states, which would otherwise make a
     // discarded job claim its key again and conflict with the job that holds the
     // unique slot. The key and its other states are kept so that the job is still
     // unique if it's retried.
-    const raw = collision
-      ? resultStatement(
-          database,
-          `UPDATE river_job SET
-             metadata = CASE WHEN ${VALID_METADATA_SQL}
-               THEN jsonb_patch(
-                 json(metadata),
-                 json('{"unique_key_conflict":"scheduler_discarded"}')
-               )
-               ELSE metadata END,
-             finalized_at = coalesce(?, datetime('now', 'subsec')), state = 'discarded',
-             unique_states = unique_states & ~(1 << 3)
-           WHERE id = ? AND state IN ('retryable', 'scheduled')
-           RETURNING ${JOB_COLUMNS}`
-        ).get(now, candidate.id)
-      : resultStatement(
-          database,
-          `UPDATE river_job SET state = 'available'
-           WHERE id = ? AND state IN ('retryable', 'scheduled')
-           RETURNING ${JOB_COLUMNS}`
-        ).get(candidate.id);
-    if (raw !== undefined) {
-      results.push({
-        conflictDiscarded: collision,
-        // A row that can't be fully decoded is still scheduled and returned
-        // with those fields empty.
-        job: decodeJobRowPartial(raw).job,
-      });
+    for (const raw of resultStatement(
+      database,
+      `UPDATE river_job SET
+         metadata = CASE WHEN ${VALID_METADATA_SQL}
+           THEN jsonb_patch(
+             json(metadata),
+             json('{"unique_key_conflict":"scheduler_discarded"}')
+           )
+           ELSE metadata END,
+         finalized_at = coalesce(?, datetime('now', 'subsec')), state = 'discarded',
+         unique_states = unique_states & ~(1 << 3)
+       WHERE id IN (SELECT value FROM json_each(?))
+       RETURNING ${JOB_COLUMNS}`
+    ).all(now, `[${discarded.join(",")}]`)) {
+      add(raw, true);
     }
   }
-  return results;
+  if (available.length > 0) setAvailable(available);
+  return candidates.flatMap(({ id }) => results.get(id) ?? []);
 }
 
 /** A number of milliseconds as a SQLite date modifier. */

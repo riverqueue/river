@@ -18,6 +18,10 @@ The queries are Go's, except that:
   flag for each state.
 - The reindexer starts its statement with the comment `/* river:reindex */`, by
   which River recognizes it when it has to cancel it.
+- The scheduler takes the current time apart from the time up to which it looks
+  for jobs, which is up to five seconds later, and a job that it discards is
+  finalized at the current time. On Postgres, its `UPDATE` is in a common table
+  expression so that the jobs are returned in order.
 - The rescuer skips stuck jobs on SQLite that it can't read at all, and treats a
   timestamp it can't read as missing.
 - On SQLite, JSON columns are checked for malformed JSONB blobs as well as text,
