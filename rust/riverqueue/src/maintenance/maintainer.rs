@@ -1,19 +1,21 @@
 //! Starts and stops leader-owned services on leadership transitions, a port
 //! of Go's `QueueMaintainerLeader` and `QueueMaintainer`.
 
-use std::{sync::Arc, time::Duration};
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
+use futures_util::FutureExt;
 use jiff::Timestamp;
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
 use crate::database::DatabasePool;
-use crate::{Client, client::ClientInner};
+use crate::{Client, client::ClientInner, error::panic_message};
 
 use super::{
     Breakers, LeadershipWakeup, MaintenanceError, STAGGER_MAX, cleaner, elector::Term,
-    exponential_backoff, periodic_enqueuer, random_duration, rescuer, scheduler, sleep_cancellable,
+    exponential_backoff, periodic_enqueuer, random_duration, reindexer, rescuer, scheduler,
+    sleep_cancellable,
 };
 
 /// Attempts to start the maintainer before requesting resignation (Go
@@ -118,7 +120,11 @@ async fn run_term(
         inner: Arc::clone(&inner),
     });
     let mut services = JoinSet::new();
-    services.spawn(periodic_enqueuer::run(Arc::clone(&context)));
+    services.spawn(supervise_service(
+        Arc::clone(&context),
+        "periodic job enqueuer",
+        periodic_enqueuer::run,
+    ));
     services.spawn(run_periodically(
         Arc::clone(&context),
         "job scheduler",
@@ -143,6 +149,11 @@ async fn run_term(
         inner.maintenance.queue_cleaner_interval,
         |context| Box::pin(async move { cleaner::clean_queues(&context).await }),
     ));
+    services.spawn(supervise_service(
+        Arc::clone(&context),
+        "reindexer",
+        reindexer::run,
+    ));
     match inner.database.pool() {
         #[cfg(feature = "sqlite")]
         DatabasePool::Sqlite(pool) => {
@@ -162,9 +173,7 @@ async fn run_term(
             ));
         }
         #[cfg(feature = "postgres")]
-        DatabasePool::Postgres(pool) => {
-            services.spawn(super::reindexer::run(Arc::clone(&context), pool.clone()));
-        }
+        DatabasePool::Postgres(_) => {}
     }
     let term = crate::__private::LeaderTerm {
         elected_at,
@@ -270,14 +279,56 @@ async fn supervise_extension_service(
     }
 }
 
+/// Runs one of River's maintenance services for the whole term, restarting it
+/// after River's service backoff if it panics.
+async fn supervise_service<F>(
+    context: Arc<ServiceContext>,
+    name: &'static str,
+    run: impl Fn(Arc<ServiceContext>) -> F,
+) where
+    F: Future<Output = ()>,
+{
+    let mut attempt = 0;
+    loop {
+        let started_at = tokio::time::Instant::now();
+        let run = AssertUnwindSafe(run(Arc::clone(&context))).catch_unwind();
+        let Err(panic) = run.await else {
+            return;
+        };
+        if started_at.elapsed() >= crate::client::SERVICE_RESTART_RESET_AFTER {
+            attempt = 0;
+        }
+        attempt += 1;
+        let delay = exponential_backoff(attempt, 7);
+        error!(
+            service = name,
+            attempt,
+            error = panic_message(&panic),
+            sleep_duration = ?delay,
+            "River maintenance service panicked; restarting after backoff"
+        );
+        if !sleep_cancellable(&context.cancel, delay).await {
+            return;
+        }
+    }
+}
+
 /// Mirrors the only fallible part of Go's `QueueMaintainer.Start`: the
-/// periodic job enqueuer runs start hooks on every leadership gain.
+/// periodic job enqueuer runs start hooks on every leadership gain. A hook that
+/// panics is skipped, so that maintenance runs without it.
 async fn start(inner: &ClientInner, cancel: &CancellationToken) -> Result<(), MaintenanceError> {
     for hook in &inner.hooks {
+        let hook = async { hook.periodic_jobs_start(&inner.periodic_jobs).await };
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(MaintenanceError::Cancelled),
-            result = hook.periodic_jobs_start(&inner.periodic_jobs) => result?,
+            result = AssertUnwindSafe(hook).catch_unwind() => match result {
+                Ok(result) => result?,
+                Err(panic) => error!(
+                    error = panic_message(&panic),
+                    "River periodic job start hook panicked; starting maintenance without it"
+                ),
+            },
         }
     }
     Ok(())
@@ -285,14 +336,29 @@ async fn start(inner: &ClientInner, cancel: &CancellationToken) -> Result<(), Ma
 
 type RunOnceFuture = std::pin::Pin<Box<dyn Future<Output = Result<(), MaintenanceError>> + Send>>;
 
-/// Runs a service on an interval with an initial staggered tick, like Go's
-/// `StaggerStart` plus `NewTickerWithInitialTick`. The stagger is capped by
-/// the interval so short test intervals stay responsive.
+/// Runs a service on an interval for the whole term, restarting it if it
+/// panics.
 async fn run_periodically(
     context: Arc<ServiceContext>,
     name: &'static str,
     interval: Duration,
-    run_once: impl Fn(Arc<ServiceContext>) -> RunOnceFuture + Send + 'static,
+    run_once: impl Fn(Arc<ServiceContext>) -> RunOnceFuture + Send + Sync + 'static,
+) {
+    let run_once = &run_once;
+    supervise_service(context, name, |context| {
+        run_ticks(context, name, interval, run_once)
+    })
+    .await;
+}
+
+/// Runs a service on an interval with an initial staggered tick, like Go's
+/// `StaggerStart` plus `NewTickerWithInitialTick`. The stagger is capped by
+/// the interval so short test intervals stay responsive.
+async fn run_ticks(
+    context: Arc<ServiceContext>,
+    name: &'static str,
+    interval: Duration,
+    run_once: &(impl Fn(Arc<ServiceContext>) -> RunOnceFuture + Sync),
 ) {
     let stagger = random_duration(Duration::ZERO, STAGGER_MAX.min(interval));
     if !sleep_cancellable(&context.cancel, stagger).await {
@@ -316,5 +382,89 @@ async fn run_periodically(
                 error!(error = %crate::error::Chain(&run_error), service = name, "River maintenance service failed");
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    use super::*;
+    use crate::maintenance::BatchSizes;
+
+    /// Maintenance starts, and other hooks still run, if one panics.
+    #[tokio::test]
+    async fn panicked_start_hooks_are_skipped() {
+        struct StartHook(Option<Arc<AtomicUsize>>);
+
+        #[allow(
+            clippy::unused_async_trait_impl,
+            reason = "the hook only counts starts"
+        )]
+        impl crate::Hook for StartHook {
+            async fn periodic_jobs_start(
+                &self,
+                _jobs: &crate::PeriodicJobs,
+            ) -> Result<(), crate::BoxError> {
+                let starts = self.0.as_ref().expect("the first hook panics");
+                starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let pool = SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let client = Client::builder(pool)
+            .hook(StartHook(None))
+            .hook(StartHook(Some(Arc::clone(&starts))))
+            .build()
+            .unwrap();
+        start(&client.inner, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    /// A service whose run panics starts again after the backoff.
+    #[tokio::test(start_paused = true)]
+    async fn panicked_services_are_restarted() {
+        let pool = SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        let client = Client::builder(pool).build().unwrap();
+        let context = Arc::new(ServiceContext {
+            breakers: Arc::new(Breakers::new(BatchSizes::default())),
+            cancel: CancellationToken::new(),
+            inner: Arc::clone(&client.inner),
+        });
+        let runs = Arc::new(AtomicUsize::new(0));
+        let service_runs = Arc::clone(&runs);
+
+        tokio::time::timeout(
+            Duration::from_mins(1),
+            run_periodically(
+                context,
+                "test service",
+                Duration::from_secs(1),
+                move |context| {
+                    let runs = Arc::clone(&service_runs);
+                    Box::pin(async move {
+                        assert!(runs.fetch_add(1, Ordering::SeqCst) != 1, "service failed");
+                        if runs.load(Ordering::SeqCst) == 4 {
+                            context.cancel.cancel();
+                        }
+                        Ok(())
+                    })
+                },
+            ),
+        )
+        .await
+        .expect("the service runs again after its panic");
+
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
     }
 }

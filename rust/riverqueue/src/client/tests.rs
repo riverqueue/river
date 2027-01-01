@@ -845,20 +845,20 @@ async fn ending_maintenance_abnormally_cancels_its_terms() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn reindexer_timeout_is_positive_or_disabled() {
-    use crate::database::{PostgresDatabase, PostgresReindexConfig};
+    use crate::database::{PostgresDatabase, ReindexConfig};
 
     let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
-    let build = |config: PostgresReindexConfig| {
+    let build = |config: ReindexConfig| {
         Client::builder(PostgresDatabase::new(pool.clone()).with_reindex(config)).build()
     };
 
     assert_eq!(
-        PostgresReindexConfig::default().timeout(),
+        ReindexConfig::default().timeout(),
         Some(Duration::from_mins(1))
     );
-    let disabled = PostgresReindexConfig::default().without_timeout();
+    let disabled = ReindexConfig::default().without_timeout();
     assert_eq!(disabled.timeout(), None);
     build(disabled).unwrap();
-    let error = build(PostgresReindexConfig::default().with_timeout(Duration::ZERO)).unwrap_err();
+    let error = build(ReindexConfig::default().with_timeout(Duration::ZERO)).unwrap_err();
     assert!(matches!(error, Error::Configuration(_)), "{error}");
 }

@@ -706,6 +706,9 @@ impl fmt::Debug for WorkNext<'_> {
 pub trait RetryPolicy: Send + Sync + 'static {
     /// Returns the delay before another attempt of `job`, whose attempt
     /// failed with `error`.
+    ///
+    /// If this panics, or the delay ends after the year 9999, River logs it
+    /// and uses [`DefaultRetryPolicy`].
     fn next_retry(&self, job: &JobRow, error: &WorkError, now: Timestamp) -> Duration;
 }
 

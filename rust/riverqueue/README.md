@@ -273,8 +273,7 @@ results are persisted, and independent jobs have no global completion order.
 
 One client at a time holds a database lease and runs the leader-owned
 services: the job scheduler, the stuck-job rescuer, the job and queue cleaners,
-the periodic job enqueuer, the Postgres reindexer, and the SQLite
-notification cleaner. Losing the lease or stopping the client stops them
+the periodic job enqueuer, the reindexer, and the SQLite notification cleaner. Losing the lease or stopping the client stops them
 immediately.
 
 The default client ID combines the host name, the creation time, and a random
