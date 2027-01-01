@@ -639,6 +639,7 @@ pub(super) async fn persist_result(
             metadata,
             scheduled_at,
             state,
+            timeouts: 0,
             timing: completion.timing,
             peer,
         })

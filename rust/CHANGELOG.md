@@ -22,6 +22,7 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ### Fixed
 
+- Fixed one job's result that the database can't store, such as output containing a NUL character on Postgres, keeping other jobs that finished at about the same time `running`. The other results are now stored, and the rejected one is logged and left for the job to be rescued. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - Fixed stuck jobs not being rescued while any one of them had a retry delay or timestamp too large to represent, or a `river:rescue_count` in its metadata that isn't a small integer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed a panic in a retry policy or a worker's `next_retry` leaving the failed job `running` until it was rescued, and then stopping the rescuer as well. River now logs the panic and uses its default retry policy. A retry delay that ends after the year 9999 now puts the job off until the end of that year, rather than for 292 years. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed a panic in a periodic job's constructor or schedule stopping all periodic jobs, and one in a `periodic_jobs_start` hook stopping all maintenance, until another client became leader. Only that job or hook is affected now, and any other maintenance service that panics is restarted. [PR #1655](https://github.com/riverqueue/river/pull/1655).
