@@ -13,27 +13,40 @@ interface CompletionEntry<TItem, TResult> {
 }
 
 /** How the batcher disposes of a batch whose persistence failed. */
-export type CompletionFailureAction = "drop" | "requeue";
+export type CompletionFailureAction = "drop" | "requeue" | "requeue_last";
+
+/** Settles some of a batch's completions while the rest are still persisted. */
+export interface CompletionProgress<TResult> {
+  /** Drop one completion that can't be persisted. */
+  drop(key: string, error: unknown): void;
+  /** Resolve completions that were persisted. */
+  persisted(results: ReadonlyMap<string, TResult>): void;
+}
 
 export interface CompletionBatcherOptions<TItem, TResult> {
   batchSize: number;
   flushIntervalMs: number;
   maxPendingItems?: number;
   /**
-   * Observe completions dropped after a persistence failure. `count`
-   * includes pending completions abandoned while draining.
+   * Observe completions dropped after a persistence failure, including
+   * pending ones abandoned while draining.
    */
-  onDrop?: (error: unknown, count: number) => void;
+  onDrop?: (error: unknown, items: readonly TItem[]) => void;
   /**
-   * Decide what happens to a batch whose `persist` call rejected: `"requeue"`
-   * returns it to the front of the queue for another attempt and `"drop"`
-   * rejects its completions with {@link CompletionDroppedError}. When
-   * omitted, every persistence failure is fatal to the batcher.
+   * Decide what happens to completions whose `persist` call rejected:
+   * `"requeue"` returns them to the front of the queue for another attempt,
+   * `"requeue_last"` to its end, where they don't hold up others, and `"drop"` rejects them with {@link CompletionDroppedError}. When omitted,
+   * every persistence failure is fatal to the batcher.
    */
   onPersistFailure?: (error: unknown, count: number) => CompletionFailureAction;
+  /**
+   * Persist a batch. The results, or the rejection, are for the completions
+   * that weren't settled through `progress`.
+   */
   persist: (
     items: readonly TItem[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    progress: CompletionProgress<TResult>
   ) => Promise<ReadonlyMap<string, TResult>>;
 }
 
@@ -277,7 +290,11 @@ export class CompletionBatcher<TItem, TResult> {
     let persistence: Promise<ReadonlyMap<string, TResult>>;
     try {
       persistence = Promise.resolve(
-        this.#options.persist(items, this.#abortController.signal)
+        this.#options.persist(
+          items,
+          this.#abortController.signal,
+          this.#progress(entries)
+        )
       );
     } catch (error: unknown) {
       persistence = Promise.reject(error);
@@ -302,10 +319,34 @@ export class CompletionBatcher<TItem, TResult> {
       });
   }
 
+  /** Settle some of `entries` before their batch has. */
+  #progress(
+    entries: readonly CompletionEntry<TItem, TResult>[]
+  ): CompletionProgress<TResult> {
+    return {
+      drop: (key, error) => {
+        if (this.#failure !== undefined) return;
+        this.#dropEntries(
+          entries.filter((entry) => entry.key === key && !entry.persisted),
+          error
+        );
+        this.#advance();
+      },
+      persisted: (results) => {
+        if (this.#failure !== undefined) return;
+        this.#settleBatch(
+          entries.filter((entry) => results.has(entry.key)),
+          results
+        );
+      },
+    };
+  }
+
   #settleBatch(
-    entries: readonly CompletionEntry<TItem, TResult>[],
+    batch: readonly CompletionEntry<TItem, TResult>[],
     results: ReadonlyMap<string, TResult>
   ): void {
+    const entries = batch.filter((entry) => !entry.persisted);
     if (this.#failure !== undefined) {
       for (const entry of entries) entry.reject(this.#failure.error);
       return;
@@ -323,9 +364,10 @@ export class CompletionBatcher<TItem, TResult> {
   }
 
   #handlePersistFailure(
-    entries: readonly CompletionEntry<TItem, TResult>[],
+    batch: readonly CompletionEntry<TItem, TResult>[],
     error: unknown
   ): void {
+    const entries = batch.filter((entry) => !entry.persisted);
     if (this.#failure !== undefined) {
       for (const entry of entries) entry.reject(this.#failure.error);
       return;
@@ -337,9 +379,14 @@ export class CompletionBatcher<TItem, TResult> {
       this.#dropEntries([...entries, ...pending], error);
       return;
     }
-    if (decide(error, entries.length) === "requeue") {
+    const action = decide(error, entries.length);
+    if (action === "requeue") {
       this.#buffer.unshift(...entries);
       this.#flushRequested = true;
+      return;
+    }
+    if (action === "requeue_last") {
+      this.#buffer.push(...entries);
       return;
     }
     this.#dropEntries(entries, error);
@@ -361,7 +408,10 @@ export class CompletionBatcher<TItem, TResult> {
         this.#submittedKeys.delete(entry.key);
       }
     }
-    this.#options.onDrop?.(error, entries.length);
+    this.#options.onDrop?.(
+      error,
+      entries.map(({ item }) => item)
+    );
   }
 
   #eligibleCount(limit: number): number {

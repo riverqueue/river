@@ -30,7 +30,6 @@ The queries are Go's `JobSetStateIfRunningMany` on Postgres, and
 A result that isn't stored because the job is on a later attempt, or is now
 `pending`, is reported as a `job_race` event. Go only logs it.
 
-`completeTx` rejects unless the job was completed by the same attempt, like River
-for Ruby. Go's `JobCompleteTx` also returns a job that was rescued or
-cancelled in the meantime, so its caller has to check the job's state before
-committing.
+`completeTx` rejects unless the job was completed by the same attempt. Go's
+`JobCompleteTx` also returns a job that was rescued or cancelled in the meantime,
+so its caller has to check the job's state before committing.

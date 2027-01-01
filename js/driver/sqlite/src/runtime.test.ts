@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   Client,
@@ -14,6 +15,10 @@ import {
   type JsonValue,
   periodicJob,
 } from "riverqueue";
+import {
+  overrideRuntimeTiming,
+  type RuntimeTimer,
+} from "riverqueue/unstable-driver";
 import { describe, expect, onTestFinished, test } from "vitest";
 import { z } from "zod";
 
@@ -31,6 +36,17 @@ import type { SqliteDriverOptions } from "./types.js";
 const STRICT = {
   [SQLITE_DRIVER_TEST_HOOKS]: { strictLockWindow: true },
 } as SqliteDriverOptions;
+
+/** Shortens the waits between attempts to save a result. */
+const quickTimer: RuntimeTimer = {
+  delay: (milliseconds, signal) =>
+    delay(Math.min(milliseconds, 10), undefined, { signal }),
+  now: () => performance.now(),
+  timeout: () => ({
+    dispose: () => undefined,
+    signal: new AbortController().signal,
+  }),
+};
 
 /** Update rows that a hook or subscriber got to what's stored now. */
 async function refreshRows(
@@ -920,6 +936,53 @@ describe("SqliteDriver runtime", () => {
     await run.stop();
 
     expect(run.state).toBe("stopped");
+  });
+
+  test("saves the results batched with one that SQLite rejects", async () => {
+    const { database, driver } = await setup();
+    const job = defineJob({ kind: "sqlite_runtime_rejected" });
+    const dropped: unknown[] = [];
+    const client = new Client(driver, {
+      completionBatchSize: 10,
+      completionFlushInterval: { milliseconds: 60_000 },
+      leaderElectionDisabled: true,
+      logger: {
+        debug: () => undefined,
+        error: (attributes) => dropped.push(attributes),
+        info: () => undefined,
+        warn: () => undefined,
+      },
+      queues: { default: { maxWorkers: 10 } },
+      workers: new Workers().add(job, () => undefined),
+    });
+    overrideRuntimeTiming(client, { timer: quickTimer });
+    const inserted = await client.insertMany(
+      Array.from({ length: 10 }, () => ({ args: {}, job }))
+    );
+    const rejected = inserted[6]!.job.id;
+    database.exec(`
+      CREATE TRIGGER reject_job BEFORE UPDATE ON river_job
+      WHEN NEW.id = ${rejected} AND NEW.state = 'completed'
+      BEGIN SELECT RAISE(ABORT, 'rejected'); END
+    `);
+    const run = await client.start();
+    try {
+      await waitUntil(() => dropped.length > 0);
+    } finally {
+      await run.stop();
+    }
+
+    expect(dropped).toEqual([
+      {
+        error: expect.stringContaining("rejected"),
+        jobId: rejected.toString(10),
+        jobs: 1,
+      },
+    ]);
+    const { jobs } = await client.jobs.list({ orderBy: "id" });
+    expect(jobs.map(({ state }) => state)).toEqual(
+      jobs.map(({ id }) => (id === rejected ? "running" : "completed"))
+    );
   });
 
   test("a poll-only client polls for its running jobs' cancellations, like Go", async () => {

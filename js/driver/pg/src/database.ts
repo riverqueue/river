@@ -24,6 +24,7 @@ import type { InsertDriverOptions } from "riverqueue/unstable-driver";
 import {
   backendMismatchError,
   configurationError,
+  connectionError,
   databaseError,
 } from "./errors.js";
 import { PG_EXACT_TYPES } from "./exact-types.js";
@@ -303,7 +304,8 @@ export class PgDatabase {
       lease = new PgClientLease(await abortablePromise(acquiring, signal));
     } catch (error: unknown) {
       void acquiring.then((lateClient) => lateClient.release()).catch(() => {});
-      throw error;
+      if (signal.aborted) throw error;
+      throw connectionError(operation, this.pool, error);
     }
     if (signal.aborted) {
       lease.release();
@@ -331,6 +333,10 @@ export class PgDatabase {
           signal
         )
       );
+    } catch (error: unknown) {
+      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
+      if (signal.aborted || !lease.failed) throw error;
+      throw connectionError(operation, this.pool, error);
     } finally {
       queryActive = false;
       signal.removeEventListener("abort", abort);

@@ -300,7 +300,7 @@ describe("CompletionBatcher", () => {
       batchSize: 1,
       flushIntervalMs: 0,
       maxPendingItems: 1,
-      onDrop: (error, count) => drops.push([error, count]),
+      onDrop: (error, items) => drops.push([error, items.length]),
       onPersistFailure: () => "drop",
       persist: async (items) => {
         if (fail) {
@@ -324,6 +324,47 @@ describe("CompletionBatcher", () => {
     await batcher.close();
   });
 
+  it("settles completions through progress before the rest of their batch", async () => {
+    const rejected = new Error("rejected");
+    const drops: [unknown, readonly Item[]][] = [];
+    const rest = Promise.withResolvers<undefined>();
+    let calls = 0;
+    const batcher = new CompletionBatcher<Item, string>({
+      batchSize: 4,
+      flushIntervalMs: 0,
+      onDrop: (error, items) => drops.push([error, items]),
+      onPersistFailure: () => "requeue",
+      persist: async (items, _signal, progress) => {
+        if (++calls > 1) return results(items);
+        progress.persisted(results(items.slice(0, 2)));
+        progress.drop("3/1", rejected);
+        await rest.promise;
+        throw new Error("outage");
+      },
+    });
+    const submissions = ["1/1", "2/1", "3/1", "4/1"].map((key) =>
+      batcher.submit(key, { key })
+    );
+    for (const { acknowledge, result } of submissions) {
+      void result.then(acknowledge, acknowledge);
+    }
+
+    await expect(submissions[0]!.result).resolves.toBe("persisted:1/1");
+    await expect(submissions[1]!.result).resolves.toBe("persisted:2/1");
+    await expect(submissions[2]!.result).rejects.toMatchObject({
+      cause: rejected,
+    });
+    expect(drops).toEqual([[rejected, [{ key: "3/1" }]]]);
+    expect(batcher.pendingItems).toBe(1);
+
+    // Only the unsettled completion is persisted again.
+    rest.resolve(undefined);
+    await expect(submissions[3]!.result).resolves.toBe("persisted:4/1");
+    await batcher.close();
+    expect(calls).toBe(2);
+    expect(batcher.pendingItems).toBe(0);
+  });
+
   it("drops every unpersisted completion after a failure while draining", async () => {
     const failure = new Error("outage");
     const drops: [unknown, number][] = [];
@@ -332,7 +373,7 @@ describe("CompletionBatcher", () => {
       batchSize: 1,
       flushIntervalMs: 0,
       maxPendingItems: 1,
-      onDrop: (error, count) => drops.push([error, count]),
+      onDrop: (error, items) => drops.push([error, items.length]),
       onPersistFailure: () => "requeue",
       persist: () =>
         new Promise((_resolve, reject) => {

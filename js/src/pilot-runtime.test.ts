@@ -2420,4 +2420,138 @@ describe("pilot peer attempts", () => {
     expect(retry).toMatchObject({ kind: "retry" });
     expect(retry?.scheduledAt?.equals(retryAt)).toBe(true);
   });
+
+  it("survives a peer's outcome being rejected while another is prepared", async () => {
+    const error = Object.assign(new Error("failed"), { code: "22P05" });
+    const rejected = Promise.withResolvers<undefined>();
+    let failure: unknown;
+    const { client, command, driver } = setupPeers(
+      async (context, attempts) => {
+        if (context.job.id !== 1n) return;
+        const [first, second] = await attempts.claim(
+          context,
+          claimOf([peerRow(2n), peerRow(3n)])
+        );
+        failure = await attempts
+          .complete(context, [
+            { job: first as JobRow, result: { status: "succeeded" } },
+            {
+              job: second as JobRow,
+              result: { error: new Error("peer failed"), status: "failed" },
+            },
+          ])
+          .catch((error: unknown) => error);
+      },
+      {
+        client: {
+          errorHandler: async () => {
+            await rejected.promise;
+            // Node reports an unhandled rejection before the next timer.
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            return undefined;
+          },
+          hooks: {
+            onMetric: ({ name }) => {
+              if (name === "job_completion_dropped") {
+                rejected.resolve(undefined);
+              }
+            },
+          },
+        },
+      }
+    );
+    const completeMany = driver.jobCompleteMany.bind(driver);
+    driver.jobCompleteMany = (commands, options) =>
+      commands.some(({ id }) => id === 2n)
+        ? Promise.reject(error)
+        : completeMany(commands, options);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      driver.available.push(jobRow(1n));
+      const run = await client.start();
+      await waitUntil(() => command(1n) !== undefined);
+      await run.stop();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    expect(unhandled).toEqual([]);
+    expect(failure).toBe(error);
+    expect(command(3n)).toMatchObject({ kind: "retry" });
+  });
+
+  it.each([
+    ["rejects one", "22P05"],
+    ["times out on one while stopping", "55P03"],
+  ])(
+    "saves the other peers' outcomes when the database %s",
+    async (_, code) => {
+      const logged: unknown[] = [];
+      const stopping = Promise.withResolvers<undefined>();
+      let failure: unknown;
+      const { client, driver } = setupPeers(
+        async (context, attempts) => {
+          if (context.job.id !== 1n) return;
+          const peers = await attempts.claim(
+            context,
+            claimOf([2n, 3n, 4n, 5n].map((id) => peerRow(id)))
+          );
+          if (code === "55P03") await stopping.promise;
+          failure = await attempts
+            .complete(
+              context,
+              peers.map((peer) => ({
+                job: peer,
+                result: { status: "succeeded" },
+              }))
+            )
+            .catch((error: unknown) => error);
+        },
+        {
+          client: {
+            completionBatchSize: 4,
+            logger: {
+              debug: () => undefined,
+              error: (_attributes, message) => logged.push(message),
+              info: () => undefined,
+              warn: () => undefined,
+            },
+          },
+        }
+      );
+      overrideRuntimeTiming(client, {
+        timer: {
+          delay: () => Promise.resolve(),
+          now: () => 0,
+          timeout: () => ({
+            dispose: () => undefined,
+            signal: new AbortController().signal,
+          }),
+        },
+      });
+      const error = Object.assign(new Error("failed"), { code });
+      const completeMany = driver.jobCompleteMany.bind(driver);
+      driver.jobCompleteMany = (commands, options) =>
+        commands.some(({ id }) => id === 2n)
+          ? Promise.reject(error)
+          : completeMany(commands, options);
+      driver.available.push(jobRow(1n));
+
+      const run = await client.start();
+      await waitUntil(() => driver.available.length === 0);
+      const stopped = run.stop();
+      stopping.resolve(undefined);
+      await stopped;
+
+      // The attempt that waits for the outcomes learns of the dropped one.
+      expect(failure).toBe(error);
+      expect(run.state).toBe("stopped");
+      expect(driver.completedIds.toSorted()).toEqual([1n, 3n, 4n, 5n]);
+      expect(logged).toEqual([
+        expect.stringContaining("River dropped completions"),
+      ]);
+    }
+  );
 });
