@@ -43,7 +43,10 @@ export class CircuitBreaker {
   #open = false;
   #trips: number[] = [];
 
-  constructor(options: CircuitBreakerOptions, now: () => number = Date.now) {
+  constructor(
+    options: CircuitBreakerOptions,
+    now: () => number = () => performance.now()
+  ) {
     if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
       throw new RangeError("CircuitBreaker limit must be above zero");
     }
@@ -93,7 +96,7 @@ export class CircuitBreaker {
  * within ten minutes switch the service to {@link BATCH_SIZE_REDUCED} for the
  * rest of its life.
  */
-function reducedBatchSizeBreaker(now: () => number = Date.now): CircuitBreaker {
+function reducedBatchSizeBreaker(now: () => number): CircuitBreaker {
   return new CircuitBreaker({ limit: 3, windowMs: 10 * 60_000 }, now);
 }
 

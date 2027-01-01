@@ -13,4 +13,11 @@ describe("postgresTimestamp", () => {
   ])("truncates %s to microseconds like Go's pgx", (input, expected) => {
     expect(postgresTimestamp(Temporal.Instant.from(input))).toBe(expected);
   });
+
+  it.each([
+    ["+010000-01-01T00:00:00Z", "10000-01-01T00:00:00Z"],
+    ["+275760-09-13T00:00:00Z", "275760-09-13T00:00:00Z"],
+  ])("writes %s's year as Postgres accepts it", (input, expected) => {
+    expect(postgresTimestamp(Temporal.Instant.from(input))).toBe(expected);
+  });
 });

@@ -1,7 +1,15 @@
 # Intentional differences from Go
 
 River for JavaScript should behave like River for Go and run the same SQL. This
-page records where completing jobs differs, and why.
+page records where it differs, and why.
+
+## Maintenance
+
+`node:sqlite` can't interrupt a statement, so on SQLite `reindexerTimeout` has no
+effect, and the other maintenance timeouts don't stop one that has started.
+
+When an index can't be rebuilt, River emits a `maintenance_failed` event after
+it has tried the others. Go has no events for maintenance.
 
 ## Job completion
 

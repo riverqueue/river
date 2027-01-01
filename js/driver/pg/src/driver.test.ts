@@ -827,7 +827,12 @@ describe("PgDriver", () => {
     await vi.waitFor(() => expect(canceller.release).toHaveBeenCalledWith());
     const [cancel] = canceller.state.configs;
     expect(cancel?.text).toContain("pg_cancel_backend(pid)");
-    expect(cancel?.values).toEqual([4242, "/* river:jobCompleteMany */"]);
+    expect(cancel?.values).toEqual([
+      4242,
+      "/* river:jobCompleteMany */",
+      null,
+      null,
+    ]);
     expect(leased.query.mock.calls[0]?.[0]).toMatchObject({
       text: expect.stringMatching(/^\/\* river:jobCompleteMany \*\/\n/),
     });
@@ -1127,6 +1132,7 @@ describe("PgDriver", () => {
     } as unknown as Pool;
     const leaseDriver = testPgDriver(pool);
     const failure = new Error("reindex connection terminated");
+    const log = { error: vi.fn(), warn: vi.fn() };
     const reindex = leaseDriver.maintenanceReindex(
       {
         electedAt: CREATED_AT,
@@ -1135,16 +1141,76 @@ describe("PgDriver", () => {
       },
       ["river_job_kind"],
       60_000,
-      new AbortController().signal
+      new AbortController().signal,
+      log
     );
     await vi.waitFor(() => expect(releaseReindex).toBeTypeOf("function"));
     leased.emit("error", failure);
 
-    await expect(reindex).rejects.toBe(failure);
+    await expect(reindex).rejects.toThrow(
+      "Postgres could not rebuild river_job_kind"
+    );
+    expect(log.error).toHaveBeenCalledExactlyOnceWith(
+      "River could not rebuild an index",
+      { error: failure.message, indexName: "river_job_kind" }
+    );
     expect(leased.release).toHaveBeenCalledWith(true);
     leased.emit("end");
     expect(leased.listenerCount("error")).toBe(0);
     releaseReindex();
+  });
+
+  it("leaves reindex artifacts alone when stopped before a rebuild", async () => {
+    const abort = new AbortController();
+    const reason = new Error("client is stopping");
+    const base = mockPgClient();
+    let leaderChecks = 0;
+    base.query.mockImplementation((config: QueryConfig<unknown[]>) => {
+      if (config.text.includes("AS index_name")) {
+        return Promise.resolve({
+          command: "SELECT",
+          fields: [],
+          oid: 0,
+          rowCount: 1,
+          rows: [{ exists: true, index_name: "river_job_kind" }],
+        });
+      }
+      leaderChecks += 1;
+      if (leaderChecks > 1) {
+        abort.abort(reason);
+        return Promise.reject(new Error("connection lost"));
+      }
+      return Promise.resolve({
+        command: "SELECT",
+        fields: [],
+        oid: 0,
+        rowCount: 1,
+        rows: [{ held: true }],
+      });
+    });
+    const connect = vi.fn(async () => mockLeasedPgClient());
+    const pool = {
+      ...base,
+      connect,
+      idleCount: 1,
+      options: { max: 4 },
+      totalCount: 1,
+    } as unknown as Pool;
+
+    await expect(
+      testPgDriver(pool).maintenanceReindex(
+        {
+          electedAt: CREATED_AT,
+          expiresAt: CREATED_AT.add({ minutes: 1 }),
+          leaderId: "leader",
+        },
+        ["river_job_kind"],
+        60_000,
+        abort.signal
+      )
+    ).rejects.toThrow("failed");
+    // Dropping them would take a connection.
+    expect(connect).not.toHaveBeenCalled();
   });
 
   it("rejects a mismatched transaction before querying", async () => {

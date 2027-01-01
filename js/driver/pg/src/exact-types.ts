@@ -197,7 +197,7 @@ function parseTextTimestamptz(value: string): Temporal.Instant {
     rawOffset,
     bc,
   ] = match;
-  const year = bc === undefined ? pgYear : isoYearFromBc(pgYear as string);
+  const year = isoYear(pgYear as string, bc !== undefined);
   const offset = normalizeOffset(rawOffset as string);
 
   return Temporal.Instant.from(
@@ -205,10 +205,15 @@ function parseTextTimestamptz(value: string): Temporal.Instant {
   );
 }
 
-function isoYearFromBc(value: string): string {
-  const isoYear = 1 - Number.parseInt(value, 10);
-  if (isoYear >= 0) return isoYear.toString(10).padStart(4, "0");
-  return `-${Math.abs(isoYear).toString(10).padStart(6, "0")}`;
+/** Write a Postgres year as ISO 8601 does, with a sign outside 0000 to 9999. */
+function isoYear(value: string, bc: boolean): string {
+  const year = Number.parseInt(value, 10);
+  const signed = bc ? 1 - year : year;
+  if (signed >= 0 && signed <= 9_999) {
+    return signed.toString(10).padStart(4, "0");
+  }
+  const sign = signed < 0 ? "-" : "+";
+  return `${sign}${Math.abs(signed).toString(10).padStart(6, "0")}`;
 }
 
 /**

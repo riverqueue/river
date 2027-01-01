@@ -22,22 +22,23 @@ const JOB_STATES = Object.values(SQLITE_JOB_STATE);
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
 
 /**
- * SQL that is true when a JSON column holds text that isn't valid JSON, which
- * another tool can write and which makes SQLite's JSON functions fail with
- * "malformed JSON". River writes these columns as JSONB blobs, so only text
- * values are checked, as Go's driver does.
+ * SQL that is true when a JSON column holds neither JSON text nor the JSONB
+ * blob that River writes. Another tool can write such a value, which makes
+ * SQLite's JSON functions fail with "malformed JSON". Go's driver only checks
+ * text, because not every SQLite it runs on can check JSONB, so there such a
+ * blob fails the whole query.
  */
-export function invalidJsonTextSql(column: string): string {
-  return `(typeof(${column}) = 'text' AND NOT json_valid(${column}))`;
+export function invalidJsonSql(column: string): string {
+  return `(${column} IS NOT NULL AND NOT json_valid(${column}, 9))`;
 }
 
-/** Read a JSON column as text, returning text that isn't valid JSON as is. */
+/** Read a JSON column as text, returning a value that isn't valid JSON as is. */
 function tolerantJsonColumn(column: string): string {
-  return `CASE WHEN ${invalidJsonTextSql(column)} THEN ${column} ELSE json(${column}) END`;
+  return `CASE WHEN ${invalidJsonSql(column)} THEN ${column} ELSE json(${column}) END`;
 }
 
 /**
- * Every `river_job` column. JSON columns holding text that isn't valid JSON
+ * Every `river_job` column. JSON columns holding a value that isn't valid JSON
  * are returned as is, so the row can be reported as undecodable instead of
  * failing the whole query, as in Go's driver.
  */
@@ -158,11 +159,11 @@ export function decodeJobRow(raw: Record<string, unknown>): SqliteJobRow {
 }
 
 /**
- * Decode a `river_job` row like {@link decodeJobRow}, except that an `args`,
- * `attempted_by`, `errors`, `metadata`, `tags`, or `unique_states` value that
- * can't be decoded is left empty and the decode error is returned alongside,
- * as Go's driver does, so one bad row can't fail a claim, a completion batch,
- * or the rescuer. Other fields still throw.
+ * Decode a `river_job` row like {@link decodeJobRow}, except that a JSON,
+ * timestamp, or `unique_states` value that can't be decoded is left empty and
+ * the decode error is returned alongside, so one bad row can't fail a claim, a
+ * completion batch, the scheduler, or the rescuer. A required timestamp that
+ * can't be decoded is the Unix epoch. Other fields still throw.
  */
 export function decodeJobRowPartial(raw: Record<string, unknown>): {
   readonly error?: Error;
@@ -179,6 +180,7 @@ export function decodeJobRowPartial(raw: Record<string, unknown>): {
       return empty;
     }
   };
+  const epoch = Temporal.Instant.fromEpochMilliseconds(0);
   let job: SqliteJobRow;
   try {
     job = {
@@ -186,20 +188,28 @@ export function decodeJobRowPartial(raw: Record<string, unknown>): {
         decodeJson(raw.encoded_args, "args")
       ),
       attempt: count(raw.attempt, "attempt"),
-      attemptedAt: nullableTimestamp(raw.attempted_at, "attempted_at"),
+      attemptedAt: partial(null, () =>
+        nullableTimestamp(raw.attempted_at, "attempted_at")
+      ),
       attemptedBy: partial([], () =>
         nullableStringArray(raw.attempted_by, "attempted_by")
       ),
-      createdAt: parseSqliteTimestamp(raw.created_at, "created_at"),
+      createdAt: partial(epoch, () =>
+        parseSqliteTimestamp(raw.created_at, "created_at")
+      ),
       errors: partial([], () => attemptErrors(raw.errors)),
-      finalizedAt: nullableTimestamp(raw.finalized_at, "finalized_at"),
+      finalizedAt: partial(null, () =>
+        nullableTimestamp(raw.finalized_at, "finalized_at")
+      ),
       id: int64(raw.id, "id"),
       kind: requiredString(raw.kind, "kind"),
       maxAttempts: count(raw.max_attempts, "max_attempts"),
       metadata: partial({}, () => decodeJsonObject(raw.metadata, "metadata")),
       priority: smallInteger(raw.priority, "priority", 1, 4),
       queue: requiredString(raw.queue, "queue"),
-      scheduledAt: parseSqliteTimestamp(raw.scheduled_at, "scheduled_at"),
+      scheduledAt: partial(epoch, () =>
+        parseSqliteTimestamp(raw.scheduled_at, "scheduled_at")
+      ),
       state: jobState(raw.state, "state"),
       tags: partial([], () => nullableStringArray(raw.tags, "tags")),
       uniqueKey: nullableBytes(raw.unique_key, "unique_key"),

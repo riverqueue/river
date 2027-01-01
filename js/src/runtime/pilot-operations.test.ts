@@ -21,6 +21,8 @@ import type {
 import { normalizeJobDeleteManyOptions } from "../query.js";
 import { PilotOperations, validatePreparedParams } from "./pilot-operations.js";
 
+const RUNTIME_LOG = { error: () => undefined, warn: () => undefined };
+
 describe("PilotOperations", () => {
   type Transaction = string;
 
@@ -339,7 +341,8 @@ describe("PilotOperations", () => {
         Temporal.Now.instant(),
         0n,
         10,
-        batch()
+        batch(),
+        RUNTIME_LOG
       )
     ).resolves.toEqual([]);
 
@@ -450,7 +453,8 @@ describe("PilotOperations", () => {
         Temporal.Now.instant(),
         6n,
         2,
-        batch()
+        batch(),
+        RUNTIME_LOG
       )
     ).resolves.toEqual(replaced);
     await expect(
@@ -481,7 +485,8 @@ describe("PilotOperations", () => {
           Temporal.Now.instant(),
           6n,
           2,
-          batch()
+          batch(),
+          RUNTIME_LOG
         )
       ).rejects.toBeInstanceOf(ExtensionError);
     }
