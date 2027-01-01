@@ -494,7 +494,7 @@ func (e *Executor) JobDeleteMany(ctx context.Context, params *riverdriver.JobDel
 	ctx = sqlctemplate.WithReplacements(ctx, map[string]sqlctemplate.Replacement{
 		"order_by_clause": {Value: params.OrderByClause},
 		"where_clause":    {Value: params.WhereClause},
-	}, params.NamedArgs)
+	}, namedArgsWithTimeStrings(params.NamedArgs))
 
 	jobs, err := dbsqlc.New().JobDeleteMany(schemaTemplateParam(ctx, params.Schema), e.dbtx, int64(params.Max))
 	if err != nil {
@@ -778,23 +778,10 @@ func (e *Executor) JobKindList(ctx context.Context, params *riverdriver.JobKindL
 }
 
 func (e *Executor) JobList(ctx context.Context, params *riverdriver.JobListParams) ([]*rivertype.JobRow, error) {
-	// List cursors and custom conditions can contain time values. Bind them
-	// in the same format as stored timestamps so comparisons work in SQLite.
-	// Keep the caller's arguments intact for repeated or concurrent use.
-	namedArgs := maps.Clone(params.NamedArgs)
-	for name, arg := range namedArgs {
-		switch arg := arg.(type) {
-		case time.Time:
-			namedArgs[name] = timeString(arg)
-		case *time.Time:
-			namedArgs[name] = timeStringNullable(arg)
-		}
-	}
-
 	ctx = sqlctemplate.WithReplacements(ctx, map[string]sqlctemplate.Replacement{
 		"order_by_clause": {Value: params.OrderByClause},
 		"where_clause":    {Value: params.WhereClause},
-	}, namedArgs)
+	}, namedArgsWithTimeStrings(params.NamedArgs))
 
 	jobs, err := dbsqlc.New().JobList(schemaTemplateParam(ctx, params.Schema), e.dbtx, int64(params.Max))
 	if err != nil {
@@ -1937,6 +1924,23 @@ func schemaTemplateParam(ctx context.Context, schema string) context.Context {
 	return sqlctemplate.WithReplacements(ctx, map[string]sqlctemplate.Replacement{
 		"schema": {Value: schema, Stable: true},
 	}, nil)
+}
+
+// namedArgsWithTimeStrings returns named arguments in which time values, like
+// those in list cursors and custom conditions, have the same format as stored
+// timestamps. Otherwise, comparing the two in SQLite gives wrong results. The
+// given arguments stay intact for repeated or concurrent use.
+func namedArgsWithTimeStrings(namedArgs map[string]any) map[string]any {
+	namedArgs = maps.Clone(namedArgs)
+	for name, arg := range namedArgs {
+		switch arg := arg.(type) {
+		case time.Time:
+			namedArgs[name] = timeString(arg)
+		case *time.Time:
+			namedArgs[name] = timeStringNullable(arg)
+		}
+	}
+	return namedArgs
 }
 
 func queueFromInternal(internal *dbsqlc.RiverQueue) *rivertype.Queue {
