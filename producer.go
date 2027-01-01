@@ -103,7 +103,8 @@ type producerConfig struct {
 	// NotificationPollInterval is the fallback interval for job cancellations
 	// and queue settings when a notifier is configured. Notifications normally
 	// deliver these changes immediately, but may be lost while disconnected.
-	// In poll-only mode, QueuePollInterval is used instead.
+	// In poll-only mode, QueuePollInterval is used instead. It's also used for
+	// job cancellations while the notifier isn't listening.
 	NotificationPollInterval time.Duration
 
 	// Notifier is a notifier for subscribing to new job inserts and job
@@ -232,6 +233,11 @@ type producer struct {
 	// Receives job IDs to cancel. Written by the notifier goroutine, only read
 	// from the main goroutine.
 	cancelCh chan int64
+
+	// Set after claimed jobs are registered as active if the notifier's
+	// listening session changed meanwhile, in which case the poll for
+	// cancellations may have missed them. Reset by the polling goroutine.
+	cancelPollMissedJobs atomic.Bool
 
 	// Set to true when the producer thinks it should trigger another fetch as
 	// soon as slots are available. This is written and read by the main
@@ -710,6 +716,7 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 	// A fetched job may not have an executor yet. Keep unmatched cancellations
 	// only for this fetch so unrelated IDs cannot affect later fetches.
 	pendingCancelJobs := make(map[int64]struct{})
+	listeningSession := p.listeningSession()
 	go p.dispatchWork(workCtx, limit, fetchResultCh)
 
 	for {
@@ -719,6 +726,13 @@ func (p *producer) innerFetchLoop(workCtx context.Context, fetchResultCh chan pr
 				p.Logger.ErrorContext(workCtx, p.Name+": Error fetching jobs", slog.String("err", result.err.Error()), slog.String("queue", p.config.Queue))
 			} else if numLocked := len(result.jobs); numLocked > 0 {
 				p.startNewExecutors(workCtx, result.jobs, result.decodeErrors, pendingCancelJobs)
+
+				// A cancellation may have been lost while the notifier wasn't
+				// listening. The poll for cancellations after it listens again
+				// may have been too early to see these jobs.
+				if p.listeningSession() != listeningSession {
+					p.cancelPollMissedJobs.Store(true)
+				}
 
 				if numLocked == limit {
 					// A full fetch suggests more jobs are waiting. A job may have
@@ -1054,6 +1068,15 @@ func (p *producer) startNewExecutors(workCtx context.Context, jobs []*rivertype.
 	p.testSignals.StartedExecutors.Signal(struct{}{})
 }
 
+// listeningSession returns the notifier's listening session, or zero if there's
+// no notifier.
+func (p *producer) listeningSession() int64 {
+	if p.config.Notifier == nil {
+		return 0
+	}
+	return p.config.Notifier.ListeningSession()
+}
+
 func (p *producer) maxJobsToFetch() int {
 	return p.config.MaxWorkers - int(p.numJobsActive.Load())
 }
@@ -1066,24 +1089,39 @@ func (p *producer) handleWorkerDone(job *rivertype.JobRow) {
 // must still cancel jobs, including while draining during graceful shutdown.
 //
 // Without a notifier, polling is the only way to learn about cancellations.
-// With one, it's a slower fallback because a notification is lost if it's sent
-// while the notifier isn't listening, like while it's reconnecting.
+// With one that's listening, it's only a slower fallback. Notifications are lost
+// while it isn't, such as while it reconnects, or during a graceful stop, which
+// stops it right away. Poll as if there were none then, and once more after it
+// starts to listen again, or after that poll failed or missed new jobs.
 func (p *producer) pollForJobCancellations(ctx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	interval := p.config.QueuePollInterval
-	if p.config.Notifier != nil {
-		interval = p.config.NotificationPollInterval
-	}
+	var (
+		lastPoll     = time.Now()
+		lastSession  int64 // zero if the next poll may find cancellations that were missed
+		tickInterval = min(p.config.NotificationPollInterval, p.config.QueuePollInterval)
+	)
 
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			interval, session := tickInterval, p.listeningSession()
+			if session != 0 && session == lastSession && !p.cancelPollMissedJobs.Load() {
+				interval = p.config.NotificationPollInterval
+			}
+			// Ticks aren't exact, so allow for one that's slightly early.
+			if time.Since(lastPoll) < interval-tickInterval/2 {
+				continue
+			}
+			lastPoll, lastSession = time.Now(), session
+			p.cancelPollMissedJobs.Store(false)
+
 			if err := p.pollForJobCancellationsOnce(ctx); err != nil {
+				lastSession = 0 // poll again on the next tick
 				if !errors.Is(context.Cause(ctx), startstop.ErrStop) {
 					p.Logger.ErrorContext(ctx, p.Name+": Error fetching job cancellation requests", slog.String("err", err.Error()))
 				}

@@ -71,10 +71,11 @@ RSpec.shared_examples "cancellation while draining" do
       end
       client = River::Client.new(@driver, config: River::Config.new(
         fetch_cooldown: 0.001, fetch_poll_interval: 0.01, job_timeout: nil,
-        leader_election_disabled: true, logger: Logger.new(StringIO.new),
+        leader_election_disabled: true, logger: Logger.new(StringIO.new), poll_only: true,
         queues: {drain: 1}, workers: River::Workers.new.add("drain", worker)
       ))
       runtime = client.instance_variable_get(:@runtime)
+      runtime.define_singleton_method(:cancellation_poll_interval) { |**| 0.01 }
       signalled = false
       failures = 0
       @driver.define_singleton_method(:job_get_cancelled_ids) do |ids|
@@ -106,6 +107,7 @@ RSpec.shared_examples "cancellation while draining" do
         nil
       end
       Timeout.timeout(5) { draining.pop }
+      Timeout.timeout(5) { sleep(0.001) while poll_failure && failures.zero? }
 
       # Persist through another client so only database polling can deliver it.
       River::Client.new(@driver).job_cancel(job.id)

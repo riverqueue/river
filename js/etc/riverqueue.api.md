@@ -326,8 +326,10 @@ export interface ClientOptions<Transaction = RegisteredTransaction> {
    */
   readonly pollOnly?: boolean;
   /**
-   * How often persisted queue pauses and resumes are polled, and, for a
-   * client without notifications, its running jobs' cancellations.
+   * How often persisted queue pauses and resumes are polled, and, while
+   * notifications don't arrive, running jobs' cancellations. That includes
+   * while a graceful stop waits for jobs. Cancellations are otherwise polled
+   * every minute, in case a notification is lost.
    */
   readonly queueControlPollInterval?: DurationInput;
   /** How often this client reports its configured queues. */

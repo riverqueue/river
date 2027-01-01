@@ -21,15 +21,28 @@ module River
       end
     end
 
+    # IDs per query for cancellation requests, like Go.
+    CANCELLATION_POLL_BATCH_SIZE = 1_000
+    # Seconds between checks of running jobs for cancellation requests.
+    CANCELLATION_POLL_INTERVAL = 2
+    # The same while notifications arrive, in case one is lost.
+    CANCELLATION_POLL_INTERVAL_LISTENING = 60
+
     attr_reader :periodic_jobs
 
     def initialize(client, driver, config)
       @client = client
       @condition = ConditionVariable.new
+      # Whether a job began whose cancellation the last check may have missed.
+      @cancellation_check_missed_jobs = false
       @config = config
       @driver = driver
       @fetching_queues = {}
+      @last_listening_session = 0
       @leader = false
+      # Identifies the period for which notifications have arrived without
+      # interruption. Nil while they don't, such as while reconnecting.
+      @listening_session = nil
       @maintenance_condition = ConditionVariable.new
       @maintenance_generation = 0
       @mutex = Mutex.new
@@ -202,6 +215,7 @@ module River
 
       begin
         start_notifications
+        start_cancellation_polling
         queues = @mutex.synchronize { @queue_configs.dup }
         queues.each { |name, queue_config| start_producer(name, queue_config) }
         start_maintenance unless @queue_configs.empty? && @periodic_jobs.empty? && @config.maintenance_services.empty?
@@ -280,6 +294,9 @@ module River
           JobCancelError
         else
           entry[:working] = true
+          # A cancellation may have been lost while notifications didn't arrive.
+          # The check after they do again may have been too early for this job.
+          @cancellation_check_missed_jobs = true if entry[:listening_session] != @listening_session
           nil
         end
       end
@@ -287,12 +304,60 @@ module River
       raise interruption if interruption
     end
 
-    private def check_remote_cancellations(queue)
-      entries = @mutex.synchronize { @running.select { |_id, entry| entry[:queue] == queue && entry[:working] } }
-      return if entries.empty?
+    # Checks running jobs for cancellation requests until the last one finishes,
+    # independently of fetching, like Go. Notifications sent while this client
+    # isn't listening are lost, so it checks often then, and once more after it
+    # starts to listen, or after that check failed or missed new jobs. While
+    # it's listening, this is only a fallback.
+    private def cancellation_loop
+      last_poll = monotonic_now
+      last_session = nil #: Integer?
+      until drained?
+        session, missed_jobs = @mutex.synchronize do
+          # Wake regularly because nothing signals the last producer's exit.
+          @condition.wait(@mutex, [cancellation_poll_interval(listening: false), 0.1].min)
+          [@listening_session, @cancellation_check_missed_jobs]
+        end
+        listening = !session.nil? && session == last_session && !missed_jobs
+        next if monotonic_now - last_poll < cancellation_poll_interval(listening: listening)
 
-      @driver.job_get_cancelled_ids(entries.keys).each do |id|
-        entries.fetch(id)[:thread].raise(JobCancelError)
+        last_poll = monotonic_now
+        last_session = begin
+          check_remote_cancellations
+          session
+        rescue => error
+          @config.logger.error("River could not check running jobs for cancellation requests: #{error.full_message}")
+          nil
+        end
+      end
+    end
+
+    private def cancellation_poll_interval(listening:)
+      listening ? CANCELLATION_POLL_INTERVAL_LISTENING : CANCELLATION_POLL_INTERVAL
+    end
+
+    private def check_remote_cancellations
+      entries = @mutex.synchronize do
+        @cancellation_check_missed_jobs = false
+        @running.select { |_id, entry| entry[:working] }
+      end
+      entries.keys.each_slice(CANCELLATION_POLL_BATCH_SIZE) do |ids|
+        cancelled = @driver.job_get_cancelled_ids(ids)
+        @mutex.synchronize do
+          # A job may have finished since, and even run again with a new entry.
+          # That attempt must not be cancelled.
+          cancelled.each do |id|
+            entry = entries.fetch(id)
+            entry[:thread].raise(JobCancelError) if entry[:working]
+          end
+        end
+      end
+    end
+
+    # Whether the client is stopping and its last job and producer are done.
+    private def drained?
+      @mutex.synchronize do
+        @stop_requested && @running.empty? && @producer_threads.values.none?(&:alive?)
       end
     end
 
@@ -524,7 +589,7 @@ module River
       operation.call
     end
 
-    private def launch(row)
+    private def launch(row, listening_session = nil)
       gate = ::Queue.new
       thread = Thread.new do
         gate.pop
@@ -537,9 +602,19 @@ module River
       end
 
       @mutex.synchronize do
-        @running[row.id] = {cancelled: @fetching_queues.fetch(row.queue).include?(row.id), queue: row.queue, thread: thread, working: false}
+        @running[row.id] = {
+          cancelled: @fetching_queues.fetch(row.queue).include?(row.id),
+          listening_session: listening_session,
+          queue: row.queue,
+          thread: thread,
+          working: false
+        }
       end
       gate.push(true)
+    end
+
+    private def listening_started
+      @mutex.synchronize { @listening_session ||= (@last_listening_session += 1) }
     end
 
     private def maintenance_loop
@@ -649,7 +724,7 @@ module River
       listener = nil #: untyped
       retry_delay = 0.1
       begin
-        until notifications_stopping?
+        until drained?
           begin
             unless listener
               listener = @driver.notification_listener
@@ -658,14 +733,17 @@ module River
               ready = nil
               return unless listener
 
+              listening_started
               # Poll durable state after reconnecting: Postgres messages sent
               # while disconnected cannot be replayed.
               wake
               wake_maintenance
             end
             listener.poll(0.1).each { |topic, payload| receive_notification(topic, payload) }
+            listening_started
             retry_delay = 0.1
           rescue => error
+            @mutex.synchronize { @listening_session = nil }
             if ready
               ready << error
               ready = nil
@@ -678,19 +756,14 @@ module River
               listener&.close
               listener = nil
             end
-            sleep(retry_delay) unless notifications_stopping?
+            sleep(retry_delay) unless drained?
             retry_delay = [retry_delay * 2, 1.0].min
           end
         end
       ensure
+        @mutex.synchronize { @listening_session = nil }
         ready << true if ready
         listener&.close
-      end
-    end
-
-    private def notifications_stopping?
-      @mutex.synchronize do
-        @stop_requested && @running.empty? && @producer_threads.values.none?(&:alive?)
       end
     end
 
@@ -718,7 +791,6 @@ module River
         draining = queue_stopping?(queue)
         break if draining && running_count(queue).zero?
 
-        check_remote_cancellations(queue)
         if draining
           wait_for_running_jobs(queue, poll_interval)
           next
@@ -744,11 +816,14 @@ module River
         queue_state = @driver.queue_get(queue)
         publish_queue(queue_state.paused_at ? EVENT_QUEUE_PAUSED : EVENT_QUEUE_RESUMED, queue_state) if queue_state
         if capacity.positive? && !queue_state&.paused_at
-          @mutex.synchronize { @fetching_queues[queue] = [] }
+          listening_session = @mutex.synchronize do
+            @fetching_queues[queue] = []
+            @listening_session
+          end
           begin
             jobs = @driver.job_get_available(attempted_by: @config.id, max: capacity, queue: queue, **fetch_options)
             last_fetch = monotonic_now
-            jobs.each { |job| launch(job) }
+            jobs.each { |job| launch(job, listening_session) }
             next unless jobs.empty?
           ensure
             @mutex.synchronize { @fetching_queues.delete(queue) }
@@ -884,6 +959,11 @@ module River
       @mutex.synchronize { @running.count { |_id, entry| entry[:queue] == queue } }
     end
 
+    private def start_cancellation_polling
+      # If a stop was requested meanwhile, it ends on its own.
+      @mutex.synchronize { @threads << Thread.new { cancellation_loop } }
+    end
+
     private def start_maintenance
       return if @config.leader_election_disabled
 
@@ -952,8 +1032,8 @@ module River
 
     private def wait_for_running_jobs(queue, duration)
       @mutex.synchronize do
-        # Draining still needs a poll interval after stop is requested. Check
-        # under the same mutex as completion so the last job's wake isn't lost.
+        # Check under the same mutex as completion so the last job's wake
+        # isn't lost.
         @condition.wait(@mutex, duration) if @running.any? { |_id, entry| entry[:queue] == queue }
       end
     end

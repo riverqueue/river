@@ -67,11 +67,21 @@ module River
     module NotificationListener
       TOPICS: Array[String]
       class Postgres
+        PING_INTERVAL: Integer
+        QUERY_TIMEOUT: Integer
         @connection: untyped
         @channels: Hash[String, String]
-        def initialize: (untyped, String) -> void
+        @last_active: Float
+        @ping_interval: Float | Integer
+        @query_timeout: Float | Integer
+        def initialize: (untyped, String, ?ping_interval: Float | Integer, ?query_timeout: Float | Integer) -> void
         def close: () -> untyped
         def poll: (Float | Integer) -> Array[untyped]
+
+        private
+
+        def monotonic_now: () -> Float
+        def query: (String) -> void
       end
 
       class SQLite

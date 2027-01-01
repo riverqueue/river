@@ -7,6 +7,7 @@
 //! resubscribes to every topic, and wakes all producers after reconnecting in
 //! case notifications were missed while it was disconnected.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "postgres")]
 use std::time::Duration;
@@ -62,6 +63,68 @@ pub(super) struct LeadershipNotification {
 pub(crate) enum RuntimeNotification {
     Insert(String),
     QueueControl(String),
+}
+
+/// Tracks whether the client's notifier is listening, like River Go's
+/// `Notifier.ListeningSession`.
+#[derive(Debug, Default)]
+pub(super) struct Listening {
+    last_session: AtomicU64,
+    /// Whether the session changed while jobs were being claimed.
+    missed_during_claim: AtomicBool,
+    session: AtomicU64,
+}
+
+impl Listening {
+    /// Starts a new session, which lasts until the returned guard is dropped.
+    /// Only one may be in progress at a time.
+    fn begin(&self) -> ListeningSession<'_> {
+        let session = self.last_session.fetch_add(1, Ordering::AcqRel) + 1;
+        self.session.store(session, Ordering::Release);
+        ListeningSession(self)
+    }
+
+    /// Records that jobs were claimed and registered, and which session was
+    /// current before. If it changed meanwhile, their cancellations may have
+    /// been lost, and the check after listening began may have come too early
+    /// to see these jobs.
+    pub(super) fn claimed_since(&self, session: Option<u64>) {
+        if session != self.session() {
+            self.missed_during_claim.store(true, Ordering::Release);
+        }
+    }
+
+    /// Identifies the period for which the notifier has listened without
+    /// interruption, or `None` while it isn't listening, such as while it
+    /// reconnects or once it's stopped. Notifications sent then are lost, so
+    /// something that must learn about them anyway can poll more often while
+    /// this is `None`, and once more after it returns a new value.
+    pub(super) fn session(&self) -> Option<u64> {
+        match self.session.load(Ordering::Acquire) {
+            0 => None,
+            session => Some(session),
+        }
+    }
+
+    /// Whether jobs were claimed while the session changed, until it's reset
+    /// through [`Self::take_missed_during_claim`].
+    pub(super) fn missed_during_claim(&self) -> bool {
+        self.missed_during_claim.load(Ordering::Acquire)
+    }
+
+    pub(super) fn take_missed_during_claim(&self) -> bool {
+        self.missed_during_claim.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Ends a listening session when dropped, including when the notifier is
+/// cancelled or panics.
+struct ListeningSession<'listening>(&'listening Listening);
+
+impl Drop for ListeningSession<'_> {
+    fn drop(&mut self) {
+        self.0.session.store(0, Ordering::Release);
+    }
 }
 
 /// Readiness reported once by the notification path.
@@ -291,6 +354,9 @@ async fn listen_until_error(
         .connect_lazy_with((*pool.connect_options()).clone());
     let mut listener = tokio::time::timeout(LISTENER_TIMEOUT, async {
         let mut listener = PgListener::connect_with(&listener_pool).await?;
+        // Otherwise, a health check could finish a reconnect that a receive
+        // began, and nothing would tell that notifications were lost.
+        listener.eager_reconnect(false);
         listener
             .listen_all(topics.iter().map(|(channel, _)| channel.as_str()))
             .await?;
@@ -304,6 +370,7 @@ async fn listen_until_error(
         )
     })??;
     debug!("River notification listener healthy");
+    let mut listening = Some(inner.listening.begin());
     *attempt = 0;
     report_ready(ready);
     if missed_notifications {
@@ -325,29 +392,35 @@ async fn listen_until_error(
                 };
                 dispatch_notification(inner, queue_notifications, topic, notification.payload());
             }
-            // The connection dropped and `PgListener` reconnected and
-            // resubscribed before returning. Anything sent in between was
-            // lost, so producers must look for themselves.
+            // The connection dropped. `PgListener` reconnects and resubscribes
+            // for the next query. Anything sent in between is lost, so
+            // producers must look for themselves.
             Ok(Ok(None)) => {
+                drop(listening.take());
+                check_listener(&mut listener).await?;
                 warn!("River notification listener reconnected; waking producers");
+                listening = Some(inner.listening.begin());
                 wake_all_producers(queue_notifications);
             }
             Ok(Err(listener_error)) => return Err(listener_error.into()),
-            Err(_) => {
-                tokio::time::timeout(
-                    LISTENER_TIMEOUT,
-                    sqlx::query("SELECT 1").execute(&mut listener),
-                )
-                .await
-                .map_err(|_| {
-                    Error::runtime_context(
-                        "notification listener",
-                        "health check timed out".to_owned(),
-                    )
-                })??;
-            }
+            Err(_) => check_listener(&mut listener).await?,
         }
     }
+}
+
+/// Checks that a listener's connection works, or reconnects it if it's known
+/// to be lost.
+#[cfg(feature = "postgres")]
+async fn check_listener(listener: &mut PgListener) -> Result<(), Error> {
+    tokio::time::timeout(
+        LISTENER_TIMEOUT,
+        sqlx::query("SELECT 1").execute(&mut *listener),
+    )
+    .await
+    .map_err(|_| {
+        Error::runtime_context("notification listener", "health check timed out".to_owned())
+    })??;
+    Ok(())
 }
 
 /// Polls SQLite's notification outbox until cancelled.
@@ -368,6 +441,7 @@ pub(super) async fn run_sqlite_notifications(
 ) -> Result<(), Error> {
     let mut attempt = 0;
     let mut listener = crate::database::sqlite::NotificationListener::default();
+    let mut listening = None;
     let mut notification_tick =
         tokio::time::interval(crate::database::sqlite::DEFAULT_NOTIFICATION_POLL_INTERVAL);
     notification_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -401,6 +475,7 @@ pub(super) async fn run_sqlite_notifications(
                     .await
                     .map_err(sqlite_backend_error)?;
             }
+            listening.get_or_insert_with(|| inner.listening.begin());
             report_ready(&ready);
             while let Some(notification) = listener
                 .next(&mut connection)
@@ -418,6 +493,7 @@ pub(super) async fn run_sqlite_notifications(
         }
         .await;
         if let Err(poll_error) = polled {
+            drop(listening.take());
             attempt += 1;
             let sleep = exponential_backoff(attempt);
             error!(
@@ -433,5 +509,33 @@ pub(super) async fn run_sqlite_notifications(
             continue;
         }
         attempt = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Listening;
+
+    #[test]
+    fn listening_session_changes_mark_claims_as_missed() {
+        let listening = Listening::default();
+        assert_eq!(listening.session(), None);
+
+        let first = listening.begin();
+        let session = listening.session();
+        assert!(session.is_some());
+        listening.claimed_since(session);
+        assert!(!listening.missed_during_claim());
+
+        drop(first);
+        assert_eq!(listening.session(), None);
+        let _second = listening.begin();
+        assert_ne!(listening.session(), session);
+        assert!(listening.session().is_some());
+
+        listening.claimed_since(session);
+        assert!(listening.missed_during_claim());
+        assert!(listening.take_missed_during_claim());
+        assert!(!listening.missed_during_claim());
     }
 }

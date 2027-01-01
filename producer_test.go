@@ -620,6 +620,11 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 					producer.config.NotificationPollInterval = 20 * time.Millisecond
 					producer.config.QueuePollInterval = time.Hour
 				}
+				if state == "Stopping" {
+					// A client stops its notifier as soon as it stops fetching.
+					producer.config.NotificationPollInterval = time.Hour
+					producer.config.QueuePollInterval = 20 * time.Millisecond
+				}
 
 				var jobStarted testsignal.TestSignal[int64]
 				var workerErr testsignal.TestSignal[error]
@@ -659,6 +664,9 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 					producer.testSignals.Paused.WaitOrTimeout()
 				case "Stopping":
 					fetchCancel()
+					if producer.config.Notifier != nil {
+						producer.config.Notifier.Stop()
+					}
 					producer.testSignals.ExecutorShutdownStarted.WaitOrTimeout()
 				}
 
@@ -678,6 +686,151 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 				require.Equal(t, rivertype.JobStateCancelled, update.Job.State)
 			})
 		}
+	})
+
+	// Notifications sent while the notifier reconnects are lost, so the first
+	// poll after it listens again doesn't wait for the fallback interval.
+	t.Run("CancellationPollingAfterReconnect", func(t *testing.T) {
+		t.Parallel()
+
+		producer, bundle := setup(t)
+		if producer.config.Notifier == nil {
+			t.Skip("requires a notifier")
+		}
+		producer.config.NotificationPollInterval = time.Hour
+		producer.config.QueuePollInterval = 50 * time.Millisecond
+
+		var (
+			pollSessions   []int64 // the notifier's session at each poll
+			pollSessionsMu sync.Mutex
+		)
+		numPolls := func(session int64) int {
+			pollSessionsMu.Lock()
+			defer pollSessionsMu.Unlock()
+			return len(slices.DeleteFunc(slices.Clone(pollSessions), func(s int64) bool { return s != session }))
+		}
+		producer.exec = &jobGetCancelRequestedFuncExecutor{
+			Executor: producer.exec,
+			jobGetCancelRequestedFunc: func(params *riverdriver.JobGetCancelRequestedParams) ([]int64, error) {
+				pollSessionsMu.Lock()
+				defer pollSessionsMu.Unlock()
+				pollSessions = append(pollSessions, producer.config.Notifier.ListeningSession())
+				return nil, nil
+			},
+		}
+
+		var (
+			jobStarted testsignal.TestSignal[int64]
+			release    = make(chan struct{})
+		)
+		jobStarted.Init(t)
+
+		type JobArgs struct {
+			testutil.JobArgsReflectKind[JobArgs]
+		}
+		AddWorker(bundle.workers, WorkFunc(func(ctx context.Context, job *Job[JobArgs]) error {
+			jobStarted.Signal(job.ID)
+			<-release
+			return nil
+		}))
+
+		waitForListening := func() int64 {
+			t.Helper()
+			require.Eventually(t, func() bool { return producer.config.Notifier.ListeningSession() != 0 }, 10*time.Second, time.Millisecond)
+			return producer.config.Notifier.ListeningSession()
+		}
+
+		session := waitForListening()
+		mustInsert(ctx, t, producer, bundle, &JobArgs{})
+		startProducer(t, ctx, ctx, producer)
+		t.Cleanup(func() { close(release) })
+		jobStarted.WaitOrTimeout()
+
+		// It polls at most once, in case the job started before the notifier
+		// listened. After that, only the fallback polls.
+		time.Sleep(5 * producer.config.QueuePollInterval)
+		require.LessOrEqual(t, numPolls(session), 1)
+
+		producer.config.Notifier.Stop()
+		require.NoError(t, producer.config.Notifier.Start(ctx))
+		session = waitForListening()
+		require.Eventually(t, func() bool { return numPolls(session) > 0 }, 10*time.Second, time.Millisecond)
+
+		// It stops again after that. Listening can start right as it polls, in
+		// which case it polls once more.
+		time.Sleep(5 * producer.config.QueuePollInterval)
+		require.LessOrEqual(t, numPolls(session), 2)
+	})
+
+	// A claim can take so long that the poll after the notifier listens again
+	// doesn't see its jobs yet, although their cancellations were lost.
+	t.Run("CancellationPollingAfterReconnectDuringClaim", func(t *testing.T) {
+		t.Parallel()
+
+		producer, bundle := setup(t)
+		if producer.config.Notifier == nil {
+			t.Skip("requires a notifier")
+		}
+		producer.config.NotificationPollInterval = time.Hour
+		producer.config.QueuePollInterval = 20 * time.Millisecond
+
+		waitForListening := func() {
+			t.Helper()
+			require.Eventually(t, func() bool { return producer.config.Notifier.ListeningSession() != 0 }, 10*time.Second, time.Millisecond)
+		}
+		waitForListening()
+
+		var (
+			claimed     = make(chan struct{})
+			release     = make(chan struct{})
+			releaseOnce = sync.OnceFunc(func() { close(release) })
+		)
+		producer.pilot = &afterJobGetAvailablePilot{
+			Pilot: producer.pilot,
+			afterJobGetAvailableFunc: func(res *riverdriver.JobGetAvailableResult, err error) {
+				if err == nil && len(res.Jobs) > 0 {
+					close(claimed)
+					<-release
+				}
+			},
+		}
+
+		var jobCancelled testsignal.TestSignal[int64]
+		jobCancelled.Init(t)
+
+		type JobArgs struct {
+			testutil.JobArgsReflectKind[JobArgs]
+		}
+		AddWorker(bundle.workers, WorkFunc(func(ctx context.Context, job *Job[JobArgs]) error {
+			<-ctx.Done()
+			jobCancelled.Signal(job.ID)
+			return ctx.Err()
+		}))
+
+		// Cancellation doesn't notify the producer, as if that had been lost.
+		mustInsert(ctx, t, producer, bundle, &JobArgs{})
+		startProducer(t, ctx, ctx, producer)
+		t.Cleanup(releaseOnce) // before the producer stops, which waits for the claim
+		riversharedtest.WaitOrTimeout(t, claimed)
+
+		producer.config.Notifier.Stop()
+		jobs, err := bundle.exec.JobGetByKindMany(ctx, &riverdriver.JobGetByKindManyParams{Kind: []string{(JobArgs{}).Kind()}, Schema: producer.config.Schema})
+		require.NoError(t, err)
+		require.Len(t, jobs, 1)
+		_, err = bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+			ID:               jobs[0].ID,
+			MetadataDoUpdate: true,
+			Metadata:         []byte(`{"cancel_attempted_at":"2026-01-02T03:04:05Z"}`),
+			Schema:           producer.config.Schema,
+		})
+		require.NoError(t, err)
+		require.NoError(t, producer.config.Notifier.Start(ctx))
+		waitForListening()
+
+		// Let the poll after the notifier listens again happen first.
+		time.Sleep(10 * producer.config.QueuePollInterval)
+		releaseOnce()
+		require.Equal(t, jobs[0].ID, jobCancelled.WaitOrTimeout())
 	})
 
 	// A cancellation request found by polling cancels the attempt that was

@@ -5077,6 +5077,167 @@ describe("Client runtime database faults", () => {
     });
   }
 
+  /** A handler that runs until its signal aborts, and the signals it got. */
+  function waitingWorkers() {
+    const signals: AbortSignal[] = [];
+    const workers = new Workers().add(
+      defineJob({ kind: "test" }),
+      async ({ signal }) => {
+        signals.push(signal);
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true })
+        );
+        signal.throwIfAborted();
+      }
+    );
+    return { signals, workers };
+  }
+
+  it("polls for cancellations while a graceful stop waits for a job", async () => {
+    const driver = new FakeRuntimeDriver();
+    let cancelled = false;
+    let checks = 0;
+    Object.assign(driver, {
+      jobGetCancelRequested: (ids: readonly bigint[]) => {
+        checks++;
+        return cancelled ? ids : [];
+      },
+    });
+    driver.claim = [fakeJob()];
+    const { signals, workers } = waitingWorkers();
+    const client = new Client(driver, {
+      clientId: "runtime-test",
+      completionBatchSize: 1,
+      leaderElectionDisabled: true,
+      queueControlPollInterval: { milliseconds: 5 },
+      queues: {
+        default: { maxWorkers: 1, pollInterval: { milliseconds: 10_000 } },
+      },
+      workers,
+    });
+    const run = await client.start();
+    await waitUntil(() => signals.length === 1);
+    // Checked at most once while notifications arrive, after they begin to.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(checks).toBeLessThanOrEqual(1);
+
+    // Another client's cancellation no longer reaches a stopping runtime.
+    const stopped = run.stop();
+    cancelled = true;
+    await stopped;
+
+    expect(signals[0]?.reason).toMatchObject({ name: "JobCancelledError" });
+    expect(driver.completions[0]?.kind).toBe("cancel");
+  });
+
+  it("polls for cancellations every minute while notifications arrive", async () => {
+    const driver = new FakeRuntimeDriver();
+    const { signals, workers } = waitingWorkers();
+    const { client, timer } = faultClient(driver, [], { workers });
+    const ticksAtCheck: number[] = [];
+    Object.assign(driver, {
+      jobGetCancelRequested: () => {
+        ticksAtCheck.push(
+          timer.delays.filter((delayMs) => delayMs === 2_000).length
+        );
+        return [];
+      },
+    });
+    driver.claim = [fakeJob()];
+    const run = await client.start();
+    await waitUntil(() => ticksAtCheck.length >= 4);
+
+    // Checks happen every 2 seconds, and only after 30 of them, a minute.
+    const [first, second, third] = ticksAtCheck.slice(-3) as [
+      number,
+      number,
+      number,
+    ];
+    expect([second - first, third - second]).toEqual([30, 30]);
+    expect(signals).toHaveLength(1);
+    await run.stop({ mode: "cancel" });
+  });
+
+  it("repeats a failed cancellation check on the next tick", async () => {
+    const driver = new FakeRuntimeDriver();
+    const { workers } = waitingWorkers();
+    const { client, timer } = faultClient(driver, [], { workers });
+    const ticksAtCheck: number[] = [];
+    Object.assign(driver, {
+      jobGetCancelRequested: () => {
+        ticksAtCheck.push(
+          timer.delays.filter((delayMs) => delayMs === 2_000).length
+        );
+        if (ticksAtCheck.length === 3) throw new Error("check failed");
+        return [];
+      },
+    });
+    driver.claim = [fakeJob()];
+    const run = await client.start();
+    await waitUntil(() => ticksAtCheck.length >= 5);
+
+    const [failed, repeated, next] = ticksAtCheck.slice(2, 5) as [
+      number,
+      number,
+      number,
+    ];
+    expect([repeated - failed, next - repeated]).toEqual([1, 30]);
+    await run.stop({ mode: "cancel" });
+  });
+
+  it("doesn't cancel a newer attempt of a job retried during a cancellation check", async () => {
+    const driver = new FakeRuntimeDriver();
+    const check = Promise.withResolvers<readonly bigint[]>();
+    let checks = 0;
+    Object.assign(driver, {
+      jobGetCancelRequested: () => {
+        checks++;
+        return checks === 1 ? check.promise : [];
+      },
+    });
+    driver.claim = [fakeJob()];
+    const signals: AbortSignal[] = [];
+    const finish = [
+      Promise.withResolvers<undefined>(),
+      Promise.withResolvers<undefined>(),
+    ];
+    const client = new Client(driver, {
+      clientId: "runtime-test",
+      completionBatchSize: 1,
+      leaderElectionDisabled: true,
+      pollOnly: true,
+      queueControlPollInterval: { milliseconds: 5 },
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 1,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      workers: new Workers().add(
+        defineJob({ kind: "test" }),
+        async ({ signal }) => {
+          signals.push(signal);
+          await finish[signals.length - 1]?.promise;
+        }
+      ),
+    });
+    const run = await client.start();
+    await waitUntil(() => checks === 1);
+
+    // The checked attempt finishes, and the job runs again.
+    finish[0]?.resolve(undefined);
+    await waitUntil(() => driver.completions.length === 1);
+    driver.claim = [{ ...fakeJob(), attempt: 2 }];
+    await waitUntil(() => signals.length === 2);
+
+    check.resolve([101n]);
+    await waitUntil(() => checks >= 2);
+    expect(signals[1]?.aborted).toBe(false);
+    finish[1]?.resolve(undefined);
+    await run.stop();
+  });
+
   it("stops without waiting for a database connection during an outage", async () => {
     const driver = new FakeRuntimeDriver();
     // Every operation waits for a pool connection that never comes. A claim

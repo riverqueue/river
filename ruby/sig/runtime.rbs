@@ -97,6 +97,7 @@ module River
     @__claimed_row: JobRow
     @__completion_attempted: bool
     @__completion_snapshot: JobRow?
+    @cancellation_check_missed_jobs: bool
     @client: Client
     @logger: untyped
     @metadata_updates: Hash[String, untyped]
@@ -364,12 +365,19 @@ module River
       def initialize: (Time, Float, Time) -> void
     end
 
+    CANCELLATION_POLL_BATCH_SIZE: Integer
+    CANCELLATION_POLL_INTERVAL: Integer
+    CANCELLATION_POLL_INTERVAL_LISTENING: Integer
+
+    @cancellation_check_missed_jobs: bool
     @client: Client
     @condition: ConditionVariable
     @config: Config
     @driver: _Driver
     @fetching_queues: Hash[String, Array[Integer]]
+    @last_listening_session: Integer
     @leader: bool
+    @listening_session: Integer?
     @maintenance_condition: ConditionVariable
     @maintenance_generation: Integer
     @maintenance_thread: Thread?
@@ -410,7 +418,10 @@ module River
     private
 
     def begin_work: (Integer) -> untyped
-    def check_remote_cancellations: (String) -> untyped
+    def cancellation_loop: () -> untyped
+    def cancellation_poll_interval: (listening: bool) -> (Float | Integer)
+    def check_remote_cancellations: () -> untyped
+    def drained?: () -> bool
     def error_handler_cancel?: (Exception, Job) -> bool
     def execute: (JobRow) -> untyped
     def finish_failed: (JobRow, Job, Exception, JobTiming, ?cancelled: bool, ?worker: untyped) -> untyped
@@ -420,14 +431,14 @@ module River
     def finish_work: (Integer) -> untyped
     def invoke_plugins: (Symbol, *untyped) -> Array[untyped]
     def invoke_worker: (untyped, Job) -> untyped
-    def launch: (JobRow) -> untyped
+    def launch: (JobRow, ?Integer?) -> untyped
+    def listening_started: () -> Integer
     def maintenance_loop: () -> untyped
     def merge_late_metadata: (JobRow, Hash[untyped, untyped]) -> void
     def monotonic_now: () -> Float
     def next_retry: (JobRow, Exception, Time, ?worker: untyped) -> Time
     def next_snooze_count: (untyped) -> Integer
     def notification_loop: (untyped) -> untyped
-    def notifications_stopping?: () -> bool
     def retry_allowed?: (untyped, Job, Exception) -> untyped
     def perform_work: (untyped, Job) -> untyped
     def periodic_jobs_changed: () -> untyped
@@ -440,6 +451,7 @@ module River
     def resolve_worker: (String) -> untyped
     def run_periodic: (Time) -> untyped
     def running_count: (String) -> Integer
+    def start_cancellation_polling: () -> untyped
     def start_maintenance: () -> untyped
     def start_notifications: () -> untyped
     def start_producer: (String, QueueConfig) -> untyped

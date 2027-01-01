@@ -841,9 +841,9 @@ after connection errors and refreshes persisted state on reconnect. Normal job
 and queue polling also remains active.
 
 Set `poll_only: true` in `River::Config` to disable receiving notifications, for
-example when connecting through a proxy that cannot support LISTEN. Job, queue,
-and cancellation changes are then observed at the polling interval, and
-`request_resign` is not received. Backends without native notification support,
+example when connecting through a proxy that cannot support LISTEN. Job and
+queue changes are then observed at the polling interval, cancellations of
+running jobs within about two seconds, and `request_resign` is not received. Backends without native notification support,
 such as Yugabyte with LISTEN/NOTIFY disabled, use polling automatically.
 
 ### [Renaming job kinds](https://riverqueue.com/docs/renaming-jobs)

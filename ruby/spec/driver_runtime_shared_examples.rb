@@ -625,6 +625,7 @@ RSpec.shared_examples "driver job state machine" do
     cancelled = insert_job(1)
     unmarked = insert_job(2)
     null_marker = insert_job(3)
+    [cancelled, unmarked, null_marker].each { |job| driver.job_claim(id: job.id, attempted_by: "worker") }
     driver.job_cancel(cancelled.id)
     driver.job_metadata_merge(null_marker.id, "cancel_attempted_at" => nil)
     expect(driver.job_get_cancelled_ids([])).to eq([])
@@ -635,6 +636,8 @@ RSpec.shared_examples "driver job state machine" do
       raise driver.rollback_exception
     end
     expect(driver.job_get_cancelled_ids([unmarked.id])).to eq([])
+    driver.job_set_state_if_running(id: cancelled.id, finalized_at: now, state: "cancelled")
+    expect(driver.job_get_cancelled_ids([cancelled.id])).to eq([])
   end
 
   [:id, :scheduled_at, :finalized_at].product([:asc, :desc]).each do |sort_by, sort_order|

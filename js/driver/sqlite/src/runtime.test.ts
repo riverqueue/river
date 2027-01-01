@@ -963,6 +963,35 @@ describe("SqliteDriver runtime", () => {
     }
   });
 
+  test("another client can cancel a job that a graceful stop waits for, like Go", async () => {
+    const { driver } = await setup();
+    const job = defineJob({ kind: "sqlite_runtime_cancel_while_stopping" });
+    const client = new Client(driver, {
+      leaderElectionDisabled: true,
+      queues: { default: { maxWorkers: 1 } },
+      workers: new Workers().add(
+        job,
+        ({ signal }) =>
+          new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+          })
+      ),
+    });
+    const inserted = await client.insert(job, {});
+    const run = await client.start();
+    await waitUntilAsync(
+      async () => (await client.jobs.get(inserted.job.id))?.state === "running"
+    );
+    const stopped = run.stop();
+
+    await new Client(driver).jobs.cancel(inserted.job.id);
+
+    await stopped;
+    expect((await client.jobs.get(inserted.job.id))?.state).toBe("cancelled");
+  });
+
   test("claims only kinds with workers when fetchOnlyKnownKinds is set", async () => {
     const { driver } = await setup();
     const known = defineJob({ kind: "sqlite_runtime_known_kind" });

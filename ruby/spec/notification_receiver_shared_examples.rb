@@ -1,7 +1,44 @@
 # frozen_string_literal: true
 
-require "timeout"
+require "socket"
 require "stringio"
+require "timeout"
+
+# Forwards one Postgres connection until its traffic is frozen. Both ends stay
+# open then, like when a network path drops packets.
+class FreezableProxy
+  def initialize(host, port)
+    @server = TCPServer.new("127.0.0.1", 0)
+    @frozen = false
+    @thread = Thread.new do
+      client = @server.accept
+      upstream = host.start_with?("/") ? UNIXSocket.new("#{host}/.s.PGSQL.#{port}") : TCPSocket.new(host, port)
+      @sockets = {client => upstream, upstream => client}
+      loop do
+        ready, = IO.select(@sockets.keys)
+        ready.each do |socket|
+          data = socket.readpartial(16_384)
+          @sockets.fetch(socket).write(data) unless @frozen
+        end
+      end
+    rescue IOError, SystemCallError
+      # A side closed its connection.
+    ensure
+      @sockets&.each_key(&:close)
+    end
+  end
+
+  def close
+    @thread.kill.join
+    @server.close
+  end
+
+  def freeze_traffic
+    @frozen = true
+  end
+
+  def port = @server.addr[1]
+end
 
 RSpec.shared_examples "notification receiving" do |backend|
   def observe_fetches
@@ -75,6 +112,29 @@ RSpec.shared_examples "notification receiving" do |backend|
     ensure
       listener&.close
       connection.close if connection && !connection.finished?
+    end
+
+    it "detects a listener connection that was lost without an error" do
+      connection, schema = @driver.send(:runtime_notification_connection)
+      params = connection.conninfo_hash.compact
+      connection.close
+      proxy = FreezableProxy.new(params[:host], params[:port])
+      connection = PG.connect(params.except(:hostaddr).merge(host: "127.0.0.1", port: proxy.port))
+      listener = River::Driver::NotificationListener::Postgres.new(connection, schema, ping_interval: 0.05, query_timeout: 1)
+
+      # It keeps working across pings.
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 0.3
+      expect(listener.poll(0.01)).to be_empty while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+      @driver.transaction { @driver.send(:runtime_notify, "river_insert", queue: "notifications") }
+      expect(read_notifications(listener)).to eq([["river_insert", {"queue" => "notifications"}]])
+
+      proxy.freeze_traffic
+      expect { Timeout.timeout(3) { loop { listener.poll(0.01) } } }
+        .to raise_error(IOError, /didn't respond within 1 seconds/)
+    ensure
+      listener&.close
+      connection.close if connection && !connection.finished?
+      proxy&.close
     end
 
     it "reconnects after Postgres terminates the listener connection" do

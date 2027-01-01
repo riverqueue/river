@@ -820,6 +820,7 @@ impl ClientBuilder {
                 leader_election_disabled: self.leader_election_disabled,
                 leadership_wakeups,
                 live_queues: watch::channel(std::collections::HashSet::new()).0,
+                listening: crate::client::notifier::Listening::default(),
                 maintenance,
                 notification_poll_interval: self.notification_poll_interval,
                 #[cfg(test)]

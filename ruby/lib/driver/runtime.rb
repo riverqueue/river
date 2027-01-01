@@ -162,7 +162,7 @@ module River::Driver
     def job_get_cancelled_ids(ids)
       return [] if ids.empty?
 
-      runtime_query_rows("SELECT id FROM river_job WHERE id IN (#{ids.map { |id| Integer(id) }.join(",")}) AND (#{runtime_cancel_attempted}) ORDER BY id")
+      runtime_query_rows("SELECT id FROM river_job WHERE id IN (#{ids.map { |id| Integer(id) }.join(",")}) AND (#{runtime_cancel_attempted}) AND state = 'running' ORDER BY id")
         .map { |row| runtime_value(row, :id).to_i }
     end
 

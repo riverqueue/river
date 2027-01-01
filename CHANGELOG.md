@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a running job taking up to a minute to be cancelled by another client while its own client was stopping gracefully. [PR #1653](https://github.com/riverqueue/river/pull/1653).
+
+  A client stops receiving notifications as soon as a graceful stop begins, but kept relying on them while it waited for its running jobs. It now looks for cancellations every two seconds until the last job finishes. It also does while it reconnects to the database for notifications, and once more after it has, because a notification sent in the meantime is lost.
 - Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The job could then resume from the wrong step or cursor. `ResumableSetStepTx` and `ResumableSetStepCursorTx` now return an error when a later attempt has started.
