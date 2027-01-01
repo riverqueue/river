@@ -513,6 +513,7 @@ module River
     SAVE_TRIES: Integer
     CANCELLATION_POLL_INTERVAL: Integer
     CANCELLATION_POLL_INTERVAL_LISTENING: Integer
+    END_HOOK_MIN_TIMEOUT: Float
     QUEUE_REPORT_INTERVAL: Integer
 
     @cancellation_check_missed_jobs: bool
@@ -566,6 +567,7 @@ module River
 
     def cancellation_loop: () -> untyped
     def build_job: (JobRow) -> [Job, StandardError?]
+    def cancel_attempt: (Hash[Symbol, untyped]) -> void
     def cancellation_time?: (untyped) -> bool
     def cancellation_poll_interval: (listening: bool) -> (Float | Integer)
     def check_remote_cancellations: () -> untyped
@@ -590,7 +592,7 @@ module River
     def next_snooze_count: (untyped) -> Integer
     def notification_loop: (untyped) -> untyped
     def retry_allowed?: (untyped, Job, Exception) -> untyped
-    def perform_work: (untyped, Job) -> untyped
+    def perform_work: (untyped, Job, Float?) -> untyped
     def periodic_jobs_changed: () -> untyped
     def producer_loop: (String, QueueConfig) -> untyped
     def publish: (Symbol, JobRow, JobTiming) -> untyped

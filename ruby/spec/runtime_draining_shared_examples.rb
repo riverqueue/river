@@ -119,7 +119,8 @@ RSpec.shared_examples "cancellation while draining" do
 
       client.job_cancel(job.id)
       wait_until { runtime.send(:running_count, "drain") == 1 }
-      sleep(0.1) # Let the producer check for cancellations a few more times.
+      # Like a notification that arrives after the latest attempt has ended.
+      runtime.send(:receive_notification, "river_control", JSON.generate(action: "cancel", job_id: job.id, queue: "drain"))
       expect(runtime.send(:running_count, "drain")).to eq(1)
 
       releases.fetch(1) << true

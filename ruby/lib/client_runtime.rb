@@ -40,6 +40,10 @@ module River
     CALLBACK_ERRORS = [StandardError, NoMemoryError, ScriptError, SystemExit, SystemStackError].freeze
     private_constant :CALLBACK_ERRORS
 
+    # Seconds that a `work_end` hook gets even if the worker left it less.
+    END_HOOK_MIN_TIMEOUT = 0.1
+    private_constant :END_HOOK_MIN_TIMEOUT
+
     # Go marks cancelled jobs with such a time.
     RFC3339_TIME = /\A(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\z/
     private_constant :RFC3339_TIME
@@ -334,6 +338,16 @@ module River
       raise interruption if interruption
     end
 
+    # Interrupts an attempt, or keeps its worker from starting. Does so only once,
+    # however often a cancellation is noticed, so that a worker that rescues the
+    # error can finish in peace. Call with `@mutex` held.
+    private def cancel_attempt(entry)
+      return if entry[:cancelled]
+
+      entry[:cancelled] = true
+      entry[:thread].raise(JobCancelError) if entry[:working]
+    end
+
     # Checks running jobs for cancellation requests until the last one finishes,
     # independently of fetching, like Go. Notifications sent while this client
     # isn't listening are lost, so it checks often then, and once more after it
@@ -388,7 +402,7 @@ module River
     private def check_remote_cancellations
       entries = @mutex.synchronize do
         @cancellation_check_missed_jobs = false
-        @latest_attempts.select { |_id, entry| entry[:working] }
+        @latest_attempts.select { |_id, entry| entry[:working] && !entry[:cancelled] }
       end
       entries.keys.each_slice(CANCELLATION_POLL_BATCH_SIZE) do |ids|
         cancelled = @driver.job_get_cancelled_ids(ids)
@@ -396,8 +410,7 @@ module River
           # A job may have finished since, and even run again with a new entry.
           # That attempt must not be cancelled.
           cancelled.each do |id|
-            entry = entries.fetch(id)
-            entry[:thread].raise(JobCancelError) if entry[:working]
+            cancel_attempt(entries.fetch(id))
           end
         end
       end
@@ -638,21 +651,29 @@ module River
     end
 
     private def invoke_worker(worker, job)
-      return perform_work(worker, job) if @config.plugins.empty?
+      return perform_work(worker, job, worker_timeout(worker, job)) if @config.plugins.empty?
 
       operation = -> do
         invoke_plugins(:work_begin, job)
 
-        error = nil
+        deadline = error = nil
         result = begin
-          perform_work(worker, job)
+          timeout = worker_timeout(worker, job)
+          deadline = monotonic_now + timeout if timeout
+          perform_work(worker, job, timeout)
         rescue => work_error
           error = work_error
           nil
         end
 
+        # The job's timeout includes these. If it ended the worker, they still have
+        # to learn of that, so they then run without a limit.
+        deadline = nil if deadline && error.is_a?(Timeout::Error) && monotonic_now >= deadline
         @config.plugins.each do |plugin|
-          error = plugin.work_end(job, error) if plugin.respond_to?(:work_end)
+          next unless plugin.respond_to?(:work_end)
+
+          limit = [deadline - monotonic_now, END_HOOK_MIN_TIMEOUT].max if deadline
+          error = Timeout.timeout(limit) { plugin.work_end(job, error) }
         end
         raise error if error
 
@@ -780,8 +801,7 @@ module River
       end
     end
 
-    private def perform_work(worker, job)
-      timeout = worker_timeout(worker, job)
+    private def perform_work(worker, job, timeout)
       result = timeout ? Timeout.timeout(timeout) { worker.work(job) } : worker.work(job)
       job.__finish_resumable_work!
       result
@@ -894,10 +914,7 @@ module River
 
           @mutex.synchronize do
             entry = @latest_attempts[message["job_id"]]
-            if entry && entry[:queue] == queue
-              entry[:cancelled] = true
-              entry[:thread].raise(JobCancelError) if entry[:working]
-            end
+            cancel_attempt(entry) if entry && entry[:queue] == queue
             # A claim may have committed before its workers are registered, even
             # if an earlier attempt of the job is still running.
             @fetching_queues[queue]&.push(message["job_id"])

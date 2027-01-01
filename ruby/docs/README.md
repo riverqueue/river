@@ -704,6 +704,10 @@ Plugins earlier in the list are the outermost wrappers. Begin callbacks and
 run in reverse order. In effect, work execution is nested as: middleware before,
 `work_begin`, worker, `work_end`, middleware after.
 
+A job's timeout starts after `work_begin` and includes `work_end`, which gets at
+least a tenth of a second. If the worker itself times out, `work_end` still runs,
+without a limit.
+
 Each `work_end(job, error)` receives `nil` on success or the worker's exception
 on failure. Return `error` to preserve that outcome, a different exception to
 replace it, or `nil` to clear a failure. Each subsequent end hook receives the

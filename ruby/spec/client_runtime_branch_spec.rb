@@ -781,6 +781,26 @@ RSpec.describe River::ClientRuntime do
     expect(checked).to eq([[1, 3]])
   end
 
+  it "interrupts an attempt only once, however often its cancellation is noticed" do
+    raised = []
+    threads = %i[first second].to_h do |name|
+      [name, Object.new.tap { |thread| thread.define_singleton_method(:raise) { |error| raised << [name, error] } }]
+    end
+    driver = Object.new
+    driver.define_singleton_method(:job_get_cancelled_ids) { |ids| ids }
+    value = runtime(driver: driver)
+    job = row
+    notification = JSON.generate(action: "cancel", job_id: job.id, queue: job.queue)
+    threads.each_value do |thread|
+      value.send(:track_attempt, thread, job)[:working] = true
+      value.send(:check_remote_cancellations)
+      value.send(:receive_notification, "river_control", notification)
+      value.send(:check_remote_cancellations)
+    end
+
+    expect(raised).to eq(threads.keys.map { |name| [name, River::JobCancelError] })
+  end
+
   it "interrupts neither a job that finished during the cancellation check nor its newer attempt" do
     raised = []
     checked_thread, newer_thread = [:checked, :newer].map do |name|
