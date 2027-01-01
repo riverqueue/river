@@ -318,7 +318,7 @@ a kind has the same key.
 
 ### [Reliable execution and stuck jobs](https://riverqueue.com/docs/reliable-workers)
 
-Claims and state transitions are atomic in the database. If a process disappears while working, the elected maintenance client checks for stale running jobs after an hour, retrying or discarding them according to their attempt count. Rescue respects longer client and worker timeouts; disabling a job's timeout also disables automatic timeout-based rescue for it. Cancellation requests still take precedence. Keep worker registrations and timeout configuration consistent across maintenance clients. `attempted_by`, attempt errors, and final state remain in the canonical River row for inspection by any River client or River UI.
+Claims and state transitions are atomic in the database. If a process disappears while working, the leader finds the job once it has been running for an hour, or for an hour longer than a `job_timeout` above the default, and retries or discards it according to its attempt count. Set `rescue_stuck_jobs_after` to change that time; it can't be less than `job_timeout`. Rescue respects longer worker timeouts, and uses the worker's `next_retry`; disabling a job's timeout also disables automatic rescue for it. Cancellation requests still take precedence. Like River for Go, the leader discards a stuck job whose kind has no worker on it, so keep worker registrations and timeout configuration consistent across clients that can lead. `attempted_by`, attempt errors, and final state remain in the canonical River row for inspection by any River client or River UI.
 
 ### [Job retries](https://riverqueue.com/docs/job-retries)
 
@@ -451,6 +451,10 @@ consume them. Jobs added through `client.periodic_jobs` also start maintenance
 when needed. Periodic registration requires leader election to be enabled,
 including jobs registered after startup.
 
+Schedules start over each time a client becomes leader, like in River for Go: a
+job with `run_on_start` is inserted right away, and others are inserted at the
+next time of their schedule from then on.
+
 ```ruby
 cleanup = River::PeriodicJob.new(
   id: :cleanup,
@@ -478,7 +482,7 @@ preserved.
 Schedules can be callbacks (`schedule: ->(now) { now + 300 }`) or objects
 implementing `next(time)`. They must return a `Time` strictly after the supplied
 time; they do not execute the job themselves. A schedule that raises at runtime
-is logged and retried on the next maintenance pass without blocking other jobs.
+is logged and retried after five seconds without blocking other jobs.
 
 For calendar schedules, add `gem "fugit", "~> 1.13"` to your Gemfile:
 
@@ -785,7 +789,8 @@ distinct; a null value matches a present JSON null, not a missing key.
 Running clients coordinate through the canonical `river_leader` table. Only the
 current leader performs database-wide scheduling, stuck-job rescue, retention,
 and custom maintenance, and another client can take over after its lease
-expires.
+expires. A leader stops its maintenance, including statements that are running
+on Postgres, when it stops or loses its leadership.
 
 Set `leader_election_disabled: true` for a worker-only client. It continues
 fetching and executing jobs, including queues added after startup, but never
@@ -802,9 +807,11 @@ should own database-wide maintenance. Both options default to `false`.
 
 ### [Maintenance services and retention](https://riverqueue.com/docs/maintenance-services)
 
-The maintenance leader promotes scheduled jobs, rescues stuck work, deletes
-finalized rows, and runs custom services. Retention is configured in seconds;
-use `nil` or `-1` to retain a state indefinitely.
+The leader promotes scheduled jobs every five seconds. Every 30 seconds, it
+rescues stuck jobs and deletes finalized ones. Every hour, it deletes queues
+that no client has used for a day. Each service works in batches, on a thread of
+its own, so a slow one doesn't hold up the others. Retention is configured in
+seconds; use `nil` or `-1` to retain a state indefinitely.
 
 ```ruby
 config = River::Config.new(
@@ -815,9 +822,29 @@ config = River::Config.new(
 )
 ```
 
-A custom service implements `run(client, driver, now)` and runs only while this client holds leadership.
-Service errors are logged without interrupting other services, stuck-job rescue,
-or cleanup. A failed service is retried on the next scheduled maintenance pass.
+A custom service implements `run(client, driver, now)`. It runs every five
+seconds, on its own thread, and only while this client holds leadership. The
+client waits for a running service before it stops or lets another client lead,
+so return within a few seconds. A service that outlasts the client's lease, which
+is 15 seconds, can overlap with the next leader's. Errors are logged and don't keep the service from running again.
+
+Indexes that grow with use are rebuilt once a day at midnight UTC, one at a time.
+Postgres builds them concurrently, on a separate connection, and gives up on one
+after a minute. If that leaves an unfinished copy, whose name ends in `_ccnew`
+or `_ccold`, River logs a warning and skips the index until you drop the copy.
+
+```ruby
+config = River::Config.new(
+  reindexer_index_names: %w[river_job_args_index river_job_metadata_index], # [] turns it off
+  reindexer_schedule: River::PeriodicCron.new("0 3 * * 0"),
+  reindexer_timeout: 10 * 60 # seconds, or nil for no limit
+)
+```
+
+`reindexer_timeout` has no effect on SQLite, whose statements also block all of a
+Ruby process's threads while they run. Rebuilding an index there blocks other
+writers as well, so turn it off or schedule it for a quiet time if `river_job` is
+large.
 
 Call `client.request_resign` to ask the current maintenance leader to resign.
 The leader releases its lease and briefly delays reelection so another client
@@ -825,7 +852,16 @@ can take over. The request joins the caller's transaction and is delivered only
 on commit.
 
 On SQLite, the leader also removes notification outbox entries older than five
-minutes in bounded batches.
+minutes.
+
+Maintenance uses the application's connection pool. Each service, and the
+renewal of leadership, takes a connection for as long as a batch or statement
+runs, so up to seven can be in use at once besides those of workers and
+producers, plus those of custom services. They wait for each other in a smaller
+pool, such as Active Record's default of five, and never for a second connection
+while holding one. But if waiting for a connection takes longer than about ten
+seconds, a leader can't renew its leadership in time, so leave room for a few
+more connections than your workers use.
 
 ### Notifications
 

@@ -292,6 +292,10 @@ module River::Driver
       @connection_class.connection_pool.with_connection { |connection| connection.quote(value) }
     end
 
+    private def runtime_raw_connection
+      @connection_class.connection_pool.with_connection(&:raw_connection)
+    end
+
     private def runtime_value(row, key)
       row[key.to_s] || row[key]
     end

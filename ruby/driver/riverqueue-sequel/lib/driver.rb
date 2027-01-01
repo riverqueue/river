@@ -248,6 +248,10 @@ module River::Driver
       @db.literal(value)
     end
 
+    private def runtime_raw_connection
+      @db.synchronize { |connection| connection }
+    end
+
     private def runtime_value(row, key)
       row[key] || row[key.to_s]
     end

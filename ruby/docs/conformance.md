@@ -71,6 +71,20 @@ publish an event for the attempt. If a worker completes its job in a transaction
 and the job is then retried, Ruby drops metadata recorded after the completion,
 while Go stores it until the job is claimed again.
 
+Maintenance follows Go's services, intervals, batch sizes, and time limits, with
+these differences:
+
+- On SQLite, statements have no time limit, including the one that rebuilds an
+  index. The `sqlite3` gem has a `statement_timeout`, but before version 2.10 it
+  ends statements almost right away. Stopping a client doesn't cancel them
+  either, since the gem blocks all of Ruby's threads during a statement.
+- A leader that resigns on request waits for about five seconds before it takes
+  part in elections again. Go's takes part right away.
+- The batches of the rescuer also get smaller when storing its results times out,
+  and not only when finding stuck jobs does.
+- With Sequel on Postgres, an infinite timestamp in a stuck job keeps its batch
+  from being rescued, as in Go. Active Record skips only that job.
+
 Transactions are connection-scoped blocks. Workers use exceptions and thread
 interruption. List cursors encode the selected field explicitly. Historical
 error timestamps accept Ruby's `Time.parse` formats, and metadata must decode

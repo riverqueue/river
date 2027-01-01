@@ -49,17 +49,16 @@ RSpec.shared_examples "driver query efficiency" do
     expect(client.job_list.jobs.map(&:id)).to eq([jobs.last.id])
   end
 
-  it "elects a new Postgres leader without selecting the row after insertion" do
+  it "elects a new leader without selecting the row after insertion" do
     @driver.init_driver
     # Warm Sequel's SQLite transaction configuration before recording SQL.
     @driver.transaction {}
     acquired = nil
     statements = sql_statements(@driver) { acquired = @driver.leader_acquire("query_efficiency") }
 
-    expect(acquired).to be true
-    postgres = @driver.migration_backend == :postgresql
-    expect(statements.length).to eq(postgres ? 4 : 5)
-    expect(statements.grep(/\ASELECT .*FROM river_leader/i).length).to eq(postgres ? 0 : 1)
+    expect(acquired).to be_a(Time)
+    expect(statements.length).to eq(4)
+    expect(statements.grep(/\ASELECT .*FROM river_leader/i)).to be_empty
   end
 
   it "inserts pending jobs in one statement and preserves caller rollback" do

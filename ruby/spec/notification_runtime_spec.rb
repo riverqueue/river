@@ -60,15 +60,6 @@ RSpec.describe "River notification dispatch and recovery" do
     runtime.stop(cancel: true)
   end
 
-  it "preserves maintenance wakeups received before the elector starts waiting" do
-    condition = runtime.instance_variable_get(:@maintenance_condition)
-    condition.define_singleton_method(:wait) { |*_args| raise "unexpected maintenance wait" }
-
-    runtime.send(:receive_notification, "river_leadership", JSON.generate(action: "resigned", leader_id: "another-client"))
-
-    expect { runtime.send(:wait_for_maintenance, 5, 0) }.not_to raise_error
-  end
-
   it "retries connection failures after losing an established subscription" do
     closes = 0
     listener = Object.new
@@ -92,18 +83,16 @@ RSpec.describe "River notification dispatch and recovery" do
   end
 
   it "routes leadership messages only to the appropriate elector" do
-    runtime.send(:receive_notification, "river_leadership", JSON.generate(action: "request_resign"))
+    calls = []
+    maintenance = runtime.instance_variable_get(:@maintenance)
+    %i[leadership_vacated request_resign].each { |name| maintenance.define_singleton_method(name) { calls << name } }
+
     runtime.send(:receive_notification, "river_leadership", JSON.generate(action: "resigned", leader_id: "notification-client"))
     runtime.send(:receive_notification, "river_leadership", JSON.generate(action: "resigned", leader_id: 42))
-    expect(runtime.instance_variable_get(:@maintenance_generation)).to eq(0)
-    expect(runtime.instance_variable_get(:@resign_requested)).to be false
-
+    expect(calls).to be_empty
     runtime.send(:receive_notification, "river_leadership", JSON.generate(action: "resigned", leader_id: "another-client"))
-    expect(runtime.instance_variable_get(:@maintenance_generation)).to eq(1)
-    runtime.instance_variable_set(:@leader, true)
     runtime.send(:receive_notification, "river_leadership", JSON.generate(action: "request_resign"))
-    expect(runtime.instance_variable_get(:@resign_requested)).to be true
-    expect(runtime.instance_variable_get(:@maintenance_generation)).to eq(2)
+    expect(calls).to eq(%i[leadership_vacated request_resign])
   end
 
   it "skips reconnect backoff after stopping and closes the failed listener" do

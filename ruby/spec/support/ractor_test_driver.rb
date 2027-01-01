@@ -12,7 +12,10 @@ end
 # Deliberately small, Ractor-local stand-in for database I/O. This lets the real
 # client/runtime run without ORM globals, native drivers, or RSpec mocks.
 class RactorTestDriver
+  attr_reader :schedules
+
   def initialize
+    @schedules = Queue.new
     @rows = {}
     @mutex = Mutex.new
   end
@@ -78,15 +81,24 @@ class RactorTestDriver
 
   def queue_upsert(_name) = nil
 
-  def leader_acquire(_id, now: nil) = true
+  def leader_acquire(_id, ttl:) = Time.now.utc
 
-  def leader_renew(_id, now: nil) = true
+  def leader_renew(_id, elected_at:, ttl:) = true
 
-  def leader_release(_id) = nil
+  def leader_release(_id, elected_at:) = nil
 
-  def job_schedule(now:) = nil
+  def migration_backend = :postgresql
 
-  def job_rescue_stuck(horizon:, now:, retry_policy:) = nil
+  def queue_delete_expired(max:, retention:) = 0
 
-  def job_delete_finalized(now:, retention:) = nil
+  def with_statement_limit(_timeout, _term = nil) = yield
+
+  def job_schedule(**options)
+    @schedules << options
+    0
+  end
+
+  def job_get_stuck(after_id:, horizon:, max:) = [[], []]
+
+  def job_delete_finalized(max:, now:, retention:) = 0
 end
