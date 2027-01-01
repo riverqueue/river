@@ -430,7 +430,9 @@ client.queue_resume "*"
 Use `queue_get`, `queue_list`, and `queue_update` to inspect queues and attach metadata.
 Pause and resume events contain a snapshot of each affected queue. Wildcard
 operations publish events for every affected queue; size subscription buffers
-to accommodate the number of events you expect to receive.
+to accommodate the number of events you expect to receive. A client that works a
+queue publishes the changes that it sees when it reads the queue, so it can miss
+a pause that's followed right away by a resume.
 
 ### Rails and Active Job
 
@@ -701,6 +703,10 @@ Plugins earlier in the list are the outermost wrappers. Begin callbacks and
 `work_end` callbacks run in configuration order, while `insert_end` callbacks
 run in reverse order. In effect, work execution is nested as: middleware before,
 `work_begin`, worker, `work_end`, middleware after.
+
+A job's timeout starts after `work_begin` and includes `work_end`, which gets at
+least a tenth of a second. If the worker itself times out, `work_end` still runs,
+without a limit.
 
 Each `work_end(job, error)` receives `nil` on success or the worker's exception
 on failure. Return `error` to preserve that outcome, a different exception to

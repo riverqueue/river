@@ -58,6 +58,25 @@ func (p *afterJobGetAvailablePilot) JobGetAvailable(
 	return res, err
 }
 
+// overlappingAttemptsWorker lets only a job's first attempt time out quickly.
+type overlappingAttemptsWorker[T JobArgs] struct {
+	WorkerDefaults[T]
+
+	firstAttemptTimeout time.Duration
+	work                func(ctx context.Context, job *Job[T]) error
+}
+
+func (w *overlappingAttemptsWorker[T]) Timeout(job *Job[T]) time.Duration {
+	if job.Attempt == 1 {
+		return w.firstAttemptTimeout
+	}
+	return time.Minute
+}
+
+func (w *overlappingAttemptsWorker[T]) Work(ctx context.Context, job *Job[T]) error {
+	return w.work(ctx, job)
+}
+
 // beforeJobGetAvailablePilot calls a hook before delegating JobGetAvailable to
 // the wrapped pilot.
 type beforeJobGetAvailablePilot struct {
@@ -1009,6 +1028,75 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		require.Equal(t, rivertype.JobStateCancelled, update.Job.State)
 	})
 
+	t.Run("CancellationWhileFetchResultPendingReachesOverlappingAttempt", func(t *testing.T) {
+		t.Parallel()
+
+		// Like above, but an earlier attempt of the job is still running and has
+		// an executor. The cancellation is for the attempt that was just claimed.
+		producer, bundle := setup(t)
+		producer.config.FetchPollInterval = time.Hour
+		producer.config.MaxWorkers = 2
+		producer.testSignals.CancelHandledDuringFetch.Init(t)
+
+		var (
+			fetchReturned testsignal.TestSignal[int]
+			releaseFetch  = make(chan struct{})
+			releaseFirst  = make(chan struct{})
+			started       testsignal.TestSignal[*rivertype.JobRow]
+			workerErr     testsignal.TestSignal[error]
+		)
+		fetchReturned.Init(t)
+		started.Init(t)
+		workerErr.Init(t)
+		producer.pilot = &afterJobGetAvailablePilot{
+			Pilot: producer.pilot,
+			afterJobGetAvailableFunc: func(res *riverdriver.JobGetAvailableResult, err error) {
+				if err != nil || res == nil || len(res.Jobs) == 0 || res.Jobs[0].Attempt != 2 {
+					return
+				}
+				fetchReturned.Signal(res.Jobs[0].Attempt)
+				<-releaseFetch
+			},
+		}
+
+		type JobArgs struct {
+			testutil.JobArgsReflectKind[JobArgs]
+		}
+		AddWorker(bundle.workers, WorkFunc(func(ctx context.Context, job *Job[JobArgs]) error {
+			if job.Attempt == 1 {
+				started.Signal(job.JobRow)
+				<-releaseFirst
+				return nil
+			}
+			workerErr.Signal(ctx.Err())
+			return ctx.Err()
+		}))
+		mustInsert(ctx, t, producer, bundle, &JobArgs{})
+		startProducer(t, ctx, ctx, producer)
+		release := sync.OnceFunc(func() { close(releaseFetch) })
+		t.Cleanup(func() {
+			release()
+			close(releaseFirst)
+		})
+
+		job := started.WaitOrTimeout()
+		_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+			ID:            job.ID,
+			Schema:        producer.config.Schema,
+			State:         rivertype.JobStateAvailable,
+			StateDoUpdate: true,
+		})
+		require.NoError(t, err)
+		producer.TriggerJobFetch()
+		require.Equal(t, 2, fetchReturned.WaitOrTimeout())
+
+		producer.TriggerQueueControlEvent(&controlEventPayload{Action: controlActionCancel, JobID: job.ID, Queue: producer.config.Queue})
+		require.Equal(t, job.ID, producer.testSignals.CancelHandledDuringFetch.WaitOrTimeout())
+		release()
+
+		require.ErrorIs(t, workerErr.WaitOrTimeout(), context.Canceled)
+	})
+
 	t.Run("CompletesJobWhileFetchingNewOnes", func(t *testing.T) {
 		t.Parallel()
 
@@ -1332,6 +1420,112 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		require.Equal(t, int32(1), producer.numJobsActive.Load())
 	})
 
+	// A job can start again while an earlier attempt of it is still running, such
+	// as when it ignored its timeout and was rescued. The end of the earlier
+	// attempt must not affect how the later one is tracked.
+	t.Run("OverlappingAttempts", func(t *testing.T) {
+		t.Parallel()
+
+		for _, addWorkerSlot := range []bool{false, true} {
+			t.Run(fmt.Sprintf("AddWorkerSlot=%t", addWorkerSlot), func(t *testing.T) {
+				t.Parallel()
+
+				producer, bundle := setup(t)
+				producer.config.MaxWorkers = 2
+
+				type JobArgs struct {
+					testutil.JobArgsReflectKind[JobArgs]
+				}
+
+				var (
+					cancelled    testsignal.TestSignal[error]
+					releaseFirst = make(chan struct{})
+					started      testsignal.TestSignal[*rivertype.JobRow]
+				)
+				cancelled.Init(t)
+				started.Init(t)
+				release := sync.OnceFunc(func() { close(releaseFirst) })
+
+				if addWorkerSlot {
+					producer.config.JobStuckThreshold = time.Millisecond
+					producer.config.JobStuckHandler = func(ctx context.Context, params JobStuckHandlerParams) JobStuckHandlerResult {
+						return JobStuckHandlerResult{AddWorkerSlot: true}
+					}
+				}
+
+				AddWorker(bundle.workers, &overlappingAttemptsWorker[JobArgs]{
+					firstAttemptTimeout: 20 * time.Millisecond,
+					work: func(ctx context.Context, job *Job[JobArgs]) error {
+						started.Signal(job.JobRow)
+						if job.Attempt == 1 {
+							<-releaseFirst
+							return nil
+						}
+
+						<-ctx.Done()
+						cancelled.Signal(context.Cause(ctx))
+						return nil
+					},
+				})
+
+				mustInsert(ctx, t, producer, bundle, &JobArgs{})
+
+				startProducer(t, ctx, ctx, producer)
+				t.Cleanup(release) // before the producer stops, which waits for the worker
+
+				waitForActive := func(expected int32) {
+					t.Helper()
+					require.Eventually(t, func() bool { return producer.numJobsActive.Load() == expected }, 10*time.Second, time.Millisecond)
+				}
+
+				job := started.WaitOrTimeout()
+				if addWorkerSlot {
+					waitForActive(0)
+				}
+
+				_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+					ID:            job.ID,
+					Schema:        producer.config.Schema,
+					State:         rivertype.JobStateAvailable,
+					StateDoUpdate: true,
+				})
+				require.NoError(t, err)
+				producer.TriggerJobFetch()
+
+				require.Equal(t, 2, started.WaitOrTimeout().Attempt)
+
+				release()
+				require.Eventually(t, func() bool { return producer.numJobsRan.Load() == 1 }, 10*time.Second, time.Millisecond)
+				require.Equal(t, int32(1), producer.numJobsActive.Load())
+
+				producer.cancelCh <- job.ID
+				require.ErrorIs(t, cancelled.WaitOrTimeout(), rivertype.ErrJobCancelledRemotely)
+				waitForActive(0)
+			})
+		}
+	})
+
+	t.Run("RemovesFinishedJobWithClearedRow", func(t *testing.T) {
+		t.Parallel()
+
+		producer, bundle := setup(t)
+
+		type JobArgs struct {
+			testutil.JobArgsReflectKind[JobArgs]
+		}
+		AddWorker(bundle.workers, WorkFunc(func(ctx context.Context, job *Job[JobArgs]) error {
+			*job.JobRow = rivertype.JobRow{}
+			return nil
+		}))
+		mustInsert(ctx, t, producer, bundle, &JobArgs{})
+		startProducer(t, ctx, ctx, producer)
+
+		require.Eventually(t, func() bool { return producer.numJobsRan.Load() == 1 }, 10*time.Second, time.Millisecond)
+		producer.activeJobsMu.Lock()
+		defer producer.activeJobsMu.Unlock()
+		require.Empty(t, producer.activeJobs)
+	})
+
 	t.Run("StartStopStress", func(t *testing.T) {
 		t.Parallel()
 
@@ -1340,6 +1534,59 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 		producer.testSignals = producerTestSignals{}    // deinit so channels don't fill
 
 		startstoptest.Stress(ctx, t, producer)
+	})
+
+	t.Run("CancellationBeforeStartDoesNotReachRetriedJob", func(t *testing.T) {
+		t.Parallel()
+
+		producer, bundle := setup(t)
+		producer.config.FetchPollInterval = time.Hour
+
+		type JobArgs struct {
+			testutil.JobArgsReflectKind[JobArgs]
+		}
+		AddWorker(bundle.workers, WorkFunc(func(ctx context.Context, job *Job[JobArgs]) error {
+			return ctx.Err()
+		}))
+		mustInsert(ctx, t, producer, bundle, &JobArgs{})
+
+		jobs, err := bundle.exec.JobGetByKindMany(ctx, &riverdriver.JobGetByKindManyParams{
+			Kind:   []string{(JobArgs{}).Kind()},
+			Schema: producer.config.Schema,
+		})
+		require.NoError(t, err)
+		require.Len(t, jobs, 1)
+
+		// The job was cancelled and then retried before the producer started.
+		// Several make it likely that a fetch could otherwise get ahead of one.
+		for range 10 {
+			producer.cancelCh <- jobs[0].ID
+		}
+
+		startProducer(t, ctx, ctx, producer)
+		update := riversharedtest.WaitOrTimeout(t, bundle.jobUpdates)
+		require.Equal(t, rivertype.JobStateCompleted, update.Job.State)
+	})
+
+	t.Run("TryTriggerQueueControlEvent", func(t *testing.T) {
+		t.Parallel()
+
+		producer, _ := setup(t)
+
+		// Cancellations are sent to where a fetch in progress receives them.
+		require.True(t, producer.tryTriggerQueueControlEvent(&controlEventPayload{Action: controlActionCancel, JobID: 123}))
+		require.Equal(t, int64(123), <-producer.cancelCh)
+		require.Empty(t, producer.queueControlCh)
+
+		for range cap(producer.cancelCh) {
+			producer.cancelCh <- 123
+		}
+		require.False(t, producer.tryTriggerQueueControlEvent(&controlEventPayload{Action: controlActionCancel, JobID: 123}))
+
+		for range cap(producer.queueControlCh) {
+			require.True(t, producer.tryTriggerQueueControlEvent(&controlEventPayload{Action: controlActionPause}))
+		}
+		require.False(t, producer.tryTriggerQueueControlEvent(&controlEventPayload{Action: controlActionPause}))
 	})
 
 	t.Run("QueuePausedBeforeStart", func(t *testing.T) {

@@ -65,7 +65,7 @@ export const JOB_COLUMNS = `
 
 export const QUEUE_COLUMNS = `
   created_at,
-  json(metadata) AS metadata,
+  ${tolerantJsonColumn("metadata")} AS metadata,
   name,
   paused_at,
   updated_at
@@ -139,6 +139,19 @@ function decodeJsonObject(value: unknown, field: string): SqliteJsonObject {
     throw invalidRow(field, "JSON value is not an object");
   }
   return decoded;
+}
+
+/**
+ * Other clients can store any value. Only an object has metadata to offer, and
+ * the queue's other columns, such as whether it's paused, must stay readable.
+ */
+function decodeQueueMetadata(value: unknown): SqliteJsonObject {
+  try {
+    const decoded = decodeJson(value, "metadata");
+    return isJsonObject(decoded) ? decoded : {};
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -237,7 +250,7 @@ export function decodeQueueRow(raw: Record<string, unknown>): SqliteQueueRow {
   try {
     const row: SqliteQueueRow = {
       createdAt: parseSqliteTimestamp(raw.created_at, "created_at"),
-      metadata: decodeJsonObject(raw.metadata, "metadata"),
+      metadata: decodeQueueMetadata(raw.metadata),
       name: requiredString(raw.name, "name"),
       pausedAt: nullableTimestamp(raw.paused_at, "paused_at"),
       updatedAt: parseSqliteTimestamp(raw.updated_at, "updated_at"),

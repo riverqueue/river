@@ -340,27 +340,24 @@ impl Backend for PostgresBackend<'_> {
 
     async fn queue_get(&mut self, name: &str) -> Result<Option<Queue>, Error> {
         let table = self.schema.qualify("river_queue");
-        sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(format!(
+        let row = sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(format!(
             "SELECT {QUEUE_COLUMNS} FROM {table} WHERE name = $1"
         )))
         .bind(name)
         .fetch_optional(&mut *self.connection)
-        .await?
-        .map(QueueRecord::into_queue)
-        .transpose()
+        .await?;
+        Ok(row.map(QueueRecord::into_queue))
     }
 
     async fn queue_list(&mut self, limit: u32) -> Result<Vec<Queue>, Error> {
         let table = self.schema.qualify("river_queue");
-        sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(format!(
+        let rows = sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(format!(
             "SELECT {QUEUE_COLUMNS} FROM {table} ORDER BY name LIMIT $1"
         )))
         .bind(i64::from(limit))
         .fetch_all(&mut *self.connection)
-        .await?
-        .into_iter()
-        .map(QueueRecord::into_queue)
-        .collect()
+        .await?;
+        Ok(rows.into_iter().map(QueueRecord::into_queue).collect())
     }
 
     async fn queue_set_paused(&mut self, name: &str, paused: bool) -> Result<u64, Error> {
@@ -390,11 +387,11 @@ impl Backend for PostgresBackend<'_> {
             "INSERT INTO {table} (name, metadata, updated_at) VALUES ($1, '{{}}'::jsonb, now()) \
              ON CONFLICT (name) DO UPDATE SET updated_at = excluded.updated_at RETURNING {QUEUE_COLUMNS}"
         );
-        sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
+        let row = sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
             .bind(name)
             .fetch_one(&mut *self.connection)
-            .await?
-            .into_queue()
+            .await?;
+        Ok(row.into_queue())
     }
 
     async fn queue_update(
@@ -407,25 +404,24 @@ impl Backend for PostgresBackend<'_> {
             "UPDATE {table} SET metadata = CASE WHEN $2::boolean THEN $3::jsonb ELSE metadata END, \
              updated_at = now() WHERE name = $1 RETURNING {QUEUE_COLUMNS}"
         );
-        sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
+        let row = sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
             .bind(name)
             .bind(metadata.is_some())
             .bind(metadata.map(Json))
             .fetch_optional(&mut *self.connection)
-            .await?
-            .map(QueueRecord::into_queue)
-            .transpose()
+            .await?;
+        Ok(row.map(QueueRecord::into_queue))
     }
 }
 
-/// The columns of a queue row, with its metadata's stored text.
+/// The columns of a queue row, with its metadata's stored text. A queue's other
+/// columns must stay readable when `serde_json` can't represent its metadata.
 const QUEUE_COLUMNS: &str =
-    "created_at, metadata, metadata::text AS metadata_text, name, paused_at, updated_at";
+    "created_at, metadata::text AS metadata_text, name, paused_at, updated_at";
 
 #[derive(FromRow)]
 struct QueueRecord {
     created_at: jiff_sqlx::Timestamp,
-    metadata: Json<Value>,
     metadata_text: String,
     name: String,
     paused_at: Option<jiff_sqlx::Timestamp>,
@@ -433,20 +429,15 @@ struct QueueRecord {
 }
 
 impl QueueRecord {
-    fn into_queue(self) -> Result<Queue, Error> {
-        Ok(Queue {
+    fn into_queue(self) -> Queue {
+        Queue {
             created_at: self.created_at.to_jiff(),
-            metadata: self.metadata.0.as_object().cloned().ok_or_else(|| {
-                Error::invalid_job_context(
-                    "storage parameters",
-                    format!("queue {:?} metadata is not an object", self.name),
-                )
-            })?,
+            metadata: serde_json::from_str(&self.metadata_text).unwrap_or_default(),
             metadata_text: self.metadata_text,
             name: self.name,
             paused_at: self.paused_at.map(jiff_sqlx::Timestamp::to_jiff),
             updated_at: self.updated_at.to_jiff(),
-        })
+        }
     }
 }
 

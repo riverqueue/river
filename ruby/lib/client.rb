@@ -333,11 +333,7 @@ module River
     # Pauses a named queue, or all queues when +name+ is +"*"+.
     def queue_pause(name)
       name = name.to_s
-      queues = @driver.queue_pause(name)
-      @runtime.wake
-      queues.each do |queue|
-        @runtime.publish_queue(EVENT_QUEUE_PAUSED, queue)
-      end
+      publish_queues(EVENT_QUEUE_PAUSED, name, @driver.queue_pause(name))
 
       true
     end
@@ -353,11 +349,7 @@ module River
     # Resumes a named queue, or all queues when +name+ is +"*"+.
     def queue_resume(name)
       name = name.to_s
-      queues = @driver.queue_resume(name)
-      @runtime.wake
-      queues.each do |queue|
-        @runtime.publish_queue(EVENT_QUEUE_RESUMED, queue)
-      end
+      publish_queues(EVENT_QUEUE_RESUMED, name, @driver.queue_resume(name))
 
       true
     end
@@ -534,6 +526,16 @@ module River
       unique_states = validate_unique_states((states && !states.empty?) ? states : DEFAULT_UNIQUE_STATES)
 
       [unique_key_hash, UniqueBitmask.from_states(unique_states)]
+    end
+
+    # Waits for the caller's transaction, if one is open, because it may roll back.
+    private def publish_queues(kind, name, queues)
+      @driver.after_commit do
+        # Producers publish what they read, as another client may have changed a
+        # queue again since.
+        @runtime.refresh_queues(name)
+        queues.each { |queue| @runtime.publish_queue(kind, queue) unless @runtime.producing?(queue.name) }
+      end
     end
 
     private def run_insert_plugins(all_params, &insert_operation)

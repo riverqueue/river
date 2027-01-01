@@ -13,10 +13,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import javax.sql.DataSource;
@@ -177,26 +174,82 @@ class SchedulerTest {
     assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void jobsMadeAvailableEarlyRunOnceDue(boolean peer) throws Exception {
-    var database = databases.open(directory.resolve("river.db"));
-    var client = new Client(database);
+  /** Like Go, jobs made available before they're due are left to polling. */
+  @Test
+  @SuppressWarnings("try") // Resources intentionally scope background activity.
+  void onlyDueJobsNotifyTheirQueue() throws Exception {
+    var client = new Client(databases.open(directory.resolve("river.db")));
     var errors = new LinkedBlockingQueue<Throwable>();
+    var dueClaims = new AtomicInteger();
+    var earlyClaims = new AtomicInteger();
     var worked = new CompletableFuture<Job<String>>();
-    // The leader's own workers must not depend on the notification that it sends to others.
-    var leading =
-        peer
-            ? client
-            : new Client(
-                beforeConnecting(
-                    database,
-                    "notifyDueQueues",
-                    () -> worked.orTimeout(15, TimeUnit.SECONDS).join()));
+    // Separate clients, because a finished job makes its client fetch from all of its queues.
+    try (var dueWorker = notifiedWorker(client, "due", dueClaims, errors, worked);
+        var earlyWorker = notifiedWorker(client, "early", earlyClaims, errors, worked)) {
+      eventually(() -> dueClaims.get() > 0 && earlyClaims.get() > 0);
+      // Let them finish starting, which may fetch again.
+      int claims;
+      do {
+        claims = earlyClaims.get();
+        Thread.sleep(500);
+      } while (earlyClaims.get() != claims);
+
+      var past =
+          InsertOptions.builder().queue("due").scheduledAt(Instant.now().minusSeconds(60)).build();
+      var due = client.insert(TYPE, "due", past).job();
+      assertEquals(Job.State.SCHEDULED, due.state());
+      var soon =
+          InsertOptions.builder().queue("early").scheduledAt(Instant.now().plusSeconds(3)).build();
+      var early = client.insert(TYPE, "early", soon).job();
+      var leader =
+          client.toBuilder()
+              .queue("default", 1)
+              .maintenanceInterval(Duration.ofSeconds(10))
+              .serviceInterval(Duration.ofHours(1)) // Only one run happens during the test.
+              .errorHandler(errors::add)
+              .worker(TYPE, context -> {})
+              .build()
+              .start();
+      try {
+        assertEquals(due.id(), worked.get(5, TimeUnit.SECONDS).id());
+        assertEquals(Job.State.AVAILABLE, client.jobs().get(early.id()).state());
+        Thread.sleep(
+            Math.max(0, Duration.between(Instant.now(), early.scheduledAt()).toMillis()) + 500);
+        assertEquals(claims, earlyClaims.get());
+        assertEquals(Job.State.AVAILABLE, client.jobs().get(early.id()).state());
+      } finally {
+        leader.stop();
+      }
+    }
+    assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
+  }
+
+  /** Starts a client that only fetches from the queue when it's notified. */
+  private static RunHandle notifiedWorker(
+      Client client,
+      String queue,
+      AtomicInteger claims,
+      LinkedBlockingQueue<Throwable> errors,
+      CompletableFuture<Job<String>> worked)
+      throws Exception {
     var listening = new CompletableFuture<Void>();
-    var follower =
-        client.toBuilder()
-            .queue(peer ? "default" : "unused", 1)
+    var run =
+        client
+            .withPilot(
+                new Pilot() {
+                  @Override
+                  public List<Client.Decoded> claim(
+                      Connection connection,
+                      Client.Driver driver,
+                      Claim claim,
+                      Client.Transaction<List<Client.Decoded>> next)
+                      throws Exception {
+                    claims.incrementAndGet();
+                    return next.run(connection);
+                  }
+                })
+            .toBuilder()
+            .queue(queue, 1)
             .leadership(false)
             .pollInterval(Duration.ofHours(1))
             .errorHandler(errors::add)
@@ -209,39 +262,11 @@ class SchedulerTest {
             .start();
     try {
       listening.get(5, TimeUnit.SECONDS);
-      var due = Instant.now().plusSeconds(5);
-      var options = InsertOptions.builder().scheduledAt(due).build();
-      var job = client.insert(TYPE, "early", options).job();
-      assertEquals(Job.State.SCHEDULED, job.state());
-      var scheduled = new CompletableFuture<Void>();
-      var leader =
-          leading.toBuilder()
-              .queue(peer ? "unused" : "default", 1)
-              .pollInterval(Duration.ofHours(1))
-              .pollOnly(!peer) // Its own workers don't need a notification.
-              .maintenanceInterval(Duration.ofSeconds(10))
-              .serviceInterval(Duration.ofHours(1)) // Only one run happens during the test.
-              .errorHandler(errors::add)
-              .observe(
-                  event -> {
-                    if (event.equals("schedule_check")) scheduled.complete(null);
-                  })
-              .worker(TYPE, context -> worked.complete(context.job()))
-              .build()
-              .start();
-      try {
-        scheduled.get(5, TimeUnit.SECONDS);
-        assertEquals(Job.State.AVAILABLE, client.jobs().get(job.id()).state());
-        assertTrue(Instant.now().isBefore(due), "The job must be scheduled before it's due");
-        var attempt = worked.get(10, TimeUnit.SECONDS);
-        assertFalse(attempt.attemptedAt().isBefore(attempt.scheduledAt()));
-      } finally {
-        leader.stop();
-      }
-    } finally {
-      follower.stop();
+    } catch (Exception e) {
+      run.stop();
+      throw e;
     }
-    assertTrue(errors.isEmpty(), () -> "Unexpected worker errors: " + errors);
+    return run;
   }
 
   /** The job is due in two seconds, though the client's clock says that it's overdue or later. */
@@ -258,7 +283,7 @@ class SchedulerTest {
     var workers =
         client.toBuilder()
             .queue("default", 1)
-            .pollInterval(Duration.ofHours(1))
+            .pollInterval(Duration.ofMillis(100))
             .maintenanceInterval(Duration.ofSeconds(10))
             .errorHandler(errors::add)
             .worker(TYPE, context -> worked.complete(context.job()))
@@ -356,70 +381,6 @@ class SchedulerTest {
     var deadline = Instant.now().plusSeconds(5);
     while (!condition.getAsBoolean() && Instant.now().isBefore(deadline)) Thread.sleep(5);
     assertTrue(condition.getAsBoolean());
-  }
-
-  @Test
-  void jobsThatBecomeDueWhileSchedulingAreNotMissed() throws Exception {
-    var due = new AtomicReference<Instant>();
-    var waited = new AtomicBoolean();
-    var database =
-        TestDatabase.observeQueries(
-            databases.open(directory.resolve("river.db")),
-            sql -> {
-              if (due.get() == null
-                  || !(sql.contains("pg_notify") || sql.contains("INTO river_notification")))
-                return;
-              // The notification about the first job is being sent, and the second becomes due.
-              while (!Instant.now().isAfter(due.get())) {
-                waited.set(true);
-                LockSupport.parkNanos(1_000_000);
-              }
-            });
-    var client = new Client(database);
-    var past = InsertOptions.builder().scheduledAt(Instant.now().minusSeconds(60)).build();
-    client.insert(TYPE, "due", past);
-    var fetched = new CompletableFuture<Void>();
-    var worked = new LinkedBlockingQueue<String>();
-    var workers =
-        client
-            .withPilot(
-                new Pilot() {
-                  @Override
-                  public List<Client.Decoded> claim(
-                      Connection connection,
-                      Client.Driver driver,
-                      Claim claim,
-                      Client.Transaction<List<Client.Decoded>> next)
-                      throws Exception {
-                    var jobs = next.run(connection);
-                    fetched.complete(null);
-                    return jobs;
-                  }
-
-                  // Runs before the scheduler.
-                  @Override
-                  public void leadershipStarted() {
-                    fetched.join();
-                    var soon = Instant.now().plusSeconds(2);
-                    var options = InsertOptions.builder().queue("early").scheduledAt(soon).build();
-                    new Client(database).insert(TYPE, "early", options);
-                    due.set(soon);
-                  }
-                })
-            .toBuilder()
-            .queue("early", 1)
-            .pollInterval(Duration.ofHours(1))
-            .pollOnly(true)
-            .serviceInterval(Duration.ofHours(1)) // Only one run happens during the test.
-            .worker(TYPE, context -> worked.add(context.job().args()))
-            .build()
-            .start();
-    try {
-      assertEquals("early", worked.poll(10, TimeUnit.SECONDS));
-      assertTrue(waited.get(), "The job must have become due after it was scheduled");
-    } finally {
-      workers.stop();
-    }
   }
 
   @Test

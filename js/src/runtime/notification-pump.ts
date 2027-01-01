@@ -133,7 +133,12 @@ export class NotificationPump {
     await this.#superviseSubscription(
       "runtime notification stream",
       (signal, streamReady) =>
-        subscribe(["control", "insert", "leadership"], signal, streamReady),
+        subscribe(
+          ["control", "insert", "leadership"],
+          signal,
+          streamReady,
+          this.#context.logger
+        ),
       (notification) => {
         this.#handleNotification(notification);
       },
@@ -162,8 +167,8 @@ export class NotificationPump {
 
   /**
    * Cancel attempts whose cancellation notice was lost while a stream
-   * reconnected. A failed check is logged; the attempt then finishes as if
-   * its notice never arrived, as it would before this recovery.
+   * reconnected. A failed check is logged, and the next regular one comes
+   * soon instead of up to a minute later.
    */
   #recoverMissedCancellations(): void {
     const recovery = this.#runner
@@ -249,7 +254,12 @@ export class NotificationPump {
         if (signal.aborted) return;
         failure = error;
       } finally {
-        this.#listeningSession = null;
+        if (this.#listeningSession !== null) {
+          this.#listeningSession = null;
+          // Queue changes are lost from now on, so poll for them.
+          // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
+          if (!signal.aborted) this.#producer.wakeControl();
+        }
       }
       if (!resubscribes()) throw failure;
       failures += 1;

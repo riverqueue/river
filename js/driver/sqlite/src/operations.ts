@@ -250,11 +250,6 @@ export function claimJobs(
           AND scheduled_at <= datetime('now', 'subsec')
           AND state = 'available'
           ${kindFilter}
-          AND NOT EXISTS (
-            SELECT 1 FROM river_queue
-            WHERE river_queue.name = river_job.queue
-              AND river_queue.paused_at IS NOT NULL
-          )
         ORDER BY priority ASC, scheduled_at ASC, id ASC
         LIMIT ?
       )

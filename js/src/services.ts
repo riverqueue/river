@@ -1318,6 +1318,9 @@ function requireMaintenanceCapabilities(driver: RuntimeDriver): void {
   }
 }
 
+/** How long queues that nothing reports are kept, like in River for Go. */
+export const QUEUE_RETENTION_DEFAULT_MS = 86_400_000;
+
 function normalizeMaintenance(
   options: MaintenanceSettings
 ): NormalizedMaintenanceOptions {
@@ -1390,7 +1393,7 @@ function normalizeMaintenance(
     queueRetentionMs: duration(
       "queueRetentionMs",
       options.queueRetentionMs,
-      86_400_000
+      QUEUE_RETENTION_DEFAULT_MS
     ),
     reindexerIndexNames: Object.freeze(
       [...(options.reindexerIndexNames ?? REINDEXER_INDEX_NAMES_DEFAULT)].map(

@@ -323,6 +323,7 @@ RSpec.shared_examples "notification receiving" do |backend|
       @driver.define_singleton_method(:runtime_notify) { |*_args| }
       worked = Queue.new
       client = receiver_client(fetch_poll_interval: 0.01, poll_only: poll_only) { |job| worked << job.id }
+      client.instance_variable_get(:@runtime).define_singleton_method(:queue_refresh_interval) { 0.1 }
       events = client.subscribe(:queue_paused, :queue_resumed)
       client.start
       other = River::Client.new(@driver)
@@ -342,9 +343,240 @@ RSpec.shared_examples "notification receiving" do |backend|
     end
   end
 
+  [false, true].each do |poll_only|
+    it "fetches without reading the queue again with poll_only=#{poll_only}" do
+      reads = Queue.new
+      @driver.define_singleton_method(:queue_get) do |name|
+        reads << name
+        super(name)
+      end
+      worked = Queue.new
+      client = receiver_client(fetch_poll_interval: 0.01, poll_only: poll_only) { |job| worked << job.id }
+      client.instance_variable_get(:@runtime).define_singleton_method(:queue_refresh_interval) { 60 }
+      client.start
+      Timeout.timeout(3) { sleep(0.005) while reads.empty? }
+      sleep(0.2) # Reads that follow starting to listen.
+      reads.clear
+
+      3.times do
+        row = client.insert(River::JobArgsHash.new(:notification, {}), queue: :notifications).job
+        expect(receive_signal(worked)).to eq(row.id)
+      end
+      expect(reads).to be_empty
+    ensure
+      client&.stop_and_cancel
+    end
+  end
+
+  it "keeps fetching after a transaction that paused its queue rolls back" do
+    worked = Queue.new
+    client = receiver_client { |job| worked << job.id }
+    client.start
+
+    @driver.transaction do
+      client.queue_pause(:notifications)
+      raise @driver.rollback_exception
+    end
+
+    row = client.insert(River::JobArgsHash.new(:notification, {}), queue: :notifications).job
+    expect(receive_signal(worked)).to eq(row.id)
+  ensure
+    client&.stop_and_cancel
+  end
+
+  # Once a producer publishes a pause, it has no fetch in progress.
+  def pause_and_wait(client, events, fetches)
+    client.queue_pause(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_paused)
+    fetches.clear
+  end
+
+  it "ignores a resume in a transaction that rolls back" do
+    fetches = observe_fetches
+    client = receiver_client(fetch_poll_interval: 0.01)
+    events = client.subscribe(:queue_paused, :queue_resumed)
+    client.start
+    receive_signal(fetches)
+    pause_and_wait(client, events, fetches)
+
+    @driver.transaction do
+      client.queue_resume(:notifications)
+      sleep(0.1)
+      raise @driver.rollback_exception
+    end
+
+    sleep(0.1)
+    expect(fetches).to be_empty
+    expect { events.pop(true) }.to raise_error(ThreadError)
+    client.queue_resume(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_resumed)
+    receive_signal(fetches)
+  ensure
+    client&.stop_and_cancel
+    events&.close
+  end
+
+  it "reads a queue's row again if the queue is paused in the meantime" do
+    read = Queue.new
+    release = Queue.new
+    hold = false
+    original = @driver.method(:queue_get)
+    @driver.define_singleton_method(:queue_get) do |name|
+      row = original.call(name)
+      if hold
+        hold = false
+        read << true
+        release.pop
+      end
+      row
+    end
+    client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
+    fetches = observe_fetches
+    client.start
+    receive_signal(fetches)
+    events = client.subscribe(:queue_paused, :queue_resumed)
+
+    hold = true
+    client.instance_variable_get(:@runtime).refresh_queues
+    receive_signal(read)
+    client.queue_pause(:notifications)
+    release << true
+
+    expect(receive_signal(events).kind).to eq(:queue_paused)
+    fetches.clear
+    sleep(0.1)
+    expect(fetches).to be_empty
+    expect { events.pop(true) }.to raise_error(ThreadError)
+  ensure
+    release&.push(true)
+    client&.stop_and_cancel
+    events&.close
+  end
+
+  it "doesn't work a paused queue added in a transaction that rolls back a resume" do
+    client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
+    events = client.subscribe(:queue_paused, :queue_resumed)
+    fetches = observe_fetches
+    client.start
+    pause_and_wait(client, events, fetches)
+    client.queue_remove(:notifications)
+    @driver.transaction do
+      client.queue_resume(:notifications)
+      client.queue_add(:notifications, 1)
+      raise @driver.rollback_exception
+    end
+
+    sleep(0.2)
+    expect(fetches).to be_empty
+    expect { events.pop(true) }.to raise_error(ThreadError)
+    client.queue_resume(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_resumed)
+    receive_signal(fetches)
+  ensure
+    client&.stop_and_cancel
+    events&.close
+  end
+
+  # On SQLite, fetches wait for any transaction that writes.
+  if backend == :postgres
+    it "removes a new queue in the transaction that added it" do
+      client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
+      client.start
+      @driver.transaction do
+        client.queue_add(:added, 1)
+        sleep(0.1)
+        Timeout.timeout(3) { client.queue_remove(:added) }
+      end
+    ensure
+      client&.stop_and_cancel
+    end
+  end
+
+  if backend == :postgres
+    it "removes a queue in a transaction that changed it when its row is due for an update" do
+      client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
+      runtime = client.instance_variable_get(:@runtime)
+      runtime.define_singleton_method(:queue_refresh_interval) { 0.01 }
+      touches = Queue.new
+      touch = @driver.method(:queue_touch)
+      @driver.define_singleton_method(:queue_touch) do |queue|
+        touch.call(queue).tap { |touched| touches << touched }
+      end
+      client.start
+      @driver.transaction do
+        client.queue_pause(:notifications)
+        runtime.instance_variable_get(:@queue_reported_at)["notifications"] -= 600
+        expect(receive_signal(touches)).to be(false)
+        Timeout.timeout(3) { client.queue_remove(:notifications) }
+      end
+    ensure
+      client&.stop_and_cancel
+    end
+  end
+
+  it "follows queue controls during a long cooldown" do
+    client = receiver_client(fetch_cooldown: 3600, fetch_poll_interval: 3600)
+    events = client.subscribe(:queue_paused, :queue_resumed)
+    fetches = observe_fetches
+    client.start
+    receive_signal(fetches)
+    client.instance_variable_get(:@runtime).wake # Its producer now waits for the cooldown.
+    sleep(0.1)
+    other = River::Client.new(@driver)
+    other.queue_pause(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_paused)
+    other.queue_resume(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_resumed)
+    expect(fetches).to be_empty
+  ensure
+    client&.stop_and_cancel
+    events&.close
+  end
+
+  it "keeps to its cooldown after it fails to read queue controls" do
+    client = receiver_client(fetch_cooldown: 3600, fetch_poll_interval: 3600, poll_only: true)
+    runtime = client.instance_variable_get(:@runtime)
+    runtime.define_singleton_method(:queue_refresh_interval) { 0.01 }
+    fetches = observe_fetches
+    client.start
+    receive_signal(fetches)
+    failures = Queue.new
+    @driver.define_singleton_method(:queue_get) do |_name|
+      failures << true
+      raise "failed"
+    end
+    3.times { receive_signal(failures) }
+    expect(fetches).to be_empty
+  ensure
+    client&.stop_and_cancel
+  end
+
+  it "finds lost queue controls in time when fetches are rare" do
+    @driver.define_singleton_method(:runtime_notify) { |*_args| }
+    client = receiver_client(fetch_poll_interval: 3600, poll_only: true)
+    client.instance_variable_get(:@runtime).define_singleton_method(:queue_refresh_interval) { 0.1 }
+    events = client.subscribe(:queue_paused, :queue_resumed)
+    fetches = observe_fetches
+    client.start
+    receive_signal(fetches)
+    other = River::Client.new(@driver)
+
+    other.queue_pause(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_paused)
+    other.queue_resume(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_resumed)
+    receive_signal(fetches)
+    sleep(0.3) # Checks that find no change don't fetch.
+    expect(fetches).to be_empty
+  ensure
+    client&.stop_and_cancel
+    events&.close
+  end
+
   it "keeps its queue's row in use, and adds it again if it was deleted" do
     client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
     runtime = client.instance_variable_get(:@runtime)
+    runtime.define_singleton_method(:queue_refresh_interval) { 0.01 }
     events = client.subscribe(:queue_paused, :queue_resumed)
     client.start
     client.queue_pause(:notifications)
@@ -364,27 +596,6 @@ RSpec.shared_examples "notification receiving" do |backend|
     Timeout.timeout(3) { sleep(0.005) until @driver.queue_get("notifications").updated_at > old + 60 }
   ensure
     client&.stop_and_cancel
-  end
-
-  if backend == :postgres
-    it "removes a queue in a transaction that changed it when its row is due for an update" do
-      client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
-      runtime = client.instance_variable_get(:@runtime)
-      touches = Queue.new
-      touch = @driver.method(:queue_touch)
-      @driver.define_singleton_method(:queue_touch) do |queue|
-        touch.call(queue).tap { |touched| touches << touched }
-      end
-      client.start
-      @driver.transaction do
-        client.queue_pause(:notifications)
-        runtime.instance_variable_get(:@queue_reported_at)["notifications"] -= 600
-        expect(receive_signal(touches)).to be(false)
-        Timeout.timeout(3) { client.queue_remove(:notifications) }
-      end
-    ensure
-      client&.stop_and_cancel
-    end
   end
 
   it "observes remote queue pause and wildcard resume without waiting for a poll" do

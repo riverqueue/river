@@ -2244,33 +2244,6 @@ describe("PgDriver integration", () => {
     );
   });
 
-  it("does not claim work from a persisted paused queue", async () => {
-    const queue = `${filePrefix}_paused_claim`;
-    await driver.queueUpsert({ name: queue });
-    await driver.queuePause(queue);
-    const inserted = await driver.jobInsert(
-      insertParams(`${filePrefix}_paused_claim`, { queue })
-    );
-
-    await expect(
-      driver.jobClaim({
-        attemptedBy: `${filePrefix}_paused_worker`,
-        kinds: [`${filePrefix}_paused_claim`],
-        queues: [{ limit: 1, name: queue }],
-      })
-    ).resolves.toEqual({ jobs: [] });
-
-    await driver.queueResume(queue);
-    const claimed = (
-      await driver.jobClaim({
-        attemptedBy: `${filePrefix}_paused_worker`,
-        kinds: [`${filePrefix}_paused_claim`],
-        queues: [{ limit: 1, name: queue }],
-      })
-    ).jobs;
-    expect(claimed.map(({ id }) => id)).toEqual([inserted.job.id]);
-  });
-
   it("cancels a blocked completion server-side when cancellation fires", async () => {
     const kind = `${filePrefix}_cancel_blocked_completion`;
     const attemptedBy = `${filePrefix}_cancel_blocked_worker`;
@@ -4446,6 +4419,35 @@ describe("PgDriver clients with leader election disabled", () => {
       await run.stop();
     }
     await expect(driver.leaderGet()).resolves.toBeNull();
+  });
+
+  it("works a paused queue's jobs only after it resumes", async () => {
+    const definition = defineJob({ kind: `${filePrefix}_paused` });
+    const client = new Client(driver, {
+      leaderElectionDisabled: true,
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 1,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      workers: new Workers().add(definition, () => undefined),
+    });
+    await driver.queueUpsert({ name: "default" });
+    await client.queues.pause("default");
+    const { job } = await client.insert(definition, {});
+    const run = await client.start();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect((await client.jobs.get(job.id))?.state).toBe("available");
+      await client.queues.resume("default");
+      await expect
+        .poll(async () => (await client.jobs.get(job.id))?.state)
+        .toBe("completed");
+    } finally {
+      await run.stop();
+    }
   });
 
   it("stays ineligible to lead after the leader stops", async () => {

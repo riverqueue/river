@@ -670,13 +670,15 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
   runtimeNotificationSubscribe(
     topics: readonly RuntimeNotification["topic"][],
     signal: AbortSignal,
-    ready: () => void
+    ready: () => void,
+    log?: RuntimeLog
   ): AsyncGenerator<RuntimeNotification> {
     return notifySql.runtimeNotificationSubscribe(
       this.#db,
       topics,
       signal,
-      ready
+      ready,
+      log
     );
   }
 

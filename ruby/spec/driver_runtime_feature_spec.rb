@@ -170,7 +170,7 @@ RSpec.describe "River shared driver runtime edge cases", database: :sqlite do
     metadata = {"ready" => true}
     time = Time.utc(2026, 1, 2, 3, 4, 5)
 
-    expect(postgres_driver.send(:runtime_parse_json, metadata)).to eq(metadata)
+    expect(postgres_driver.send(:runtime_queue_metadata, metadata)).to eq(metadata)
     expect(postgres_driver.send(:runtime_parse_time, time)).to eq(time)
   end
 

@@ -513,6 +513,7 @@ module River
     SAVE_TRIES: Integer
     CANCELLATION_POLL_INTERVAL: Integer
     CANCELLATION_POLL_INTERVAL_LISTENING: Integer
+    END_HOOK_MIN_TIMEOUT: Float
     QUEUE_REPORT_INTERVAL: Integer
 
     @cancellation_check_missed_jobs: bool
@@ -522,6 +523,7 @@ module River
     @driver: _Driver
     @fetching_queues: Hash[String, Array[Integer]]
     @last_listening_session: Integer
+    @latest_attempts: Hash[Integer, untyped]
     @listening_session: Integer?
     @maintenance: Maintenance
     @mutex: Mutex
@@ -533,9 +535,10 @@ module River
     @queue_configs: Hash[String, QueueConfig]
     @queue_generations: Hash[String, Integer]
     @queue_paused: Hash[String, bool]
+    @queue_refreshed_at: Hash[String, Float]
     @queue_reported_at: Hash[String, Float]
     @removed_queues: Hash[String, bool]
-    @running: Hash[Integer, untyped]
+    @running: Hash[Thread, untyped]
     @started: bool
     @stop_requested: bool
     @stopped: bool
@@ -548,9 +551,11 @@ module River
     def healthy?: () -> bool
     def interrupt_workers: () -> untyped
     def perform_job: (Integer, ?allow_scheduled: bool) -> untyped
-    def publish_queue: (Symbol, Queue) -> untyped
+    def producing?: (String) -> bool
+    def publish_queue: (Symbol, Queue) -> bool
     def queue_add: (String, QueueConfig | Integer) -> QueueConfig
     def queue_remove: (String) -> bool
+    def refresh_queues: (?String) -> untyped
     def start: () -> self
     def started?: () -> bool
     def stop: (?cancel: bool, ?wait: bool) -> self
@@ -560,13 +565,14 @@ module River
 
     private
 
-    def begin_work: (Integer) -> untyped
     def cancellation_loop: () -> untyped
     def build_job: (JobRow) -> [Job, StandardError?]
+    def cancel_attempt: (Hash[Symbol, untyped]) -> void
     def cancellation_time?: (untyped) -> bool
     def cancellation_poll_interval: (listening: bool) -> (Float | Integer)
     def check_remote_cancellations: () -> untyped
     def drained?: () -> bool
+    def begin_work: () -> untyped
     def error_handler_cancel?: (Exception, Job) -> bool
     def execute: (JobRow) -> untyped
     def finish_failed: (JobRow, Job, Exception, JobTiming, ?cancelled: bool, ?worker: untyped) -> untyped
@@ -575,7 +581,7 @@ module River
     def finish_snoozed: (JobRow, Job, JobSnoozeError, JobTiming) -> untyped
     def finish_successful: (JobRow, Job, JobTiming) -> [untyped, untyped]
     def finish_transactional_completion: (JobRow, Job, JobTiming) -> bool
-    def finish_work: (Integer) -> untyped
+    def finish_work: () -> untyped
     def invoke_plugins: (Symbol, *untyped) -> Array[untyped]
     def invoke_worker: (untyped, Job) -> untyped
     def launch: (JobRow, ?Integer?) -> untyped
@@ -586,12 +592,15 @@ module River
     def next_snooze_count: (untyped) -> Integer
     def notification_loop: (untyped) -> untyped
     def retry_allowed?: (untyped, Job, Exception) -> untyped
-    def perform_work: (untyped, Job) -> untyped
+    def perform_work: (untyped, Job, Float?) -> untyped
     def periodic_jobs_changed: () -> untyped
     def producer_loop: (String, QueueConfig) -> untyped
     def publish: (Symbol, JobRow, JobTiming) -> untyped
+    def queue_refresh_at: (String) -> Float
+    def queue_refresh_interval: () -> Integer
     def queue_stopping?: (String) -> bool
     def receive_notification: (untyped, untyped) -> untyped
+    def refresh_queue: (String) -> bool
     def remove_subscription: (Subscription) -> Subscription?
     def resolve_worker: (String) -> untyped
     def running_count: (String) -> Integer
@@ -603,6 +612,7 @@ module River
     def start_notifications: () -> untyped
     def start_producer: (String, QueueConfig) -> untyped
     def stuck_job_outcome: (JobRow, AttemptError, Time) -> [String, Time?]?
+    def track_attempt: (Thread, JobRow, ?cancelled: bool) -> Hash[Symbol, untyped]
     def valid_text: (untyped) -> String
     def wait: (Float | Integer) -> untyped
     def wait_for_queue: (String, Float | Integer, Integer) -> untyped

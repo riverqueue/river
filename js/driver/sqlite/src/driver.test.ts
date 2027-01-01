@@ -504,6 +504,22 @@ describe("SqliteDriver", () => {
     const touched = await driver.queueUpdate("beta", {});
     expect(touched?.metadata).toEqual({ a: 1, nested: { enabled: true } });
     expect(await driver.queueUpdate("missing", {})).toBeNull();
+    // Go accepts any text as a queue's metadata.
+    for (const metadata of [
+      "[]",
+      "1",
+      "null",
+      '"text"',
+      "{",
+      '{"a":"\\ud800"}',
+    ]) {
+      database
+        .prepare("UPDATE river_queue SET metadata = ? WHERE name = 'beta'")
+        .run(metadata);
+      const queue = await driver.queueGet("beta");
+      expect(queue?.metadata).toEqual({});
+      expect(queue?.pausedAt).not.toBeNull();
+    }
 
     expect(notificationRows(database).map(({ payload }) => payload)).toEqual([
       '{"action":"pause","queue":"*"}',
@@ -1069,7 +1085,7 @@ describe("SqliteDriver", () => {
     ).toEqual({ count: 7 });
   });
 
-  test("claims due jobs atomically in priority order and honors queue pause", async () => {
+  test("claims due jobs atomically in priority order", async () => {
     const { database, driver } = await setup();
     const now = Temporal.Now.instant().subtract({ seconds: 1 });
     const low = (
@@ -1143,24 +1159,6 @@ describe("SqliteDriver", () => {
       })
     ).toEqual({ jobs: [] });
 
-    await driver.queueUpsert("paused", { now });
-    await driver.queuePause("paused");
-    const paused = (
-      await driver.jobInsert({
-        args: {},
-        kind: "paused_claim",
-        queue: "paused",
-        scheduledAt: now,
-      })
-    ).job;
-    expect(
-      await driver.jobClaim({
-        attemptedBy: "worker",
-        kinds: [],
-        queues: [{ limit: 1, name: "paused" }],
-      })
-    ).toEqual({ jobs: [] });
-    expect((await driver.jobGet(paused.id))?.state).toBe("available");
     expect(
       resultRow(
         database,

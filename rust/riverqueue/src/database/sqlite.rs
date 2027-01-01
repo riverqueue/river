@@ -121,7 +121,7 @@ macro_rules! metadata_merged {
 
 const QUEUE_COLUMNS: &str = r#"
     created_at,
-    json(metadata) AS metadata,
+    CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata) THEN metadata ELSE json(metadata) END AS metadata,
     name,
     paused_at,
     updated_at
@@ -428,19 +428,17 @@ impl<'row> FromRow<'row, SqliteRow> for QueueRecord {
 }
 
 impl QueueRecord {
-    fn into_queue(self) -> Result<Queue, BackendError> {
-        let metadata: Value = serde_json::from_str(&self.metadata)?;
-        let metadata = metadata.as_object().cloned().ok_or_else(|| {
-            BackendError::InvalidRow(format!("queue {:?} metadata is not an object", self.name))
-        })?;
-        Ok(Queue {
+    fn into_queue(self) -> Queue {
+        Queue {
             created_at: self.created_at,
-            metadata,
+            // A queue's other columns must stay readable when `serde_json`
+            // can't represent its metadata.
+            metadata: serde_json::from_str(&self.metadata).unwrap_or_default(),
             metadata_text: self.metadata,
             name: self.name,
             paused_at: self.paused_at,
             updated_at: self.updated_at,
-        })
+        }
     }
 }
 
@@ -775,13 +773,7 @@ pub(crate) async fn claim(
     push_now(&mut query, now.as_deref());
     query.push(
         r#"
-              AND state = 'available'
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM river_queue
-                  WHERE river_queue.name = river_job.queue
-                    AND river_queue.paused_at IS NOT NULL
-              )"#,
+              AND state = 'available'"#,
     );
     if let Some(kinds) = params.kinds {
         query.push(" AND kind IN (SELECT value FROM json_each(");
@@ -1378,15 +1370,15 @@ pub(crate) async fn queue_upsert(
         RETURNING {QUEUE_COLUMNS}
         "#
     );
-    sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
+    let record = sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
         .bind(sqlite_time_optional(now))
         .bind(metadata)
         .bind(name)
         .bind(sqlite_time_optional(paused_at))
         .bind(sqlite_time_optional(now))
         .fetch_one(&mut *connection)
-        .await?
-        .into_queue()
+        .await?;
+    Ok(record.into_queue())
 }
 
 pub(crate) async fn queue_get(
@@ -1394,12 +1386,11 @@ pub(crate) async fn queue_get(
     name: &str,
 ) -> Result<Option<Queue>, BackendError> {
     let sql = format!("SELECT {QUEUE_COLUMNS} FROM river_queue WHERE name = ?");
-    sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
+    let record = sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
         .bind(name)
         .fetch_optional(&mut *connection)
-        .await?
-        .map(QueueRecord::into_queue)
-        .transpose()
+        .await?;
+    Ok(record.map(QueueRecord::into_queue))
 }
 
 pub(crate) async fn queue_list(
@@ -1414,7 +1405,7 @@ pub(crate) async fn queue_list(
         .bind(limit)
         .fetch_all(&mut *connection)
         .await?;
-    records.into_iter().map(QueueRecord::into_queue).collect()
+    Ok(records.into_iter().map(QueueRecord::into_queue).collect())
 }
 
 pub(crate) async fn queue_pause(
@@ -1467,7 +1458,7 @@ async fn queue_set_paused(
         .bind(name)
         .fetch_all(&mut *connection)
         .await?;
-    records.into_iter().map(QueueRecord::into_queue).collect()
+    Ok(records.into_iter().map(QueueRecord::into_queue).collect())
 }
 
 pub(crate) async fn queue_update(
@@ -1487,15 +1478,14 @@ pub(crate) async fn queue_update(
         RETURNING {QUEUE_COLUMNS}
         "#
     );
-    sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
+    let record = sqlx::query_as::<_, QueueRecord>(AssertSqlSafe(sql))
         .bind(metadata.is_some())
         .bind(metadata)
         .bind(sqlite_time_optional(now))
         .bind(name)
         .fetch_optional(&mut *connection)
-        .await?
-        .map(QueueRecord::into_queue)
-        .transpose()
+        .await?;
+    Ok(record.map(QueueRecord::into_queue))
 }
 
 pub(crate) async fn queue_delete_expired(
@@ -2240,12 +2230,6 @@ mod tests {
         assert_eq!(created_at, "2026-01-02 03:04:05.124");
         assert_eq!(scheduled_at, "2026-01-02 03:04:05.124");
 
-        queue_upsert(&mut connection, "default", &Map::new(), None, Some(now))
-            .await
-            .unwrap();
-        queue_pause(&mut connection, "default", Some(now))
-            .await
-            .unwrap();
         let claim_params = ClaimJobs {
             client_id: "client-1",
             kinds: None,
@@ -2254,16 +2238,6 @@ mod tests {
             now: Some(now),
             queue: "default",
         };
-        assert!(
-            claim(&mut connection, &claim_params)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        queue_resume(&mut connection, "default", Some(now))
-            .await
-            .unwrap();
         let claimed = claim(&mut connection, &claim_params)
             .await
             .unwrap()

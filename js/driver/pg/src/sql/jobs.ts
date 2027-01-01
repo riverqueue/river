@@ -326,11 +326,6 @@ export async function jobClaim(
             AND river_job.queue = queue_limits.name
             AND river_job.scheduled_at <= now()
             AND ($3::text[] IS NULL OR river_job.kind = ANY($3::text[]))
-            AND NOT EXISTS (
-              SELECT 1 FROM ${db.table("river_queue")} AS river_queue
-              WHERE river_queue.name = river_job.queue
-                AND river_queue.paused_at IS NOT NULL
-            )
           ORDER BY river_job.priority, river_job.scheduled_at, river_job.id
           LIMIT queue_limits.max
           FOR UPDATE SKIP LOCKED

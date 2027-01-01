@@ -1,8 +1,8 @@
 /** Raw node-postgres row shapes and their exact River decoders. */
 import type { Buffer } from "node:buffer";
 import type { QueryResult, QueryResultRow } from "pg";
-import type { JobRow, JsonValue } from "riverqueue";
-import { toJsonObject, toJsonValue } from "riverqueue";
+import type { JobRow, JsonObject, JsonValue } from "riverqueue";
+import { isExactJsonNumber, toJsonObject, toJsonValue } from "riverqueue";
 import {
   decodeAttemptError,
   decodeJobState,
@@ -154,10 +154,23 @@ export function toJobRowPartial(row: PgJobRow): {
   };
 }
 
+/** Other clients can store any JSON value. Only an object has metadata to offer. */
+function queueMetadata(value: unknown): JsonObject {
+  if (
+    value === null ||
+    Array.isArray(value) ||
+    typeof value !== "object" ||
+    isExactJsonNumber(value)
+  ) {
+    return {};
+  }
+  return toJsonObject(value);
+}
+
 export function toQueueRow(row: PgQueueDatabaseRow): PgQueueRow {
   const queue: PgQueueRow = {
     createdAt: row.created_at,
-    metadata: toJsonObject(row.metadata),
+    metadata: queueMetadata(row.metadata),
     name: row.name,
     pausedAt: row.paused_at,
     updatedAt: row.updated_at,

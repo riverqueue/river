@@ -1574,6 +1574,9 @@ RSpec.shared_examples "driver queue and leadership state" do
   let(:now) { Time.utc(2026, 1, 2, 3, 4, 5) }
 
   describe "queue events" do
+    # Events wait for a commit, and the transaction around each example rolls back.
+    before { driver.define_singleton_method(:after_commit) { |&block| block.call } }
+
     it "publishes every affected queue beyond the default list limit" do
       client = River::Client.new(driver)
       names = Array.new(105) { |index| "queue_#{index}" }
@@ -1655,6 +1658,20 @@ RSpec.shared_examples "driver queue and leadership state" do
         expect(driver.queue_get("work")).to eq(original)
       end
     end
+  end
+
+  it "reads queue metadata that isn't an object as empty" do
+    driver.queue_upsert("other", metadata: {"key" => 1})
+    expect(driver.queue_get("other").metadata).to eq("key" => 1)
+    ["5", '"text"', "[1]", "null"].each do |value|
+      metadata = driver.send(:runtime_postgres?) ? "'#{value}'::jsonb" : "jsonb('#{value}')"
+      driver.send(:runtime_execute, "UPDATE river_queue SET metadata = #{metadata} WHERE name = 'other'")
+      expect(driver.queue_get("other").metadata).to eq({})
+    end
+    next if driver.send(:runtime_postgres?)
+
+    driver.send(:runtime_execute, "UPDATE river_queue SET metadata = '{' WHERE name = 'other'")
+    expect(driver.queue_get("other").metadata).to eq({})
   end
 
   it "rolls back queue and leadership changes when notification delivery fails" do

@@ -41,13 +41,6 @@
 - Explicit retries that update a job send a standard insert notification in the
   same transaction, so workers wake after commit. Go currently leaves discovery
   of explicitly retried jobs to polling.
-- Short rescued retries become `available` with their retry timestamp and notify
-  the queue once due. This avoids waiting for Java's combined maintenance cadence
-  when `serviceInterval` is long; Go rescues into `retryable` for its scheduler.
-- Like Go, the scheduler makes jobs available a few seconds before they're due. Java
-  also wakes and notifies their queues once they are due, because its workers can be
-  configured to poll rarely. If that leader stops first, they're left to polling. Go
-  leaves them to polling unless they're due within milliseconds.
 - Java's `serviceInterval` controls elections, maintenance, and queue heartbeats.
   It must be shorter than the one-day queue retention period; Go reports queue
   heartbeats separately, every ten minutes by default.
@@ -62,8 +55,6 @@
   being on the same `attempt` and `attempted_at`. Go compares only the attempt,
   so a rescued attempt can still save its progress until the job is claimed
   again.
-- Java checks that a queue isn't paused in the same statement that claims its
-  jobs. Go relies on its producers learning about the pause.
 - SQLite follows Go's JSONB storage and millisecond timestamp representation;
   Postgres uses microsecond timestamps. These are shared storage contracts,
   not configurable Java serialization choices.

@@ -93,14 +93,14 @@ fn workers() -> Workers {
 }
 
 /// A migrated schema owned by one test.
-struct TestDatabase {
-    pool: PgPool,
-    schema: SchemaName,
+pub(crate) struct TestDatabase {
+    pub(crate) pool: PgPool,
+    pub(crate) schema: SchemaName,
     name: String,
 }
 
 impl TestDatabase {
-    async fn new(prefix: &str) -> Self {
+    pub(crate) async fn new(prefix: &str) -> Self {
         static NONCE: AtomicUsize = AtomicUsize::new(0);
         let url = std::env::var("RIVER_RUST_DATABASE_URL")
             .expect("RIVER_RUST_DATABASE_URL must point at a disposable test database");
@@ -195,7 +195,7 @@ impl TestDatabase {
         .to_jiff()
     }
 
-    async fn cleanup(self) {
+    pub(crate) async fn cleanup(self) {
         sqlx::raw_sql(AssertSqlSafe(format!(
             "DROP SCHEMA \"{}\" CASCADE",
             self.name

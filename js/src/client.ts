@@ -122,6 +122,8 @@ import {
 import {
   DEFAULT_FETCH_COOLDOWN_MS,
   makeClientId,
+  producerReportIntervalMs,
+  queueHeartbeatIntervalMs,
   resolveQueues,
   type PilotQueueParser,
 } from "./runtime/settings.js";
@@ -784,12 +786,7 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
       driverOptions(options.tx)
     );
     if (queue !== null && options.tx === undefined) {
-      this.#runtime?.applyCommittedQueueControl(queue);
-      await this.#emit({
-        at: Temporal.Now.instant(),
-        kind: "queue_paused",
-        queue,
-      });
+      await this.#runtime?.applyCommittedQueueControl(queue);
     }
     // "*" returns no row, so have this client's queues reread their pause
     // state now instead of at the next control poll.
@@ -809,12 +806,7 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
       driverOptions(options.tx)
     );
     if (queue !== null && options.tx === undefined) {
-      this.#runtime?.applyCommittedQueueControl(queue);
-      await this.#emit({
-        at: Temporal.Now.instant(),
-        kind: "queue_resumed",
-        queue,
-      });
+      await this.#runtime?.applyCommittedQueueControl(queue);
     }
     // "*" returns no row, so have this client's queues reread their pause
     // state now instead of at the next control poll.
@@ -1131,7 +1123,7 @@ export class RiverClient<Transaction = unknown> implements Client<Transaction> {
         this.#notifyCommitted(results);
       },
       producerReportInterval: millisecondsToDuration(
-        this.#runtimeOptions.queueHeartbeatIntervalMs ?? 30_000
+        producerReportIntervalMs(queueHeartbeatIntervalMs(this.#runtimeOptions))
       ),
       workerKinds: Object.freeze([
         ...(this.#runtimeOptions.workers?.kinds() ?? []),

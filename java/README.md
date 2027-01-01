@@ -372,6 +372,9 @@ handlers do. A negative duration disables the timeout. The callback also runs wh
 the leader considers abandoned jobs for rescue, so keep it thread-safe and free of
 side effects. Rescue respects longer worker deadlines and disabled timeouts.
 
+The timeout covers the handler and work-end hooks. It doesn't limit middleware or
+work-begin hooks.
+
 ### Getting the client within workers
 
 [`context.client()`](https://riverqueue.com/docs/context-client) gives a handler
@@ -961,9 +964,11 @@ Leadership leases last `serviceInterval` plus ten seconds, keeping the same
 renewal margin even when the interval is increased.
 `serviceInterval` also controls maintenance and queue heartbeats. It must be
 positive and shorter than one day, the retention period for inactive queues.
-Short retries and snoozes, including rescued retries, use timed fetch wake-ups
-when they are due before the next maintenance interval. Rescued jobs also notify
-their queue's peers when due.
+Scheduled, snoozed, and retried jobs start on their queue's first fetch after
+they're due, so a long `pollInterval` can delay them. The leader's maintenance
+has to make them available first, unless a worker snoozed or retried them for
+no longer than `maintenanceInterval` or `serviceInterval`. A long
+`serviceInterval` can therefore delay the others too, including rescued jobs.
 
 ## Development
 

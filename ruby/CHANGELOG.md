@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ⚠️ **Breaking:** `job.args` is now `nil` instead of `{}` for a job whose stored arguments are `null`. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 
   A worker couldn't tell `null` from an empty object, although any River client can store either. If a job's arguments can be `null`, check for `nil` before reading from `job.args`: `job.args["id"]` used to return `nil` for these jobs, and now raises `NoMethodError`. Jobs with any other arguments need no changes.
+- Fetching jobs no longer reads the queue from the database first to check whether it's paused. Like River for Go, producers remember it, and learn of a pause or resume from its notification, or by checking every two seconds without notifications. A queue that's paused may therefore still start a few jobs at first. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 
 ### Fixed
 
@@ -42,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed cancelling, deleting, or retrying a job while another transaction changes it. A cancellation could be lost when the job was being retried, a retry could do nothing when the job was just finishing, and `job_delete` could return a job that had just finished as if it had been deleted. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Scheduled and retried jobs are now available when they're due, rather than up to five seconds later, and many of them being due at once no longer makes more available only at a rate of about 200 a second. As with River for Go, clients aren't notified of a job that was made available ahead of time, so it starts once its queue looks for jobs again and has room for it. [PR #1660](https://github.com/riverqueue/river/pull/1660).
 - Clients now notice within about 15 seconds when the Postgres connection that receives notifications was lost silently, and reconnect. [PR #1653](https://github.com/riverqueue/river/pull/1653).
+- A job's timeout now also limits `work_end` hooks, which could keep it running without end. [PR #1665](https://github.com/riverqueue/river/pull/1665).
+- Fixed a cancelled job's worker being interrupted again with every check for cancellations, so that one that rescued `JobCancelError` to clean up might never finish doing so. It's now interrupted once. [PR #1665](https://github.com/riverqueue/river/pull/1665).
+- Pausing or resuming a queue in a transaction now takes effect and publishes its event on the client only once the transaction commits. [PR #1665](https://github.com/riverqueue/river/pull/1665).
+- Fixed the client losing track of a job that's retried or rescued and starts again while an earlier attempt of it is still running. The queue could run more than `max_workers` jobs at once, `stop` might not wait for or interrupt every attempt, and cancelling the job might not reach the running one. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The job could then resume from the wrong step or cursor. `resumable_checkpoint` now raises `River::Error` when a later attempt has started. Until then, an attempt whose job was rescued can keep saving its progress, where previously only its first checkpoint worked.

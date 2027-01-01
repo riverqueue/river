@@ -145,12 +145,13 @@ fn report_ready(ready: &ReadySlot) {
     }
 }
 
-/// Wakes every producer to fetch and refresh its queue state. Used after a
-/// listener reconnects, when notifications may have been missed.
-#[cfg(feature = "postgres")]
+/// Wakes every producer to refresh its queue state and fetch. Used each time a
+/// listener starts to listen, including the first, because a producer may have
+/// loaded its queue before then and missed notifications since. The refresh is
+/// first, so that nothing is fetched from a queue that was paused meanwhile.
 fn wake_all_producers(queue_notifications: &broadcast::Sender<RuntimeNotification>) {
-    let _ = queue_notifications.send(RuntimeNotification::Insert("*".to_owned()));
     let _ = queue_notifications.send(RuntimeNotification::QueueControl("*".to_owned()));
+    let _ = queue_notifications.send(RuntimeNotification::Insert("*".to_owned()));
 }
 
 /// Routes one River notification to local producers and services.
@@ -231,7 +232,6 @@ pub(super) async fn run_notifications(
     ready: ReadySlot,
 ) -> Result<(), Error> {
     let mut attempt = 0;
-    let mut missed_notifications = false;
     let mut schema = None;
     loop {
         let result = tokio::select! {
@@ -244,13 +244,11 @@ pub(super) async fn run_notifications(
                 &ready,
                 &mut schema,
                 &mut attempt,
-                missed_notifications,
             ) => result,
         };
         let Err(listener_error) = result else {
             return Ok(());
         };
-        missed_notifications = true;
         attempt += 1;
         let sleep = exponential_backoff(attempt);
         error!(
@@ -297,10 +295,6 @@ async fn idles_without_listen_notify(
 /// Connects, subscribes, and dispatches notifications until the connection
 /// fails. Returns `Ok` only when cancelled.
 #[cfg(feature = "postgres")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the reconnect loop threads its listener state through each attempt"
-)]
 async fn listen_until_error(
     inner: &ClientInner,
     pool: &sqlx::PgPool,
@@ -309,7 +303,6 @@ async fn listen_until_error(
     ready: &ReadySlot,
     schema: &mut Option<String>,
     attempt: &mut u32,
-    missed_notifications: bool,
 ) -> Result<(), Error> {
     if idles_without_listen_notify(inner, pool, cancel, ready).await? {
         return Ok(());
@@ -373,9 +366,7 @@ async fn listen_until_error(
     let mut listening = Some(inner.listening.begin());
     *attempt = 0;
     report_ready(ready);
-    if missed_notifications {
-        wake_all_producers(queue_notifications);
-    }
+    wake_all_producers(queue_notifications);
 
     loop {
         let received = tokio::select! {
@@ -475,7 +466,10 @@ pub(super) async fn run_sqlite_notifications(
                     .await
                     .map_err(sqlite_backend_error)?;
             }
-            listening.get_or_insert_with(|| inner.listening.begin());
+            if listening.is_none() {
+                listening = Some(inner.listening.begin());
+                wake_all_producers(&queue_notifications);
+            }
             report_ready(&ready);
             while let Some(notification) = listener
                 .next(&mut connection)

@@ -59,7 +59,7 @@ RSpec.describe River::ClientRuntime do
   def execute(runtime, value)
     runtime.instance_variable_set(
       :@running,
-      value.id => {queue: value.queue, thread: Thread.current, working: false}
+      Thread.current => {queue: value.queue, thread: Thread.current, working: false}
     )
     runtime.send(:execute, value)
   end
@@ -419,6 +419,7 @@ RSpec.describe River::ClientRuntime do
   it "can poll a queue before its persisted queue row is visible" do
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_queue| nil }
+    driver.define_singleton_method(:queue_upsert) { |_queue| nil }
     fetched = false
     driver.define_singleton_method(:job_get_available) do |**|
       fetched = true
@@ -457,6 +458,7 @@ RSpec.describe River::ClientRuntime do
     job = row
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_| nil }
+    driver.define_singleton_method(:queue_upsert) { |_| nil }
     driver.define_singleton_method(:job_get_available) do |max:, **|
       limits << max
       fetched_at << now
@@ -497,6 +499,7 @@ RSpec.describe River::ClientRuntime do
       end
       nil
     end
+    driver.define_singleton_method(:queue_upsert) { |_| nil }
     driver.define_singleton_method(:job_get_available) do |**|
       fetched_at << now
       [job]
@@ -506,6 +509,7 @@ RSpec.describe River::ClientRuntime do
     value.define_singleton_method(:launch) do |launched, _session|
       if fetched_at.length == 1
         @running[launched.id] = {queue: "branch"}
+        refresh_queues("branch") # As a pause's notification does.
       else
         @stop_requested = true
       end
@@ -522,6 +526,7 @@ RSpec.describe River::ClientRuntime do
     job = row
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_| nil }
+    driver.define_singleton_method(:queue_upsert) { |_| nil }
     driver.define_singleton_method(:job_get_available) do |**|
       fetched_at << now
       [job]
@@ -541,6 +546,7 @@ RSpec.describe River::ClientRuntime do
     job = row
     driver = Object.new
     driver.define_singleton_method(:queue_get) { |_| nil }
+    driver.define_singleton_method(:queue_upsert) { |_| nil }
     driver.define_singleton_method(:job_get_available) { |**|
       fetched += 1
       [job]
@@ -549,7 +555,7 @@ RSpec.describe River::ClientRuntime do
     waited = 0
     value.define_singleton_method(:monotonic_now) { 100.0 }
     value.define_singleton_method(:launch) do |job, _session|
-      @running[job.id] = {queue: "branch", thread: Thread.current, working: true}
+      track_attempt(Thread.current, job)[:working] = true
     end
     value.define_singleton_method(:wait) { |_| @stop_requested = true }
     value.define_singleton_method(:wait_for_running_jobs) do |_, _|
@@ -600,6 +606,7 @@ RSpec.describe River::ClientRuntime do
     value.define_singleton_method(:wait) do |duration|
       @stop_requested = true if paused_at
       paused_at = Time.now.utc
+      refresh_queues("branch") # As a pause's notification does.
       now += duration
     end
 
@@ -732,7 +739,7 @@ RSpec.describe River::ClientRuntime do
     driver.define_singleton_method(:job_set_state_if_running) { |**params| updates << params && nil }
     value = runtime(driver: driver)
     invalid = row(metadata: nil)
-    value.instance_variable_get(:@running)[invalid.id] = {queue: invalid.queue, thread: Thread.current, working: false}
+    value.send(:track_attempt, Thread.current, invalid)
 
     expect(execute(value, invalid)).to match([:discarded, be_a(NoMethodError)])
     expect(updates).to match([include(expected_job: have_attributes(id: invalid.id), state: "discarded")])
@@ -760,7 +767,7 @@ RSpec.describe River::ClientRuntime do
     }
     value = runtime(driver: driver)
     value.instance_variable_set(
-      :@running,
+      :@latest_attempts,
       {
         1 => {queue: "other", thread: Object.new, working: true},
         2 => {queue: "branch", thread: fake_thread, working: false},
@@ -774,6 +781,26 @@ RSpec.describe River::ClientRuntime do
     expect(checked).to eq([[1, 3]])
   end
 
+  it "interrupts an attempt only once, however often its cancellation is noticed" do
+    raised = []
+    threads = %i[first second].to_h do |name|
+      [name, Object.new.tap { |thread| thread.define_singleton_method(:raise) { |error| raised << [name, error] } }]
+    end
+    driver = Object.new
+    driver.define_singleton_method(:job_get_cancelled_ids) { |ids| ids }
+    value = runtime(driver: driver)
+    job = row
+    notification = JSON.generate(action: "cancel", job_id: job.id, queue: job.queue)
+    threads.each_value do |thread|
+      value.send(:track_attempt, thread, job)[:working] = true
+      value.send(:check_remote_cancellations)
+      value.send(:receive_notification, "river_control", notification)
+      value.send(:check_remote_cancellations)
+    end
+
+    expect(raised).to eq(threads.keys.map { |name| [name, River::JobCancelError] })
+  end
+
   it "interrupts neither a job that finished during the cancellation check nor its newer attempt" do
     raised = []
     checked_thread, newer_thread = [:checked, :newer].map do |name|
@@ -781,11 +808,12 @@ RSpec.describe River::ClientRuntime do
     end
     driver = Object.new
     value = runtime(driver: driver)
-    running = {1 => {queue: "branch", thread: checked_thread, working: true}}
-    value.instance_variable_set(:@running, running)
+    job = row
+    checked = value.send(:track_attempt, checked_thread, job)
+    checked[:working] = true
     driver.define_singleton_method(:job_get_cancelled_ids) do |ids|
-      value.send(:finish_work, 1)
-      running[1] = {queue: "branch", thread: newer_thread, working: true}
+      checked[:working] = false
+      value.send(:track_attempt, newer_thread, job)[:working] = true
       ids
     end
 
@@ -811,7 +839,7 @@ RSpec.describe River::ClientRuntime do
     expect([false, true].map { |listening| value.send(:cancellation_poll_interval, listening: listening) }).to eq([2, 60])
     fallback_interval = 60
     value.define_singleton_method(:cancellation_poll_interval) { |listening:| listening ? fallback_interval : 0.01 }
-    value.instance_variable_set(:@running, 1 => {queue: "branch", thread: Thread.current, working: true})
+    value.send(:track_attempt, Thread.current, row)[:working] = true
     value.send(:listening_started)
     thread = Thread.new { value.send(:cancellation_loop) }
 
@@ -844,9 +872,8 @@ RSpec.describe River::ClientRuntime do
     expect(checks).to be_empty
 
     # So is one that came too early for a job claimed before the session began.
-    value.instance_variable_get(:@running)[1][:working] = false
-    value.instance_variable_get(:@running)[2] = {listening_session: session - 1, queue: "branch", thread: Thread.current, working: false}
-    value.send(:begin_work, 2)
+    value.send(:track_attempt, Thread.current, row)[:listening_session] = session - 1
+    value.send(:begin_work)
     sleep 0.1
     expect(checks.size).to eq(1)
     checks.clear
@@ -865,16 +892,16 @@ RSpec.describe River::ClientRuntime do
     value.instance_variable_set(:@stop_requested, true)
     value.instance_variable_set(
       :@running,
-      1 => {queue: "branch", thread: Thread.current, working: false}
+      Thread.current => {queue: "branch", thread: Thread.current, working: false}
     )
 
-    expect { value.send(:begin_work, 1) }.to raise_error(River::ClientRuntime::Interrupted)
+    expect { value.send(:begin_work) }.to raise_error(River::ClientRuntime::Interrupted)
   end
 
   it "tolerates work disappearing before its working flag is cleared" do
     value = runtime
 
-    expect(value.send(:finish_work, 999)).to be_nil
+    expect(value.send(:finish_work)).to be_nil
   end
 
   it "does not enter a condition wait once stop is requested" do

@@ -874,6 +874,56 @@ describe("PgDriver", () => {
     });
   });
 
+  it("logs how many notifications it dropped", async () => {
+    const leased = mockLeasedPgClient();
+    const pool = {
+      ...mockPgClient(),
+      connect: () => Promise.resolve(leased as unknown as PoolClient),
+      idleCount: 1,
+      options: { max: 4 },
+      totalCount: 1,
+    } as unknown as Pool;
+    const warnings: unknown[][] = [];
+    const abort = new AbortController();
+    const ready = Promise.withResolvers<undefined>();
+    const stream = testPgDriver(pool, {
+      schema: "river",
+    }).runtimeNotificationSubscribe(
+      ["insert"],
+      abort.signal,
+      () => ready.resolve(undefined),
+      {
+        error: () => undefined,
+        warn: (...args) => warnings.push(args),
+      }
+    );
+    const notify = (index: number) =>
+      leased.emit("notification", {
+        channel: "river.river_insert",
+        payload: `{"queue":"q${index}"}`,
+      });
+    const first = stream.next();
+    await ready.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    notify(0);
+    await expect(first).resolves.toMatchObject({
+      value: { payload: '{"queue":"q0"}' },
+    });
+    // 1,024 fit, and a repeated one takes no room.
+    for (let index = 1; index <= 1_027; index++) notify(index);
+    notify(1_027);
+
+    await expect(stream.next()).resolves.toMatchObject({
+      value: { payload: '{"queue":"q4"}' },
+    });
+    await stream.next();
+    expect(warnings).toEqual([
+      [expect.stringContaining("dropped notifications"), { dropped: 3 }],
+    ]);
+    abort.abort();
+    await stream.return(undefined);
+  });
+
   it("pings an idle listener and fails when a ping never answers", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
@@ -1470,6 +1520,16 @@ describe("PgDriver", () => {
       Object.fromEntries(Object.keys(queueRow).map((key) => [key, null])),
     ];
     await expect(driver.queueResumeWithOptions({ name: "*" })).resolves.toBe(0);
+
+    // Go accepts any JSON as a queue's metadata.
+    for (const metadata of [[], 1, null, "text"]) {
+      pgClient.state.rows = [{ ...queueRow, metadata, paused_at: pauseAt }];
+      await expect(driver.queueGet("email")).resolves.toMatchObject({
+        metadata: {},
+        pausedAt: pauseAt,
+      });
+      pgClient.state.configs.pop();
+    }
 
     pgClient.state.rows = [queueRow];
     pgClient.state.rowCount = 1;

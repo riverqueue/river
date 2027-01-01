@@ -31,12 +31,13 @@ RSpec.describe "River notification dispatch and recovery" do
 
   it "cancels an attempt before its worker starts but ignores another queue's job" do
     entry = {queue: "one", thread: Thread.current, working: false}
-    runtime.instance_variable_set(:@running, 42 => entry)
+    runtime.instance_variable_set(:@latest_attempts, 42 => entry)
+    runtime.instance_variable_set(:@running, Thread.current => entry)
     runtime.send(:receive_notification, "river_control", JSON.generate(action: "cancel", queue: "two", job_id: 42))
     expect(entry[:cancelled]).to be_nil
 
     runtime.send(:receive_notification, "river_control", JSON.generate(action: "cancel", queue: "one", job_id: 42))
-    expect { runtime.send(:begin_work, 42) }.to raise_error(River::JobCancelError)
+    expect { runtime.send(:begin_work) }.to raise_error(River::JobCancelError)
     expect(entry[:working]).to be false
   end
 

@@ -8,6 +8,10 @@ page records where it differs, and why.
 `node:sqlite` can't interrupt a statement, so on SQLite `reindexerTimeout` has no
 effect, and the other maintenance timeouts don't stop one that has started.
 
+A client reports its queues at least three times within its own
+`maintenance.queueRetention`, so that the queue cleaner doesn't delete one that's
+in use. Go reports them every 10 minutes whatever the retention is.
+
 When an index can't be rebuilt, River emits a `maintenance_failed` event after
 it has tried the others. Go has no events for maintenance.
 

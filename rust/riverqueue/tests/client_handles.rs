@@ -12,9 +12,10 @@ use std::{convert::Infallible, time::Duration};
 
 use riverqueue::{
     Client, Error, EventKind, InsertBatch, InsertContext, InsertMiddleware, InsertNext, InsertOpts,
-    InsertedJob, Job, JobArgs, JobDeleteManyParams, JobListParams, JobState, JobUpdateParams,
-    QueueConfig, QueueListParams, QueueSelector, QueueUpdateParams, UniqueOpts, WorkContext,
-    WorkOutcome, Workers,
+    InsertedJob, Job, JobArgs, JobDeleteManyParams, JobListParams, JobRow, JobState,
+    JobUpdateParams, MaintenanceConfig, QueueConfig, QueueListParams, QueueSelector,
+    QueueUpdateParams, UniqueOpts, WorkContext, WorkError, WorkMiddleware, WorkNext, WorkOutcome,
+    Workers,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +47,32 @@ fn args(name: &str) -> HandleArgs {
 #[river(kind = "client_handles_float")]
 struct FloatArgs {
     value: f64,
+}
+
+/// Is slow after the job's worker returns, and then fails if the attempt was
+/// cancelled.
+struct SlowAfterWork {
+    /// Whether to first block the thread for as long.
+    blocks: bool,
+}
+
+impl WorkMiddleware for SlowAfterWork {
+    async fn work(
+        &self,
+        context: &WorkContext,
+        job: JobRow,
+        next: WorkNext<'_>,
+    ) -> Result<WorkOutcome, WorkError> {
+        let result = next.run(job).await;
+        if self.blocks {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if context.cancellation_token().is_cancelled() {
+            return Err(WorkError::new(std::io::Error::other("cancelled")));
+        }
+        result
+    }
 }
 
 /// Fails every insertion after River has written its jobs.
@@ -134,6 +161,84 @@ macro_rules! scenarios {
                 .unwrap();
             client.jobs().cancel(id).await.unwrap();
             wait_for_completion(&client, id).await;
+            run.stop().await.unwrap();
+            fixture.cleanup().await;
+        }
+
+        // Like Go, a job's timeout ends with its worker and doesn't apply to
+        // the rest of its middleware.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn job_timeout_ends_with_the_worker() {
+            slow_middleware_outlasts_the_job_timeout(false).await;
+        }
+
+        // With one thread that checks its timers after every task, the client
+        // only notices that the worker is done once the timeout has elapsed too.
+        #[test]
+        fn job_timeout_ends_with_the_worker_on_a_busy_thread() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .event_interval(1)
+                .build()
+                .unwrap()
+                .block_on(slow_middleware_outlasts_the_job_timeout(true));
+        }
+
+        async fn slow_middleware_outlasts_the_job_timeout(blocks: bool) {
+            let fixture = Fixture::new().await;
+            let mut workers = Workers::new();
+            workers
+                .add_fn(|_context: WorkContext, _job: Job<HandleArgs>| async {
+                    Ok::<_, Infallible>(WorkOutcome::Complete)
+                })
+                .unwrap();
+            let client = fixture
+                .builder()
+                .job_timeout(Duration::from_millis(200))
+                .work_middleware(SlowAfterWork { blocks })
+                .workers(workers)
+                .queue("default", fast_queue())
+                .build()
+                .unwrap();
+            let mut run = client.start().unwrap();
+            let id = client.insert(args("timeout")).await.unwrap().id();
+            wait_for_completion(&client, id).await;
+            assert!(client.jobs().get(id).await.unwrap().errors.is_empty());
+            run.stop().await.unwrap();
+            fixture.cleanup().await;
+        }
+
+        // A queue's row is refreshed often enough that the client's own queue
+        // cleaner never deletes it, which would lose its metadata and pause.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn queues_are_refreshed_within_a_short_retention() {
+            let fixture = Fixture::new().await;
+            let mut workers = Workers::new();
+            workers
+                .add_fn(|_context: WorkContext, _job: Job<HandleArgs>| async {
+                    Ok::<_, Infallible>(WorkOutcome::Complete)
+                })
+                .unwrap();
+            let client = fixture
+                .builder()
+                .maintenance(
+                    MaintenanceConfig::default().with_queue_retention(Duration::from_millis(300)),
+                )
+                .workers(workers)
+                .queue("default", fast_queue())
+                .build()
+                .unwrap();
+            let mut run = client.start().unwrap();
+            run.wait_ready().await.unwrap();
+            let updated_at = async || client.queues().get("default").await.unwrap().updated_at;
+            let first = updated_at().await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while updated_at().await == first {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the queue's row is refreshed");
             run.stop().await.unwrap();
             fixture.cleanup().await;
         }

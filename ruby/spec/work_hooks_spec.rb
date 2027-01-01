@@ -55,6 +55,60 @@ RSpec.describe "River work hooks", database: :sqlite do
     expect(handled_errors).to eq([failure])
   end
 
+  it "counts end hooks toward the job's timeout" do
+    worker.define_singleton_method(:timeout) { |_job| 0.1 }
+    worker.define_singleton_method(:work) { |_job| }
+    add_end_hook do |_job, _error|
+      sleep(10)
+      nil
+    end
+
+    expect(Timeout.timeout(5) { perform }).to have_attributes(error: be_a(Timeout::Error), outcome: :retried)
+  end
+
+  it "runs end hooks to their end after the worker timed out" do
+    worker.define_singleton_method(:timeout) { |_job| 0.01 }
+    worker.define_singleton_method(:work) { |_job| sleep(10) }
+    received = []
+    add_end_hook do |_job, error|
+      sleep(0.15) # longer than other hooks get at least
+      received << error
+      error
+    end
+
+    expect(Timeout.timeout(5) { perform }).to have_attributes(error: be_a(Timeout::Error), outcome: :retried)
+    expect(received).to match([be_a(Timeout::Error)])
+  end
+
+  it "still limits end hooks if the worker finished when its time was up" do
+    late = false
+    worker.define_singleton_method(:timeout) { |_job| 50 }
+    worker.define_singleton_method(:work) { |_job| late = true }
+    received = []
+    add_end_hook do |_job, error|
+      received << error
+      error
+    end
+    add_end_hook { |_job, _error| sleep(10) }
+    client.instance_variable_get(:@runtime).define_singleton_method(:monotonic_now) { super() + (late ? 100 : 0) }
+
+    expect(Timeout.timeout(5) { perform }).to have_attributes(error: be_a(Timeout::Error), outcome: :retried)
+    expect(received).to eq([nil])
+  end
+
+  it "doesn't limit end hooks of a job without a timeout" do
+    worker.define_singleton_method(:timeout) { |_job| }
+    worker.define_singleton_method(:work) { |_job| }
+    received = []
+    add_end_hook do |_job, error|
+      received << error
+      nil
+    end
+
+    expect(perform).to have_attributes(error: nil, outcome: :completed)
+    expect(received).to eq([nil])
+  end
+
   it "chains replacement errors and nil through end hooks in registration order" do
     original = RuntimeError.new("worker failed")
     replacement = RuntimeError.new("replacement")

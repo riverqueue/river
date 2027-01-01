@@ -3,7 +3,10 @@ import { LinkedAbortSignal, quoteIdentifier } from "riverqueue/unstable-driver";
 import { Buffer } from "node:buffer";
 import type { Notification as NodePgNotification } from "pg";
 import { ConfigurationError } from "riverqueue";
-import type { RuntimeNotification } from "riverqueue/unstable-driver";
+import type {
+  RuntimeLog,
+  RuntimeNotification,
+} from "riverqueue/unstable-driver";
 import type { PgDatabase, PgQueryable } from "../database.js";
 import { POSTGRES_IDENTIFIER_MAX_BYTES } from "../database.js";
 import {
@@ -89,6 +92,7 @@ export async function* listen(
   signal: AbortSignal,
   ready?: () => void,
   options: {
+    readonly log?: RuntimeLog | undefined;
     readonly pingIntervalMs?: number;
     readonly setupTimeoutMs?: number;
   } = {}
@@ -148,7 +152,7 @@ export async function* listen(
     }
     clearTimeout(setupTimer);
 
-    const notificationQueue = new NotificationQueue(signal);
+    const notificationQueue = new NotificationQueue(signal, options.log);
     queue = notificationQueue;
     const channelToTopic = new Map(
       channels.map((channel, index) => [channel, topics[index] as string])
@@ -195,10 +199,13 @@ export async function* runtimeNotificationSubscribe(
   db: PgDatabase,
   topics: readonly RuntimeNotification["topic"][],
   signal: AbortSignal,
-  ready: () => void
+  ready: () => void,
+  log?: RuntimeLog
 ): AsyncGenerator<RuntimeNotification> {
   const backendTopics = topics.map(runtimeTopicName);
-  for await (const notification of listen(db, backendTopics, signal, ready)) {
+  for await (const notification of listen(db, backendTopics, signal, ready, {
+    log,
+  })) {
     yield {
       payload: notification.payload,
       topic: runtimeTopic(notification.topic),
@@ -249,7 +256,10 @@ export async function* jobCancellationSubscribe(
  */
 class NotificationQueue {
   readonly #onAbort = (): void => this.close();
+  readonly #log: RuntimeLog | undefined;
   readonly #signal: AbortSignal;
+  /** How many notifications were dropped since the last one was taken. */
+  #dropped = 0;
   readonly #keys = new Set<string>();
   #head = 0;
   #values: PgNotification[] = [];
@@ -261,7 +271,8 @@ class NotificationQueue {
       }
     | undefined;
 
-  constructor(signal: AbortSignal) {
+  constructor(signal: AbortSignal, log: RuntimeLog | undefined) {
+    this.#log = log;
     this.#signal = signal;
     signal.addEventListener("abort", this.#onAbort, { once: true });
   }
@@ -294,6 +305,7 @@ class NotificationQueue {
       const dropped = this.#values[this.#head++];
       if (dropped !== undefined) {
         this.#keys.delete(`${dropped.topic}\0${dropped.payload}`);
+        this.#dropped += 1;
       }
     }
     this.#keys.add(key);
@@ -308,6 +320,13 @@ class NotificationQueue {
   shift(idleMs: number): Promise<PgNotification | null | typeof LISTENER_IDLE> {
     if (this.#failure !== undefined) return Promise.reject(this.#failure);
     if (this.#signal.aborted) return Promise.resolve(null);
+    if (this.#dropped > 0) {
+      this.#log?.warn(
+        "River dropped notifications that arrived faster than it handled them",
+        { dropped: this.#dropped }
+      );
+      this.#dropped = 0;
+    }
     const value =
       this.#head < this.#values.length ? this.#values[this.#head++] : undefined;
     if (value !== undefined) {

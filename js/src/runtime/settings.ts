@@ -38,7 +38,10 @@ import type {
   MaintenanceDiagnostics,
   MaintenanceSettings,
 } from "../services.js";
-import { supportsMaintenance } from "../services.js";
+import {
+  QUEUE_RETENTION_DEFAULT_MS,
+  supportsMaintenance,
+} from "../services.js";
 import type { Workers } from "../worker.js";
 import {
   rejectExplicitUndefined,
@@ -121,9 +124,15 @@ export interface RuntimeSettings {
   readonly pollOnly?: boolean;
   readonly periodicJobs?: readonly PeriodicJob[];
   readonly queues?: Readonly<Record<string, QueueSettings>>;
-  /** Persisted queue control polling interval. Defaults to 2 seconds. */
+  /**
+   * Persisted queue control polling interval while notifications don't arrive.
+   * Defaults to 2 seconds.
+   */
   readonly queueControlPollIntervalMs?: number;
-  /** Configured queue heartbeat interval. Defaults to 30 seconds. */
+  /**
+   * Configured queue heartbeat interval, which is never longer than a third of
+   * the queue retention. Defaults to 10 minutes.
+   */
   readonly queueHeartbeatIntervalMs?: number;
   /** Override retry scheduling; invalid times fall back to River's default. */
   readonly retryPolicy?: RetryPolicy;
@@ -566,6 +575,38 @@ export function makeClientId(): string {
 /** River's default scheduler interval, which bounds the near-future fast path. */
 const DEFAULT_SCHEDULER_INTERVAL_MS = 5_000;
 
+/**
+ * Time between checks for cancellations and queue changes while notifications
+ * arrive, in case one is lost, like River for Go's `NotificationPollInterval`.
+ */
+export const LISTENING_POLL_INTERVAL_MS = 60_000;
+
+/**
+ * How often a pilot's producers report themselves alive, like River for Go's
+ * `ProducerReportInterval`: every 30 seconds, or more often with a shorter
+ * queue heartbeat interval.
+ */
+export function producerReportIntervalMs(
+  queueHeartbeatIntervalMs: number
+): number {
+  return Math.min(queueHeartbeatIntervalMs, 30_000);
+}
+
+/**
+ * How often queues are reported: every 10 minutes unless configured, like River
+ * for Go's `QueueReportInterval`, but at least three times per queue retention.
+ * The queue cleaner would otherwise delete a queue that's in use, which loses
+ * that it's paused.
+ */
+export function queueHeartbeatIntervalMs(
+  options: Pick<RuntimeSettings, "maintenance" | "queueHeartbeatIntervalMs">
+): number {
+  const intervalMs = options.queueHeartbeatIntervalMs ?? 600_000;
+  const retentionMs =
+    options.maintenance?.queueRetentionMs ?? QUEUE_RETENTION_DEFAULT_MS;
+  return Math.min(intervalMs, Math.max(Math.floor(retentionMs / 3), 1));
+}
+
 /** @internal Runtime settings validated against the driver, with defaults applied. */
 export interface ResolvedRuntimeSettings {
   readonly clientId: string;
@@ -638,9 +679,9 @@ export function resolveRuntimeSettings(
     "queueControlPollInterval",
     options.queueControlPollIntervalMs ?? 2_000
   );
-  const queueHeartbeatIntervalMs = requirePositiveInteger(
+  const heartbeatIntervalMs = requirePositiveInteger(
     "queueHeartbeatInterval",
-    options.queueHeartbeatIntervalMs ?? 30_000
+    queueHeartbeatIntervalMs(options)
   );
   const jobTimeoutMs =
     options.jobTimeoutMs === undefined
@@ -708,7 +749,7 @@ export function resolveRuntimeSettings(
     middleware,
     pollOnly,
     queueControlPollIntervalMs,
-    queueHeartbeatIntervalMs,
+    queueHeartbeatIntervalMs: heartbeatIntervalMs,
     queues,
     retryPolicy: options.retryPolicy,
     // Retries and snoozes due within one scheduler pass are persisted as
