@@ -667,17 +667,18 @@ export class RuntimeController {
 
   async #initialize(): Promise<void> {
     // Like River for Go's client, learn whether the database delivers
-    // notifications before anything starts. Without them, running jobs
-    // learn of cancellations by polling until every producer has drained.
+    // notifications before anything starts.
     const listen = await this.#listens();
-    if (!listen) {
-      this.#trackTask(
-        this.#runner.pollCancellations(
-          this.#cancellationPollIntervalMs,
-          this.#cancellationPollAbort.signal
-        )
-      );
-    }
+    // Running jobs learn of cancellations by polling until every producer
+    // has drained: regularly while notifications don't arrive, and
+    // occasionally while they do in case one is lost.
+    this.#trackTask(
+      this.#runner.pollCancellations(
+        this.#cancellationPollIntervalMs,
+        () => this.#notifications.listeningSession,
+        this.#cancellationPollAbort.signal
+      )
+    );
     // Like River for Go's notifier, notifications are listening before any
     // queue claims, and a failure to listen fails the start.
     await this.#notifications.start(listen);

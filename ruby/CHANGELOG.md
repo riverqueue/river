@@ -11,12 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Running jobs are no longer checked for cancellations on every fetch. Like River for Go, a client checks once a minute while it receives notifications, and every two seconds otherwise, such as with `poll_only: true`. A longer `fetch_poll_interval` no longer delays cancellations. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 - ⚠️ **Breaking:** `job.args` is now `nil` instead of `{}` for a job whose stored arguments are `null`. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 
   A worker couldn't tell `null` from an empty object, although any River client can store either. If a job's arguments can be `null`, check for `nil` before reading from `job.args`: `job.args["id"]` used to return `nil` for these jobs, and now raises `NoMethodError`. Jobs with any other arguments need no changes.
 
 ### Fixed
 
+- Clients now notice within about 15 seconds when the Postgres connection that receives notifications was lost silently, and reconnect. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 - Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The job could then resume from the wrong step or cursor. `resumable_checkpoint` now raises `River::Error` when a later attempt has started. Until then, an attempt whose job was rescued can keep saving its progress, where previously only its first checkpoint worked.

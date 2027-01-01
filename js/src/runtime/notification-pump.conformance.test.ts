@@ -144,6 +144,71 @@ describe.each(["postgres", "sqlite"] as const)(
   }
 );
 
+it.each(["succeeds", "fails"])(
+  "delivers a cancellation while a resignation that later %s is slow",
+  async (outcome) => {
+    const stop = new AbortController();
+    const tasks: Promise<void>[] = [];
+    const resignation = Promise.withResolvers<boolean>();
+    const cancelled = Promise.withResolvers<bigint>();
+    const warnings: string[] = [];
+    const context = {
+      claimSignal: stop.signal,
+      clientId: "client-1",
+      driver: {
+        async *runtimeNotificationSubscribe(_topics, signal, ready) {
+          ready();
+          for (const name of ["request_resign", "cancel"]) {
+            const fixture = protocol.notifications.find(
+              (notification) => notification.name === name
+            )!;
+            yield {
+              payload: stringifyJson(fixture.payload),
+              topic: name === "cancel" ? "control" : "leadership",
+            };
+          }
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true })
+          );
+        },
+      } satisfies Pick<RuntimeDriver, "runtimeNotificationSubscribe">,
+      guard: (task: Promise<void>) => task,
+      logger: {
+        warn: (message: string) => {
+          warnings.push(message);
+        },
+      },
+      trackTask: (task: Promise<void>) => {
+        tasks.push(task);
+      },
+    } as unknown as RuntimeContext;
+    const pump = new NotificationPump(context, {
+      leaderResigned: () => undefined,
+      producer: { wakeControl: () => undefined } as unknown as QueueProducer,
+      resignLeadership: () => resignation.promise,
+      runner: {
+        cancelAttempt: (id: bigint) => {
+          cancelled.resolve(id);
+        },
+      } as unknown as AttemptRunner,
+    });
+
+    expect(pump.listeningSession).toBeNull();
+    await pump.start(true);
+    expect(pump.listeningSession).toBe(1);
+    await expect(cancelled.promise).resolves.toBe(42n);
+
+    stop.abort();
+    expect(pump.listeningSession).toBeNull();
+    if (outcome === "succeeds") resignation.resolve(true);
+    else resignation.reject(new Error("database unavailable"));
+    await Promise.all(tasks);
+    expect(warnings).toEqual(
+      outcome === "succeeds" ? [] : ["River could not resign leadership"]
+    );
+  }
+);
+
 type Subscribe = NonNullable<RuntimeDriver["runtimeNotificationSubscribe"]>;
 
 /** Exercise LISTEN channel naming and decoding with only the socket faked. */

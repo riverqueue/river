@@ -101,6 +101,12 @@ export interface AttemptRunnerOptions {
 /** IDs per cancellation check query, like River for Go's producer. */
 const CANCEL_POLL_BATCH_SIZE = 1_000;
 
+/**
+ * Time between cancellation checks while notifications arrive, in case one
+ * is lost, like River for Go's `NotificationPollInterval`.
+ */
+const CANCEL_POLL_LISTENING_INTERVAL_MS = 60_000;
+
 /** Bound on each cancellation check query, like River for Go's producer. */
 const CANCEL_POLL_TIMEOUT_MS = 10_000;
 
@@ -178,10 +184,10 @@ export class AttemptRunner {
     const clientId = this.#context.clientId;
     const driver = this.#context.driver;
     const requested = driver.jobGetCancelRequested?.bind(driver);
-    const ids = this.#ownAttemptIds();
+    const attempts = this.#ownAttempts();
     if (requested === undefined) {
       // A backend without the batched read checks each job's row.
-      for (const id of ids) {
+      for (const [id, attempt] of attempts) {
         signal.throwIfAborted();
         const job = await raceWithAbort(driver.jobGet(id), signal);
         if (
@@ -189,37 +195,57 @@ export class AttemptRunner {
           job.attemptedBy.at(-1) === clientId &&
           job.metadata.cancel_attempted_at !== undefined
         ) {
-          this.cancelAttempt(id, clientId);
+          attempt.abort(new JobCancelledError(id));
         }
       }
       return;
     }
-    await this.#cancelRequested(requested, ids, signal);
+    await this.#cancelRequested(requested, attempts, signal);
   }
 
   /**
    * Cancel this client's running attempts whose jobs have a cancellation
-   * request, checking every `intervalMs` until `signal` aborts, like River
-   * for Go's producers without a notifier. Each check reads the attempts'
-   * jobs in batches of 1,000 IDs, each bounded by ten seconds, and reads
-   * nothing while no attempt runs. A failed check is logged and the next
-   * one tries again.
+   * request until `signal` aborts, like River for Go's producers. Checks
+   * every `intervalMs` unless notifications arrive, since any sent
+   * otherwise are lost: when the runtime has no stream, while it
+   * reconnects, and during a graceful stop, which ends it right away. While
+   * they do arrive, this is only a fallback, so it checks once after the
+   * stream connects, and then every minute. `listeningSession` identifies
+   * the current connection, or returns null without one.
+   *
+   * Each check reads the attempts' jobs in batches of 1,000 IDs, each
+   * bounded by ten seconds, and reads nothing while no attempt runs. A
+   * failed check is logged and the next one tries again.
    */
   async pollCancellations(
     intervalMs: number,
+    listeningSession: () => number | null,
     signal: AbortSignal
   ): Promise<void> {
     const driver = this.#context.driver;
     const requested = driver.jobGetCancelRequested?.bind(driver);
     if (requested === undefined) return;
+    let lastSession: number | null = null;
+    let sinceLastCheckMs = 0;
     for (;;) {
       try {
         await this.#context.timer.delay(intervalMs, signal);
       } catch {
         return;
       }
+      sinceLastCheckMs += intervalMs;
+      const session = listeningSession();
+      if (
+        session !== null &&
+        session === lastSession &&
+        sinceLastCheckMs + intervalMs <= CANCEL_POLL_LISTENING_INTERVAL_MS
+      ) {
+        continue;
+      }
       try {
-        await this.#cancelRequested(requested, this.#ownAttemptIds(), signal);
+        await this.#cancelRequested(requested, this.#ownAttempts(), signal);
+        lastSession = session;
+        sinceLastCheckMs = 0;
       } catch (error: unknown) {
         if (signal.aborted) return;
         this.#context.logger.error(
@@ -875,15 +901,18 @@ export class AttemptRunner {
   }
 
   /**
-   * Cancel the attempts among `ids` whose jobs have a cancellation request,
+   * Cancel those of `attempts` whose jobs have a cancellation request,
    * reading them in batches of 1,000 IDs, each bounded by ten seconds.
+   *
+   * By the time a read returns, a job may have finished and been retried,
+   * with a new attempt running under the same ID that must not be cancelled.
    */
   async #cancelRequested(
     requested: NonNullable<RuntimeDriver["jobGetCancelRequested"]>,
-    ids: readonly bigint[],
+    attempts: ReadonlyMap<bigint, AbortController>,
     signal: AbortSignal
   ): Promise<void> {
-    const clientId = this.#context.clientId;
+    const ids = [...attempts.keys()];
     for (let start = 0; start < ids.length; start += CANCEL_POLL_BATCH_SIZE) {
       const timeout = this.#context.timer.timeout(
         CANCEL_POLL_TIMEOUT_MS,
@@ -897,7 +926,9 @@ export class AttemptRunner {
           }),
           link.signal
         );
-        for (const id of cancelled) this.cancelAttempt(id, clientId);
+        for (const id of cancelled) {
+          attempts.get(id)?.abort(new JobCancelledError(id));
+        }
       } finally {
         link[Symbol.dispose]();
         timeout.dispose();
@@ -905,12 +936,16 @@ export class AttemptRunner {
     }
   }
 
-  /** The job IDs of the attempts this client runs itself. */
-  #ownAttemptIds(): bigint[] {
+  /** The attempts this client runs itself, by job ID. */
+  #ownAttempts(): Map<bigint, AbortController> {
     const suffix = `:${this.#context.clientId}`;
-    return [...this.#attempts.keys()]
-      .filter((key) => key.endsWith(suffix))
-      .map((key) => BigInt(key.slice(0, -suffix.length)));
+    const attempts = new Map<bigint, AbortController>();
+    for (const [key, attempt] of this.#attempts) {
+      if (key.endsWith(suffix)) {
+        attempts.set(BigInt(key.slice(0, -suffix.length)), attempt);
+      }
+    }
+    return attempts;
   }
 
   async #reportStuck(

@@ -514,6 +514,42 @@ func TestNotifier(t *testing.T) {
 		require.EqualError(t, notifier.testSignals.BackoffError.WaitOrTimeout(), "error during wait 3")
 	})
 
+	t.Run("ListeningSession", func(t *testing.T) {
+		t.Parallel()
+
+		notifier, _ := setup(t, nil)
+		notifier.testDisableSleep = true
+
+		// Each error ends a session, and reconnecting starts a new one.
+		waitErr := make(chan error)
+		listenerMock := NewListenerMock(notifier.listener)
+		listenerMock.waitForNotificationFunc = func(ctx context.Context) (*riverdriver.Notification, error) {
+			select {
+			case err := <-waitErr:
+				return nil, err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		notifier.listener = listenerMock
+
+		require.Zero(t, notifier.ListeningSession())
+
+		start(t, notifier)
+		notifier.testSignals.ListeningBegin.WaitOrTimeout()
+		session1 := notifier.ListeningSession()
+		require.NotZero(t, session1)
+
+		waitErr <- errors.New("error during wait")
+		notifier.testSignals.ListeningBegin.WaitOrTimeout()
+		session2 := notifier.ListeningSession()
+		require.NotZero(t, session2)
+		require.NotEqual(t, session1, session2)
+
+		notifier.Stop()
+		require.Zero(t, notifier.ListeningSession())
+	})
+
 	t.Run("BackoffSleepCancelledOnStop", func(t *testing.T) {
 		t.Parallel()
 

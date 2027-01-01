@@ -182,6 +182,8 @@ async fn checks_for_lost_cancellations_only_after_interval(backend: Backend) {
     let mut events = client.subscribe(&[EventKind::JobCancelled]).unwrap();
     let mut run = client.start().unwrap();
     run.wait_ready().await.unwrap();
+    // It also checks on the first tick after it starts to listen.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
 
     let id = client.insert(WaitArgs {}).await.unwrap().job.row.id;
     tokio::time::timeout(TIMEOUT, started.acquire())
@@ -327,17 +329,21 @@ async fn polls_for_lost_queue_controls(backend: Backend, poll_only: bool) {
 
 /// A client without notifications cancels its running job once it polls the
 /// cancellation another client requested, including while it's stopping and
-/// waiting for that job.
+/// waiting for that job. So does a stopping client with notifications, which
+/// no longer receives them.
 async fn polls_for_remote_cancellation(backend: Backend) {
-    for while_stopping in [false, true] {
+    for (notifications, while_stopping) in [(false, false), (false, true), (true, true)] {
         let started = Arc::new(Semaphore::new(0));
-        let client = Client::builder(backend.database())
+        let builder = Client::builder(backend.database())
             .queue(riverqueue::QUEUE_DEFAULT, QueueConfig::new(1))
             .without_leader_election()
-            .without_notifications()
-            .workers(waiting_workers(&started))
-            .build()
-            .unwrap();
+            .workers(waiting_workers(&started));
+        let builder = if notifications {
+            builder
+        } else {
+            builder.without_notifications()
+        };
+        let client = builder.build().unwrap();
         let other = Client::builder(backend.database()).build().unwrap();
         let mut events = client.subscribe(&[EventKind::JobCancelled]).unwrap();
         let mut run = client.start().unwrap();
@@ -351,6 +357,9 @@ async fn polls_for_remote_cancellation(backend: Backend) {
             .forget();
         if while_stopping {
             run.stopper().stop();
+            // Let it stop receiving notifications first. Otherwise, one could
+            // still cancel the job.
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         other.jobs().cancel(id).await.unwrap();
 
@@ -372,6 +381,61 @@ async fn polls_for_remote_cancellation(backend: Backend) {
 #[cfg(all(feature = "postgres", river_postgres_tests))]
 mod postgres {
     use super::*;
+
+    /// A cancellation whose notification was lost while the client's
+    /// listener was disconnected is found soon after it reconnects.
+    #[tokio::test]
+    async fn checks_for_lost_cancellations_after_reconnecting() {
+        let schema = support::PostgresSchema::new("river_poll_cancel_reconnect").await;
+        let (pool, schema_name) = (schema.pool.clone(), schema.schema.clone());
+        let backend = Backend::Postgres(schema);
+        let started = Arc::new(Semaphore::new(0));
+        let client = Client::builder(backend.database())
+            .queue(riverqueue::QUEUE_DEFAULT, QueueConfig::new(1))
+            .without_leader_election()
+            .workers(waiting_workers(&started))
+            .build()
+            .unwrap();
+        let mut events = client.subscribe(&[EventKind::JobCancelled]).unwrap();
+        let mut run = client.start().unwrap();
+        run.wait_ready().await.unwrap();
+        // Later, a health check is the listener's last query.
+        let listener_pid = sqlx::query_scalar::<_, i32>(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE query LIKE 'LISTEN %' || $1 || '.%' AND pid != pg_backend_pid()",
+        )
+        .bind(schema_name.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // It also checks on the first tick after it starts to listen.
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+        let id = client.insert(WaitArgs {}).await.unwrap().job.row.id;
+        tokio::time::timeout(TIMEOUT, started.acquire())
+            .await
+            .expect("the job should start")
+            .unwrap()
+            .forget();
+        backend.request_cancellation_without_notification(id).await;
+        let terminated = sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)")
+            .bind(listener_pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(terminated);
+
+        let event = tokio::time::timeout(TIMEOUT, events.recv())
+            .await
+            .expect("the job should be cancelled")
+            .unwrap();
+        assert_eq!(event.as_job().expect("a job event").job.id, id);
+        tokio::time::timeout(TIMEOUT, run.stop())
+            .await
+            .expect("the client should stop")
+            .unwrap();
+        backend.cleanup().await;
+    }
 
     #[tokio::test]
     async fn checks_for_lost_cancellations_only_after_interval() {

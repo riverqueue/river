@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/riverqueue/river/riverdriver"
@@ -82,6 +83,7 @@ type Notifier struct {
 	startstop.BaseStartStop
 
 	listener          riverdriver.Listener
+	listeningSession  atomic.Int64 // see ListeningSession
 	notificationBuf   chan *riverdriver.Notification
 	testDisableSleep  bool          // for tests only; disable sleep on exponential backoff
 	testPingInterval  time.Duration // for tests only; override the 5s ping interval
@@ -92,6 +94,7 @@ type Notifier struct {
 	isConnected   bool
 	isStarted     bool
 	isWaiting     bool
+	numSessions   int64
 	subscriptions map[NotificationTopic][]*Subscription
 	waitCancel    context.CancelFunc
 }
@@ -105,6 +108,17 @@ func New(archetype *baseservice.Archetype, listener riverdriver.Listener) *Notif
 		subscriptions: make(map[NotificationTopic][]*Subscription),
 	})
 	return notifier
+}
+
+// ListeningSession identifies the period for which the notifier has listened
+// without interruption. It's zero while the notifier isn't listening, such as
+// while it reconnects or once it's stopped.
+//
+// Notifications sent while it isn't listening are lost. Something that must
+// learn about them anyway can poll more often while this returns zero, and once
+// more after it returns a new value.
+func (n *Notifier) ListeningSession() int64 {
+	return n.listeningSession.Load()
 }
 
 func (n *Notifier) Start(ctx context.Context) error {
@@ -210,6 +224,12 @@ func (n *Notifier) listenAndWait(ctx context.Context) error {
 	}
 
 	n.Logger.DebugContext(ctx, n.Name+": Notifier healthy")
+
+	n.withLock(func() {
+		n.numSessions++
+		n.listeningSession.Store(n.numSessions)
+	})
+	defer n.listeningSession.Store(0)
 
 	n.testSignals.ListeningBegin.Signal(struct{}{})
 	defer n.testSignals.ListeningEnd.Signal(struct{}{})

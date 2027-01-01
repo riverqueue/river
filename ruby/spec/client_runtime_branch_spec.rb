@@ -235,6 +235,7 @@ RSpec.describe River::ClientRuntime do
       entered << true
       release.pop
     end
+    value.define_singleton_method(:start_cancellation_polling) {}
     value.start
     periodic = River::PeriodicJob.new(schedule: River::PeriodicInterval.new(60)) {}
     value.periodic_jobs.add(periodic)
@@ -325,6 +326,7 @@ RSpec.describe River::ClientRuntime do
     driver = Object.new
     value = runtime(driver: driver, queues: {branch: 1})
     driver.define_singleton_method(:queue_upsert) { |_| value.queue_remove("branch") }
+    value.define_singleton_method(:start_cancellation_polling) {}
     value.define_singleton_method(:producer_loop) { |*_args| }
 
     value.start
@@ -339,6 +341,7 @@ RSpec.describe River::ClientRuntime do
       value.queue_add("dynamic", 1) if name == "branch"
       Struct.new(:name, :paused_at).new(name, nil)
     end
+    value.define_singleton_method(:start_cancellation_polling) {}
     value.define_singleton_method(:producer_loop) { |*_args| }
     value.define_singleton_method(:start_maintenance) {}
 
@@ -441,7 +444,7 @@ RSpec.describe River::ClientRuntime do
     end
     value = runtime(driver: driver)
     value.define_singleton_method(:monotonic_now) { now }
-    value.define_singleton_method(:launch) do |launched|
+    value.define_singleton_method(:launch) do |launched, _session|
       if fetched_at.length == 1
         @running[launched.id] = {queue: "branch"}
       else
@@ -480,7 +483,7 @@ RSpec.describe River::ClientRuntime do
     end
     value.define_singleton_method(:monotonic_now) { now }
     value.define_singleton_method(:wait) { |duration| now += duration }
-    value.define_singleton_method(:launch) do |launched|
+    value.define_singleton_method(:launch) do |launched, _session|
       if fetched_at.length == 1
         @running[launched.id] = {queue: "branch"}
       else
@@ -505,7 +508,7 @@ RSpec.describe River::ClientRuntime do
     end
     value = runtime(driver: driver)
     value.define_singleton_method(:monotonic_now) { now }
-    value.define_singleton_method(:launch) { |_| }
+    value.define_singleton_method(:launch) { |_, _session| }
     value.define_singleton_method(:wait) { |_| @stop_requested = true }
 
     value.send(:producer_loop, "branch", River::QueueConfig.new(max_workers: 1, fetch_cooldown: 1, fetch_poll_interval: 1))
@@ -513,32 +516,51 @@ RSpec.describe River::ClientRuntime do
     expect(fetched_at).to eq([100.0])
   end
 
-  it "keeps observing active jobs when shutdown interrupts the fetch cooldown" do
-    checked = []
+  it "waits for active jobs when shutdown interrupts the fetch cooldown" do
     fetched = 0
     job = row
     driver = Object.new
-    driver.define_singleton_method(:job_get_cancelled_ids) { |ids|
-      checked << ids
-      []
-    }
     driver.define_singleton_method(:queue_get) { |_| nil }
     driver.define_singleton_method(:job_get_available) { |**|
       fetched += 1
       [job]
     }
     value = runtime(driver: driver)
+    waited = 0
     value.define_singleton_method(:monotonic_now) { 100.0 }
-    value.define_singleton_method(:launch) do |job|
+    value.define_singleton_method(:launch) do |job, _session|
       @running[job.id] = {queue: "branch", thread: Thread.current, working: true}
     end
     value.define_singleton_method(:wait) { |_| @stop_requested = true }
-    value.define_singleton_method(:wait_for_running_jobs) { |_, _| @running.clear }
+    value.define_singleton_method(:wait_for_running_jobs) do |_, _|
+      waited += 1
+      @running.clear
+    end
 
     value.send(:producer_loop, "branch", River::QueueConfig.new(max_workers: 2, fetch_cooldown: 1, fetch_poll_interval: 1))
 
     expect(fetched).to eq(1)
-    expect(checked).to eq([[1], [1]])
+    expect(waited).to eq(1)
+  end
+
+  it "waits for active jobs when a fetch fails as shutdown begins" do
+    driver = Object.new
+    value = runtime(driver: driver)
+    driver.define_singleton_method(:queue_get) { |_| nil }
+    driver.define_singleton_method(:job_get_available) do |**|
+      value.instance_variable_set(:@stop_requested, true)
+      raise "fetch failed"
+    end
+    value.instance_variable_set(:@running, 1 => {queue: "branch", thread: Thread.current, working: true})
+    waited = 0
+    value.define_singleton_method(:wait_for_running_jobs) do |_, _|
+      waited += 1
+      @running.clear if waited == 2
+    end
+
+    value.send(:producer_loop, "branch", River::QueueConfig.new(max_workers: 2, fetch_cooldown: 1, fetch_poll_interval: 1))
+
+    expect(waited).to eq(2)
   end
 
   it "rechecks queue pause state after waiting for its fetch cooldown" do
@@ -554,7 +576,7 @@ RSpec.describe River::ClientRuntime do
     end
     value = runtime(driver: driver)
     value.define_singleton_method(:monotonic_now) { now }
-    value.define_singleton_method(:launch) { |_| @stop_requested = true if fetched_at.length == 2 }
+    value.define_singleton_method(:launch) { |_, _session| @stop_requested = true if fetched_at.length == 2 }
     value.define_singleton_method(:wait) do |duration|
       @stop_requested = true if paused_at
       paused_at = Time.now.utc
@@ -838,7 +860,7 @@ RSpec.describe River::ClientRuntime do
     expect { execute(value, row) }.not_to raise_error
   end
 
-  it "checks cancellation in one batch, excluding inactive work and other queues" do
+  it "checks cancellation in one batch, excluding inactive work" do
     raised = []
     fake_thread = Object.new
     fake_thread.define_singleton_method(:raise) { |error| raised << error }
@@ -852,16 +874,102 @@ RSpec.describe River::ClientRuntime do
     value.instance_variable_set(
       :@running,
       {
-        1 => {queue: "other", thread: fake_thread, working: true},
+        1 => {queue: "other", thread: Object.new, working: true},
         2 => {queue: "branch", thread: fake_thread, working: false},
         3 => {queue: "branch", thread: fake_thread, working: true}
       }
     )
 
-    value.send(:check_remote_cancellations, "branch")
+    value.send(:check_remote_cancellations)
 
     expect(raised).to eq([River::JobCancelError])
-    expect(checked).to eq([[3]])
+    expect(checked).to eq([[1, 3]])
+  end
+
+  it "interrupts neither a job that finished during the cancellation check nor its newer attempt" do
+    raised = []
+    checked_thread, newer_thread = [:checked, :newer].map do |name|
+      Object.new.tap { |thread| thread.define_singleton_method(:raise) { |_error| raised << name } }
+    end
+    driver = Object.new
+    value = runtime(driver: driver)
+    running = {1 => {queue: "branch", thread: checked_thread, working: true}}
+    value.instance_variable_set(:@running, running)
+    driver.define_singleton_method(:job_get_cancelled_ids) do |ids|
+      value.send(:finish_work, 1)
+      running[1] = {queue: "branch", thread: newer_thread, working: true}
+      ids
+    end
+
+    value.send(:check_remote_cancellations)
+
+    expect(raised).to be_empty
+  end
+
+  it "checks for cancellations often only while notifications don't arrive, and once after they do" do
+    checks = Queue.new
+    driver = Object.new
+    value = runtime(driver: driver)
+    fail_next = false
+    driver.define_singleton_method(:job_get_cancelled_ids) { |_ids|
+      session = value.instance_variable_get(:@listening_session)
+      checks << session
+      if fail_next && session
+        fail_next = false
+        raise "check failed"
+      end
+      []
+    }
+    expect([false, true].map { |listening| value.send(:cancellation_poll_interval, listening: listening) }).to eq([2, 60])
+    fallback_interval = 60
+    value.define_singleton_method(:cancellation_poll_interval) { |listening:| listening ? fallback_interval : 0.01 }
+    value.instance_variable_set(:@running, 1 => {queue: "branch", thread: Thread.current, working: true})
+    value.send(:listening_started)
+    thread = Thread.new { value.send(:cancellation_loop) }
+
+    # A job may have begun before listening did.
+    sleep 0.1
+    expect(checks.size).to eq(1)
+    checks.clear
+
+    value.instance_variable_set(:@listening_session, nil)
+    Timeout.timeout(3) { 3.times { checks.pop } }
+
+    checks_in_session = ->(session) { Array.new(checks.size) { checks.pop }.count(session) }
+
+    # If it's checking just as the session begins, it checks once more.
+    session = value.send(:listening_started)
+    sleep 0.1
+    expect(checks_in_session.call(session)).to be_between(1, 2)
+    sleep 0.1
+    expect(checks).to be_empty
+
+    # A failed check is repeated.
+    value.instance_variable_set(:@listening_session, nil)
+    Timeout.timeout(3) { checks.pop }
+    fail_next = true
+    session = value.send(:listening_started)
+    sleep 0.1
+    expect(checks_in_session.call(session)).to be_between(2, 3)
+    expect(fail_next).to be(false)
+    sleep 0.1
+    expect(checks).to be_empty
+
+    # So is one that came too early for a job claimed before the session began.
+    value.instance_variable_get(:@running)[1][:working] = false
+    value.instance_variable_get(:@running)[2] = {listening_session: session - 1, queue: "branch", thread: Thread.current, working: false}
+    value.send(:begin_work, 2)
+    sleep 0.1
+    expect(checks.size).to eq(1)
+    checks.clear
+
+    # The fallback still checks.
+    fallback_interval = 0.02
+    Timeout.timeout(3) { 2.times { checks.pop } }
+  ensure
+    value.instance_variable_get(:@running).clear
+    value.instance_variable_set(:@stop_requested, true)
+    Timeout.timeout(3) { thread&.join }
   end
 
   it "interrupts work that begins after stop was requested" do

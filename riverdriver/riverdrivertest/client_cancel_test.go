@@ -100,3 +100,53 @@ func exerciseClientCancelRunningJob[TTx any](ctx context.Context, t *testing.T, 
 	require.Equal(t, insertRes.Job.ID, event.Job.ID)
 	require.Equal(t, rivertype.JobStateCancelled, event.Job.State)
 }
+
+// A job can still be cancelled by another client while a graceful stop waits
+// for it, although the client no longer receives notifications.
+func exerciseClientCancelRunningJobWhileStopping[TTx any](ctx context.Context, t *testing.T, driver riverdriver.Driver[TTx], schema string) {
+	t.Helper()
+
+	config := newTestConfig(t, schema)
+
+	var jobStarted, jobContextCancelled testsignal.TestSignal[int64]
+	jobStarted.Init(t)
+	jobContextCancelled.Init(t)
+
+	river.AddWorker(config.Workers, river.WorkFunc(func(ctx context.Context, job *river.Job[cancelRunningJobArgs]) error {
+		jobStarted.Signal(job.ID)
+		<-ctx.Done()
+		jobContextCancelled.Signal(job.ID)
+		return ctx.Err()
+	}))
+
+	client, err := river.NewClient(driver, config)
+	require.NoError(t, err)
+
+	controller, err := river.NewClient(driver, &river.Config{Schema: schema})
+	require.NoError(t, err)
+
+	insertRes, err := controller.Insert(ctx, &cancelRunningJobArgs{}, nil)
+	require.NoError(t, err)
+
+	require.NoError(t, client.Start(ctx))
+	t.Cleanup(func() { require.NoError(t, client.StopAndCancel(ctx)) })
+	require.Equal(t, insertRes.Job.ID, jobStarted.WaitOrTimeout())
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- client.Stop(ctx) }()
+
+	// Let it stop receiving notifications first. Otherwise, one could still
+	// cancel the job.
+	time.Sleep(250 * time.Millisecond)
+
+	updatedJob, err := controller.JobCancel(ctx, insertRes.Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, rivertype.JobStateRunning, updatedJob.State)
+
+	require.Equal(t, insertRes.Job.ID, jobContextCancelled.WaitOrTimeout())
+	require.NoError(t, riversharedtest.WaitOrTimeout(t, stopped))
+
+	job, err := controller.JobGet(ctx, insertRes.Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, rivertype.JobStateCancelled, job.State)
+}

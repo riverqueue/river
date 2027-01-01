@@ -7,10 +7,19 @@ module River::Driver
     TOPICS = %w[river_control river_insert river_leadership].freeze
 
     class Postgres
-      def initialize(connection, schema)
+      # Like Go, ping after this many idle seconds, so that a connection that
+      # was lost without an error is noticed.
+      PING_INTERVAL = 5
+      # How long subscribing and each ping may take, also like Go.
+      QUERY_TIMEOUT = 10
+
+      def initialize(connection, schema, ping_interval: PING_INTERVAL, query_timeout: QUERY_TIMEOUT)
         @connection = connection
         @channels = TOPICS.to_h { |topic| ["#{schema}.#{topic}", topic] }
-        @channels.each_key { |channel| @connection.exec("LISTEN #{@connection.escape_identifier(channel)}") }
+        @ping_interval = ping_interval
+        @query_timeout = query_timeout
+        @channels.each_key { |channel| query("LISTEN #{@connection.escape_identifier(channel)}") }
+        @last_active = monotonic_now
       rescue
         close
         raise
@@ -29,7 +38,32 @@ module River::Driver
         while notifications.length < 1_000 && (notification = @connection.notifies)
           notifications << [@channels[notification[:relname]], notification[:extra]]
         end
+        if !notifications.empty?
+          @last_active = monotonic_now
+        elsif monotonic_now - @last_active >= @ping_interval
+          query("SELECT 1")
+          @last_active = monotonic_now
+        end
         notifications
+      end
+
+      private def monotonic_now
+        Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
+
+      # A lost connection would otherwise block the query without an error.
+      private def query(sql)
+        deadline = monotonic_now + @query_timeout
+        @connection.send_query(sql)
+        loop do
+          unless @connection.block([deadline - monotonic_now, 0].max)
+            raise IOError, "notification connection didn't respond within #{@query_timeout} seconds"
+          end
+
+          result = @connection.get_result or break
+          result.check
+          result.clear
+        end
       end
     end
 

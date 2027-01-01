@@ -31,7 +31,9 @@ export interface NotificationPumpOptions {
 /** Subscribes to backend notifications for the runtime's lifetime. */
 export class NotificationPump {
   readonly #context: RuntimeContext;
+  #lastListeningSession = 0;
   readonly #leaderResigned: () => void;
+  #listeningSession: number | null = null;
   readonly #producer: QueueProducer;
   readonly #resignLeadership: () => PromiseLike<unknown> | undefined;
   readonly #runner: AttemptRunner;
@@ -42,6 +44,15 @@ export class NotificationPump {
     this.#producer = options.producer;
     this.#resignLeadership = options.resignLeadership;
     this.#runner = options.runner;
+  }
+
+  /**
+   * Identifies the connection that currently delivers notifications. Null
+   * while none does, such as while a stream reconnects or once the runtime
+   * begins to stop, when notifications are lost.
+   */
+  get listeningSession(): number | null {
+    return this.#context.claimSignal.aborted ? null : this.#listeningSession;
   }
 
   /**
@@ -77,7 +88,7 @@ export class NotificationPump {
     }
   }
 
-  async #handleNotification(notification: RuntimeNotification): Promise<void> {
+  #handleNotification(notification: RuntimeNotification): void {
     switch (notification.topic) {
       case "insert": {
         const queue = notificationQueue(notification.payload);
@@ -100,7 +111,7 @@ export class NotificationPump {
       }
       case "leadership": {
         if (notificationRequestsLeadershipResignation(notification.payload)) {
-          await this.#resignLeadership();
+          this.#startResignation();
           return;
         }
         // Like River for Go's elector, a client ignores its own resignation.
@@ -123,7 +134,9 @@ export class NotificationPump {
       "runtime notification stream",
       (signal, streamReady) =>
         subscribe(["control", "insert", "leadership"], signal, streamReady),
-      (notification) => this.#handleNotification(notification),
+      (notification) => {
+        this.#handleNotification(notification);
+      },
       () => {
         if (subscribed) {
           this.#recoverMissedNotifications();
@@ -164,6 +177,23 @@ export class NotificationPump {
     this.#context.trackTask(recovery);
   }
 
+  /**
+   * Resign leadership without holding up later notifications, such as
+   * cancellations, while the database is slow to do it.
+   */
+  #startResignation(): void {
+    const resignation = (async () => {
+      try {
+        await this.#resignLeadership();
+      } catch (error: unknown) {
+        this.#context.logger.warn("River could not resign leadership", {
+          error: describeError(error),
+        });
+      }
+    })();
+    this.#context.trackTask(resignation);
+  }
+
   async #remoteCancellationLoop(): Promise<void> {
     const subscribe = this.#context.driver.jobCancellationSubscribe?.bind(
       this.#context.driver
@@ -195,7 +225,7 @@ export class NotificationPump {
   async #superviseSubscription<T>(
     name: string,
     subscribe: (signal: AbortSignal, ready: () => void) => AsyncIterable<T>,
-    handle: (item: T) => Promise<void> | void,
+    handle: (item: T) => void,
     connected: () => void,
     resubscribes: () => boolean = () => true
   ): Promise<void> {
@@ -206,9 +236,10 @@ export class NotificationPump {
       try {
         for await (const item of subscribe(signal, () => {
           failures = 0;
+          this.#listeningSession = ++this.#lastListeningSession;
           connected();
         })) {
-          await handle(item);
+          handle(item);
         }
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
         if (signal.aborted) return;
@@ -217,6 +248,8 @@ export class NotificationPump {
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
         if (signal.aborted) return;
         failure = error;
+      } finally {
+        this.#listeningSession = null;
       }
       if (!resubscribes()) throw failure;
       failures += 1;

@@ -135,6 +135,8 @@ pub(crate) struct ClientInner {
     /// Queues whose producers are running or draining, which keep their
     /// names reserved until they stop.
     live_queues: watch::Sender<std::collections::HashSet<String>>,
+    /// Whether the notifier is listening, and since when.
+    listening: notifier::Listening,
     pub(crate) maintenance: MaintenanceConfig,
     /// Fallback for lost job cancellation and queue control notifications.
     notification_poll_interval: Duration,
