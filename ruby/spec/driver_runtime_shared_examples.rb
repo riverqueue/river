@@ -293,6 +293,25 @@ RSpec.shared_examples "scheduler unique conflicts" do
     end
   end
 
+  it "notifies the queues of jobs that come due while others are being scheduled" do
+    skip "SQLite only" if driver.send(:runtime_postgres?)
+
+    notified = [] #: Array[String]
+    driver.define_singleton_method(:runtime_notify) { |_topic, payload| notified << payload[:queue] }
+    time = Time.now.utc
+    insert_scheduler_job(1, queue: "due", scheduled_at: time - 1, state: River::JOB_STATE_SCHEDULED, unique_opts: River::UniqueOpts.new(by_args: true))
+    insert_scheduler_job(2, queue: "later", scheduled_at: time + 60, state: River::JOB_STATE_SCHEDULED)
+    soon = insert_scheduler_job(3, queue: "soon", scheduled_at: time + 60, state: River::JOB_STATE_SCHEDULED)
+    notified.clear
+    driver.define_singleton_method(:runtime_execute) do |sql|
+      super(sql)
+      super("UPDATE river_job SET scheduled_at = '2020-01-01 00:00:00' WHERE id = #{soon.id}")
+    end
+
+    expect(driver.job_schedule(now: time + 120)).to eq(3)
+    expect(notified).to contain_exactly("due", "soon")
+  end
+
   # Covers both kinds of scheduler conflict in one pass: a job that conflicts
   # with an existing row, and two due jobs that share a unique key. Each
   # example already runs in a caller's transaction, so the pass must reuse it.

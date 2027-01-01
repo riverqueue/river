@@ -525,8 +525,12 @@ module River
       end
     end
 
+    # Also schedules the jobs that come due before the next run. Workers leave them
+    # alone until then, so this only keeps them from starting late.
     private def schedule_jobs(term)
-      limited(term) { @driver.job_schedule(now: Time.now.utc) }
+      in_batches(term, :job_scheduler) do |max|
+        limited(term) { @driver.job_schedule(now: Time.now.utc + JOB_SCHEDULER_INTERVAL, max: max) }
+      end
     end
 
     # Runs the block right away and then at the interval, until the term ends. A
