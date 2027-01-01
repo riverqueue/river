@@ -105,11 +105,14 @@ export interface MaintenanceOptions {
   readonly queueCleanerInterval?: DurationInput;
   /** Delete queues nothing has reported for this long. */
   readonly queueRetention?: DurationInput;
-  /** Indexes rebuilt by the Postgres reindexer. */
+  /**
+   * Indexes rebuilt by the reindexer. Ones that don't exist are logged and
+   * skipped, such as Postgres's on SQLite.
+   */
   readonly reindexerIndexNames?: readonly string[];
-  /** When the Postgres reindexer runs next after a given instant. */
+  /** When the reindexer runs next after a given instant. */
   readonly reindexerSchedule?: ReindexerSchedule;
-  /** Bound on one index rebuild. */
+  /** Bound on one index rebuild. SQLite can't stop one, so it has no effect there. */
   readonly reindexerTimeout?: DurationInput | null;
   /**
    * Rescue a running job whose attempt started longer ago than this (jobs

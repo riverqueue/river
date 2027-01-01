@@ -160,9 +160,11 @@ export interface WorkerOptions {
   /**
    * When this worker's failed jobs run next. Consulted before the client's
    * `retryPolicy` once a job's arguments decode, both after a failed attempt
-   * and when the rescuer retries a stuck job. When it throws or returns
-   * something other than a `Temporal.Instant`, the client's policy decides; a
-   * time in the past uses River's default schedule.
+   * and when the rescuer retries a stuck job. When it returns nothing, the
+   * client's policy decides. When it throws, or returns anything else that
+   * isn't a `Temporal.Instant`, or a time in the past, River logs an error and
+   * uses its default schedule. A time that's too late to be stored is lowered
+   * to the end of the year 9999.
    */
   retryPolicy?: RetryPolicy;
   /**

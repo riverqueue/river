@@ -6,6 +6,7 @@ import type {
   JobCompletionResult,
   JobListParams,
   JobUpdateParams,
+  RuntimeLog,
 } from "riverqueue/unstable-driver";
 import type { JobListCursorValue } from "riverqueue/unstable-driver";
 import {
@@ -609,30 +610,63 @@ export function updateJob(
   return raw === undefined ? null : decodeJobRow(raw);
 }
 
-/** Fetch stuck running jobs in deterministic rescue order. */
+/** The names among `names` of indexes that exist. */
+export function existingIndexes(
+  database: DatabaseSync,
+  names: readonly string[]
+): ReadonlySet<unknown> {
+  const rows = resultStatement(
+    database,
+    `SELECT name FROM sqlite_master
+     WHERE type = 'index' AND name IN (SELECT value FROM json_each(?))`
+  ).all(JSON.stringify(names));
+  return new Set(rows.map((row) => row.name));
+}
+
+/**
+ * Fetch stuck running jobs in deterministic rescue order. Jobs that can't be
+ * read are logged to `log` and left out, so that they can't keep the rescuer
+ * from recovering the others.
+ */
 export function stuckJobs(
   database: DatabaseSync,
   params: {
     afterId?: bigint;
     attemptedBefore: Temporal.Instant;
     limit?: number;
-  }
+  },
+  log?: RuntimeLog
 ): readonly SqliteJobRow[] {
-  const afterId = validateInt64(params.afterId ?? 0n, "afterId");
+  let afterId = validateInt64(params.afterId ?? 0n, "afterId");
   const limit = validateSmallInteger(params.limit ?? 100, "limit", 0, 10_000);
-  if (limit === 0) return [];
-  return (
-    resultStatement(
-      database,
-      `SELECT ${JOB_COLUMNS} FROM river_job
+  const statement = resultStatement(
+    database,
+    `SELECT ${JOB_COLUMNS} FROM river_job
      WHERE state = 'running' AND id > ? AND attempted_at < ?
      ORDER BY id ASC LIMIT ?`
-    )
-      .all(afterId, sqliteTimestamp(params.attemptedBefore), limit)
-      // A row that can't be fully decoded is returned with those fields empty
-      // so it can't keep the rescuer from recovering every stuck job.
-      .map((raw) => decodeJobRowPartial(raw).job)
   );
+  const horizon = sqliteTimestamp(params.attemptedBefore);
+  const jobs: SqliteJobRow[] = [];
+  // Skipped jobs are made up for with later ones, because the rescuer takes a
+  // page with fewer jobs than the limit for the last one.
+  while (jobs.length < limit) {
+    const wanted = limit - jobs.length;
+    const rows = statement.all(afterId, horizon, wanted);
+    for (const raw of rows) {
+      afterId = raw.id as bigint;
+      try {
+        // Fields that can't be decoded are left empty.
+        jobs.push(decodeJobRowPartial(raw).job);
+      } catch (error: unknown) {
+        log?.error("River skipped a stuck job that it can't read", {
+          error: error instanceof Error ? error.message : String(error),
+          jobId: String(raw.id),
+        });
+      }
+    }
+    if (rows.length < wanted) break;
+  }
+  return jobs;
 }
 
 /**

@@ -15,7 +15,7 @@ import type {
   JobListParams,
   RuntimeJobRescue,
 } from "riverqueue/unstable-driver";
-import { describe, expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import {
   SQLITE_DRIVER_TEST_HOOKS,
@@ -1157,6 +1157,158 @@ describe("SqliteDriver compatibility with Go's riversqlite", () => {
       operation: "queue_get",
       retryable: false,
     });
+  });
+});
+
+describe("SqliteDriver rescuing and reindexing", () => {
+  const LEADER_TTL_MS = 60_000;
+  const horizon = PRECISION_TEST_TIME.subtract({ hours: 1 });
+
+  async function lead(driver: SqliteRuntime) {
+    return (await driver.maintenanceLeaderAcquire(
+      "js-leader",
+      null,
+      LEADER_TTL_MS,
+      null
+    ))!;
+  }
+
+  for (const column of ["attempted_at", "created_at", "scheduled_at"]) {
+    test(`rescues jobs with a malformed ${column}`, async () => {
+      const { database, driver } = await setup();
+      const malformed = await runningJob(driver);
+      const healthy = await runningJob(driver);
+      database
+        .prepare(`UPDATE river_job SET ${column} = '2025-02-30' WHERE id = ?`)
+        .run(malformed.id);
+      const leader = await lead(driver);
+
+      const stuck = await driver.maintenanceGetStuck(leader, horizon, 0n, 10);
+      expect(stuck.map(({ id }) => id)).toEqual([malformed.id, healthy.id]);
+      await expect(
+        driver.maintenanceRescue(
+          leader,
+          horizon,
+          stuck.map(({ id }) => ({
+            error: {
+              at: PRECISION_TEST_TIME,
+              attempt: 1,
+              error: "stuck",
+              trace: "",
+            },
+            finalizedAt: null,
+            id,
+            scheduledAt: PRECISION_TEST_TIME,
+            state: "retryable" as const,
+          }))
+        )
+      ).resolves.toBe(2);
+
+      // Reading the job for an application still reports the malformed value.
+      if (column === "scheduled_at") return;
+      await expect(driver.jobGet(malformed.id)).rejects.toThrow(
+        "timestamp is invalid"
+      );
+    });
+  }
+
+  test("logs and skips a stuck job that can't be read at all", async () => {
+    const { database, driver } = await setup();
+    const unreadable = await runningJob(driver);
+    const healthy = await runningJob(driver);
+    database
+      .prepare("UPDATE river_job SET max_attempts = 'many' WHERE id = ?")
+      .run(unreadable.id);
+    const log = { error: vi.fn(), warn: vi.fn() };
+
+    const stuck = await driver.maintenanceGetStuck(
+      await lead(driver),
+      horizon,
+      0n,
+      10,
+      undefined,
+      log
+    );
+    expect(stuck.map(({ id }) => id)).toEqual([healthy.id]);
+    expect(log.error).toHaveBeenCalledExactlyOnceWith(
+      "River skipped a stuck job that it can't read",
+      {
+        error: expect.stringContaining("max_attempts") as string,
+        jobId: unreadable.id.toString(10),
+      }
+    );
+  });
+
+  test("fills a page of stuck jobs past ones that can't be read", async () => {
+    const { database, driver } = await setup();
+    const jobs: SqliteJobRow[] = [];
+    for (let index = 0; index < 6; index++) jobs.push(await runningJob(driver));
+    const ids = jobs.map(({ id }) => id);
+    database
+      .prepare(
+        "UPDATE river_job SET max_attempts = 'many' WHERE id IN (?, ?, ?)"
+      )
+      .run(ids[0]!, ids[1]!, ids[3]!);
+    const leader = await lead(driver);
+    const page = async (afterId: bigint, limit: number) =>
+      (await driver.maintenanceGetStuck(leader, horizon, afterId, limit)).map(
+        ({ id }) => id
+      );
+
+    // A shorter page than the limit would be taken for the last one.
+    expect(await page(0n, 2)).toEqual([ids[2], ids[4]]);
+    expect(await page(ids[4]!, 2)).toEqual([ids[5]]);
+  });
+
+  test("rebuilds the indexes that exist, continuing after one fails", async () => {
+    const { database, driver } = await setup();
+    const leader = await lead(driver);
+    // River's own connection doesn't have this function.
+    database.function("application", { deterministic: true }, (value) => value);
+    database.exec(
+      "CREATE INDEX river_job_bad ON river_job (application(kind))"
+    );
+    const reindex = async () => {
+      const log = { error: vi.fn(), warn: vi.fn() };
+      const outcome = await driver
+        .maintenanceReindex(
+          leader,
+          ["river_job_pkey", "river_job_bad", "river_job_kind"],
+          60_000,
+          new AbortController().signal,
+          log
+        )
+        .catch((error: unknown) => (error as Error).message);
+      return {
+        errors: log.error.mock.calls,
+        outcome,
+        warnings: log.warn.mock.calls,
+      };
+    };
+
+    expect(await reindex()).toEqual({
+      errors: [
+        [
+          "River could not rebuild an index",
+          {
+            error: expect.stringContaining("unknown function: application()"),
+            indexName: "river_job_bad",
+          },
+        ],
+      ],
+      outcome: "SQLite could not rebuild river_job_bad",
+      warnings: [
+        [
+          expect.stringContaining("don't exist"),
+          { indexNames: ["river_job_pkey"] },
+        ],
+      ],
+    });
+
+    database.exec("DROP INDEX river_job_bad");
+    expect(await reindex()).toMatchObject({ errors: [], outcome: 1 });
+    await driver.maintenanceLeaderResign(leader);
+    expect(await reindex()).toMatchObject({ errors: [], outcome: 0 });
   });
 });
 

@@ -21,6 +21,7 @@ import type {
   RuntimeJobCleanupParams,
   RuntimeJobRescue,
   RuntimeLeader,
+  RuntimeLog,
   RuntimeMaintenanceBatch,
   RuntimeNotification,
   RuntimeQueueCleanupParams,
@@ -804,14 +805,16 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
     leader: RuntimeLeader,
     attemptedBefore: Temporal.Instant,
     jobs: readonly RuntimeJobRescue[],
-    options?: InsertDriverOptions<ClientBase | Transaction>
+    options?: InsertDriverOptions<ClientBase | Transaction>,
+    batch?: Pick<RuntimeMaintenanceBatch, "signal">
   ): Promise<number> {
     return maintenanceSql.maintenanceRescue(
       this.#db,
       leader,
       attemptedBefore,
       jobs,
-      options?.tx
+      options?.tx,
+      batch
     );
   }
 
@@ -944,14 +947,16 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
     leader: RuntimeLeader,
     indexes: readonly string[],
     timeoutMs: number | null,
-    signal: AbortSignal
+    signal: AbortSignal,
+    log?: RuntimeLog
   ): Promise<number> {
     return maintenanceSql.maintenanceReindex(
       this.#db,
       leader,
       indexes,
       timeoutMs,
-      signal
+      signal,
+      log
     );
   }
 }

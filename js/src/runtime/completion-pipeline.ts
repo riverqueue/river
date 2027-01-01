@@ -30,6 +30,13 @@ import type { RuntimeContext } from "./context.js";
 import { describeError } from "./failures.js";
 import type { RetryPolicy } from "./settings.js";
 
+/**
+ * Replaces any later retry time, like one that means to never retry. SQLite
+ * compares times as text, which only works for years with four digits, and
+ * clients in Rust can't read times after this second.
+ */
+const LATEST_RETRY = Temporal.Instant.from("9999-12-30T22:00:00Z");
+
 /** Persistence attempts per completion batch before requeueing or dropping. */
 const COMPLETION_ATTEMPTS = 3;
 /** Retry delays between completion attempts: 1 s, 2 s, then 4 s. */
@@ -149,24 +156,44 @@ export class CompletionPipeline {
   }
 
   /**
-   * When a failed attempt runs next, like River for Go's executor: the
-   * worker's retry policy, else the client's, else River's default schedule
-   * when neither gives a time or the time is in the past. A policy that
-   * throws or returns something other than an instant gives no time.
+   * When a failed attempt runs next, like River for Go's executor: by the
+   * worker's retry policy, or the client's when the worker has none or its
+   * policy returns nothing, or River's default schedule. A policy that
+   * throws, or returns anything else that isn't a time from `now` on, is
+   * logged, and the default schedule is used.
    */
   nextRetryAt(
     job: JobRow,
     now: Temporal.Instant,
     workerRetryPolicy?: RetryPolicy
   ): Temporal.Instant {
-    const scheduledAt =
-      policyRetryAt(workerRetryPolicy, job, now) ??
-      policyRetryAt(this.#retryPolicy, job, now);
-    if (
-      scheduledAt !== undefined &&
-      Temporal.Instant.compare(scheduledAt, now) >= 0
-    ) {
-      return scheduledAt;
+    try {
+      // Copies, because the original identifies the attempt being completed.
+      const scheduledAt: unknown =
+        workerRetryPolicy?.({ ...job }, now) ??
+        this.#retryPolicy?.({ ...job }, now);
+      if (scheduledAt !== undefined) {
+        if (!(scheduledAt instanceof Temporal.Instant)) {
+          throw new TypeError("the policy didn't return a Temporal.Instant");
+        }
+        if (Temporal.Instant.compare(scheduledAt, now) < 0) {
+          throw new RangeError(
+            `the policy returned a time in the past: ${scheduledAt.toString()}`
+          );
+        }
+        return Temporal.Instant.compare(scheduledAt, LATEST_RETRY) > 0
+          ? LATEST_RETRY
+          : scheduledAt;
+      }
+    } catch (error: unknown) {
+      this.#context.logger.error(
+        "River retry policy failed; using the default schedule",
+        {
+          error: describeError(error),
+          jobId: job.id.toString(10),
+          jobKind: job.kind,
+        }
+      );
     }
     return defaultNextRetry(job, now, this.#context.random);
   }
@@ -486,22 +513,5 @@ class Semaphore {
       if (next === undefined) this.#available++;
       else next.grant();
     };
-  }
-}
-
-/** A retry policy's time, or undefined when it throws or gives no instant. */
-function policyRetryAt(
-  policy: RetryPolicy | undefined,
-  job: JobRow,
-  now: Temporal.Instant
-): Temporal.Instant | undefined {
-  if (policy === undefined) return undefined;
-  try {
-    // A copy, because the original identifies the attempt being completed.
-    const scheduledAt: unknown = policy({ ...job }, now);
-    return scheduledAt instanceof Temporal.Instant ? scheduledAt : undefined;
-  } catch {
-    // Like a zero time from Go's NextRetry, a failed policy gives no time.
-    return undefined;
   }
 }

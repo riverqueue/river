@@ -158,11 +158,11 @@ export function decodeJobRow(raw: Record<string, unknown>): SqliteJobRow {
 }
 
 /**
- * Decode a `river_job` row like {@link decodeJobRow}, except that an `args`,
- * `attempted_by`, `errors`, `metadata`, `tags`, or `unique_states` value that
- * can't be decoded is left empty and the decode error is returned alongside,
- * as Go's driver does, so one bad row can't fail a claim, a completion batch,
- * or the rescuer. Other fields still throw.
+ * Decode a `river_job` row like {@link decodeJobRow}, except that a JSON,
+ * timestamp, or `unique_states` value that can't be decoded is left empty and
+ * the decode error is returned alongside, so one bad row can't fail a claim, a
+ * completion batch, the scheduler, or the rescuer. A required timestamp that
+ * can't be decoded is the Unix epoch. Other fields still throw.
  */
 export function decodeJobRowPartial(raw: Record<string, unknown>): {
   readonly error?: Error;
@@ -179,6 +179,7 @@ export function decodeJobRowPartial(raw: Record<string, unknown>): {
       return empty;
     }
   };
+  const epoch = Temporal.Instant.fromEpochMilliseconds(0);
   let job: SqliteJobRow;
   try {
     job = {
@@ -186,20 +187,28 @@ export function decodeJobRowPartial(raw: Record<string, unknown>): {
         decodeJson(raw.encoded_args, "args")
       ),
       attempt: count(raw.attempt, "attempt"),
-      attemptedAt: nullableTimestamp(raw.attempted_at, "attempted_at"),
+      attemptedAt: partial(null, () =>
+        nullableTimestamp(raw.attempted_at, "attempted_at")
+      ),
       attemptedBy: partial([], () =>
         nullableStringArray(raw.attempted_by, "attempted_by")
       ),
-      createdAt: parseSqliteTimestamp(raw.created_at, "created_at"),
+      createdAt: partial(epoch, () =>
+        parseSqliteTimestamp(raw.created_at, "created_at")
+      ),
       errors: partial([], () => attemptErrors(raw.errors)),
-      finalizedAt: nullableTimestamp(raw.finalized_at, "finalized_at"),
+      finalizedAt: partial(null, () =>
+        nullableTimestamp(raw.finalized_at, "finalized_at")
+      ),
       id: int64(raw.id, "id"),
       kind: requiredString(raw.kind, "kind"),
       maxAttempts: count(raw.max_attempts, "max_attempts"),
       metadata: partial({}, () => decodeJsonObject(raw.metadata, "metadata")),
       priority: smallInteger(raw.priority, "priority", 1, 4),
       queue: requiredString(raw.queue, "queue"),
-      scheduledAt: parseSqliteTimestamp(raw.scheduled_at, "scheduled_at"),
+      scheduledAt: partial(epoch, () =>
+        parseSqliteTimestamp(raw.scheduled_at, "scheduled_at")
+      ),
       state: jobState(raw.state, "state"),
       tags: partial([], () => nullableStringArray(raw.tags, "tags")),
       uniqueKey: nullableBytes(raw.unique_key, "unique_key"),

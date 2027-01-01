@@ -22,6 +22,12 @@ export function databaseError(
   });
 }
 
+/** What went wrong, as Postgres described it when it did. */
+export function errorReason(error: unknown): string {
+  const cause = error instanceof DatabaseOperationError ? error.cause : error;
+  return cause instanceof Error ? cause.message : String(error);
+}
+
 /** Invalid Postgres driver configuration or input. */
 export function configurationError(
   operation: string,
@@ -90,6 +96,24 @@ const TRANSIENT_SQLSTATES: ReadonlySet<string> = new Set([
   "57P03",
   "57P05",
 ]);
+
+/**
+ * Whether Postgres itself reported a failure, which means that the statement
+ * has ended. Otherwise it may still be running, such as after node-postgres's
+ * `query_timeout`, which ends only the client's wait. Socket errors have codes
+ * such as `EPIPE`, and no SQLSTATE starts with an E.
+ */
+export function isServerError(value: unknown): boolean {
+  let current = value;
+  for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
+    const { code } = current as { readonly code?: unknown };
+    if (typeof code === "string" && /^(?!E)[0-9A-Z]{5}$/.test(code)) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}
 
 /**
  * Message fragments node-postgres and pg-pool use for code-less connection

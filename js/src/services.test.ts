@@ -713,13 +713,15 @@ describe("RuntimeServices", () => {
     let selectedBefore: Temporal.Instant | undefined;
     let rescuedBefore: Temporal.Instant | undefined;
     let rescued: readonly RuntimeJobRescue[] = [];
+    let batch: Pick<RuntimeMaintenanceBatch, "signal"> | undefined;
     const driver: RuntimeDriver = {
       ...serviceDriver(shared),
       maintenanceGetStuck: (_leader, attemptedBefore, afterId) => {
         selectedBefore = attemptedBefore;
         return afterId === 0n ? [stuck] : [];
       },
-      maintenanceRescue: (_leader, attemptedBefore, jobs) => {
+      maintenanceRescue: (_leader, attemptedBefore, jobs, _options, bounds) => {
+        batch = bounds;
         rescuedBefore = attemptedBefore;
         rescued = jobs;
         return jobs.length;
@@ -759,9 +761,13 @@ describe("RuntimeServices", () => {
     const running = services.run(controller.signal);
 
     await waitUntil(() => rescued.length === 1);
+    expect(batch?.signal.aborted).toBe(false);
     controller.abort();
     await running;
 
+    // Stopping cancels a rescue that's blocked. Like in Go, nothing else does.
+    expect(batch?.signal.aborted).toBe(true);
+    expect(batch).not.toHaveProperty("timeoutMs");
     expect(rescuedBefore).toBeDefined();
     expect(rescuedBefore?.equals(selectedBefore ?? now)).toBe(true);
     expect(rescued[0]?.id).toBe(7n);
@@ -1143,6 +1149,48 @@ describe("RuntimeServices", () => {
     expect(events.some(({ kind }) => kind === "maintenance_failed")).toBe(
       false
     );
+  });
+
+  it("keeps running services on time when the system clock is set back", async () => {
+    const shared = new SharedLeadership();
+    const timer = new ManualTimer();
+    let now = Temporal.Instant.from("2026-08-30T12:00:00Z");
+    const horizons: Temporal.Instant[] = [];
+    const driver: RuntimeDriver = {
+      ...serviceDriver(shared),
+      maintenanceSchedule: (_leader, params) => {
+        horizons.push(params.now);
+        return 0;
+      },
+    };
+    const services = new RuntimeServices({
+      client: {} as Client,
+      clientId: "leader",
+      driver,
+      emit: () => Promise.resolve(),
+      maintenance: {
+        electionIntervalMs: 1,
+        jobCleanerIntervalMs: 60_000,
+        queueCleanerIntervalMs: 60_000,
+        rescuerIntervalMs: 60_000,
+        schedulerIntervalMs: 5_000,
+      },
+      now: () => now,
+      periodicJobs: new PeriodicJobs(),
+      rescue: () => Promise.resolve(null),
+      timer,
+    });
+    const controller = new AbortController();
+    const running = services.run(controller.signal);
+    await waitUntil(() => horizons.length === 1);
+
+    now = now.subtract({ hours: 1 });
+    await timer.advance(5_000);
+    await waitUntil(() => horizons.length === 2);
+    controller.abort();
+    await running;
+
+    expect(horizons[1]).toEqual(now);
   });
 
   it("runs backend-specific reindex maintenance on its configured schedule", async () => {

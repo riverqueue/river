@@ -1701,6 +1701,23 @@ describe("Client runtime", () => {
         attemptedAt: oldAttempt,
         maxAttempts: 3,
       },
+      // A request whose time can't be read, which Go wouldn't accept either.
+      {
+        ...fakeJob("known", 210n),
+        attemptedAt: oldAttempt,
+        metadata: { cancel_attempted_at: "soon" },
+      },
+      {
+        ...fakeJob("known", 211n),
+        attemptedAt: oldAttempt,
+        metadata: { cancel_attempted_at: "2026-12-31T15Z" },
+      },
+      // Go's zero time, which means no request.
+      {
+        ...fakeJob("known", 212n),
+        attemptedAt: oldAttempt,
+        metadata: { cancel_attempted_at: "0001-01-01T00:00:00Z" },
+      },
       // A kind with a disabled timeout may legitimately run for hours.
       { ...fakeJob("unbounded", 208n), attemptedAt: oldAttempt },
       // An undecodable payload is rescued even when the timeout is disabled.
@@ -1785,7 +1802,10 @@ describe("Client runtime", () => {
         .add(definition, () => undefined, {
           // Like Go's rescuer, the worker's policy decides once the
           // arguments decode, and the client's otherwise.
-          retryPolicy: (_job, now) => now.add({ seconds: 7 }),
+          retryPolicy: (job, now) =>
+            job.id === 212n
+              ? Temporal.Instant.from("+010000-01-01T00:00:00Z")
+              : now.add({ seconds: 7 }),
           timeout: { milliseconds: 10 },
         })
         .add(
@@ -1806,7 +1826,7 @@ describe("Client runtime", () => {
     overrideRuntimeTiming(client, { now: () => startedAt });
     const run = await client.start();
 
-    await waitUntil(() => rescues.length === 7);
+    await waitUntil(() => rescues.length === 10);
     await run.stop();
 
     expect(rescues).toMatchObject([
@@ -1832,6 +1852,9 @@ describe("Client runtime", () => {
         id: 207n,
         state: "discarded",
       },
+      { finalizedAt: null, id: 210n, state: "retryable" },
+      { finalizedAt: null, id: 211n, state: "retryable" },
+      { finalizedAt: null, id: 212n, state: "retryable" },
       { finalizedAt: null, id: 209n, state: "retryable" },
     ]);
     expect(rescues.some(({ id }) => id === 205n)).toBe(false);
@@ -1847,6 +1870,10 @@ describe("Client runtime", () => {
     expect(
       retry.scheduledAt.epochNanoseconds - retry.error.at.epochNanoseconds
     ).toBe(7_000_000_000n);
+    // A time that's too late becomes the latest one that can be stored.
+    expect(rescues.find(({ id }) => id === 212n)!.scheduledAt).toEqual(
+      Temporal.Instant.from("9999-12-30T22:00:00Z")
+    );
     expect(retryPolicyArgs.has(206n)).toBe(false);
     expect(retryPolicyArgs.get(203n)).toEqual({ invalid: true });
     expect(retryPolicyArgs.get(209n)).toEqual({ invalid: true });
@@ -3182,19 +3209,31 @@ describe("Client runtime", () => {
       fakeJob("throws", 2n),
       fakeJob("past", 3n),
       fakeJob("undecodable", 4n),
+      fakeJob("undecided", 5n),
+      fakeJob("string", 6n),
+      fakeJob("far", 7n),
+      fakeJob("latest", 8n),
     ];
+    const logged: unknown[] = [];
     const now = Temporal.Instant.from("2026-09-01T00:00:00Z");
     const fail = () => {
       throw new Error("try again");
     };
     const workerRetryAt = now.add({ hours: 1 });
     const clientRetryAt = now.add({ hours: 2 });
+    const latestRetryAt = Temporal.Instant.from("9999-12-30T22:00:00Z");
     const client = new Client(driver, {
       clientId: "runtime-test",
       completionBatchSize: 1,
       leaderElectionDisabled: true,
       queues: {
-        default: { maxWorkers: 4, pollInterval: { milliseconds: 10_000 } },
+        default: { maxWorkers: 8, pollInterval: { milliseconds: 10_000 } },
+      },
+      logger: {
+        debug: () => undefined,
+        error: (attributes, message) => logged.push([message, attributes]),
+        info: () => undefined,
+        warn: () => undefined,
       },
       retryPolicy: () => clientRetryAt,
       workers: new Workers()
@@ -3208,6 +3247,18 @@ describe("Client runtime", () => {
           retryPolicy: () => {
             throw new Error("no policy");
           },
+        })
+        .add(defineJob({ kind: "string" }), fail, {
+          retryPolicy: () => "tomorrow" as never,
+        })
+        .add(defineJob({ kind: "far" }), fail, {
+          retryPolicy: () => Temporal.Instant.from("+010000-01-01T00:00:00Z"),
+        })
+        .add(defineJob({ kind: "latest" }), fail, {
+          retryPolicy: () => latestRetryAt,
+        })
+        .add(defineJob({ kind: "undecided" }), fail, {
+          retryPolicy: () => undefined as never,
         })
         .add(
           defineJob({
@@ -3223,21 +3274,43 @@ describe("Client runtime", () => {
     overrideRuntimeTiming(client, { now: () => now });
     const run = await client.start();
 
-    await waitUntil(() => driver.completions.length === 4);
+    await waitUntil(() => driver.completions.length === 8);
     await run.stop();
 
     const scheduledAt = new Map(
       driver.completions.map((item) => [item.id, item.scheduledAt])
     );
     expect(scheduledAt.get(1n)).toEqual(workerRetryAt);
-    expect(scheduledAt.get(2n)).toEqual(clientRetryAt);
-    // A time in the past uses River's default schedule, about a second for
-    // a first attempt.
-    const pastRetry = scheduledAt.get(3n)!;
-    expect(Temporal.Instant.compare(pastRetry, now)).toBe(1);
-    expect(Temporal.Instant.compare(pastRetry, now.add({ seconds: 2 }))).toBe(
-      -1
+    // A time that's too late becomes the latest one that can be stored.
+    expect(scheduledAt.get(7n)).toEqual(latestRetryAt);
+    expect(scheduledAt.get(8n)).toEqual(latestRetryAt);
+    // A policy that fails is logged, and uses River's default schedule, about
+    // a second for a first attempt.
+    for (const id of [2n, 3n, 6n]) {
+      const retry = scheduledAt.get(id)!;
+      expect(Temporal.Instant.compare(retry, now)).toBe(1);
+      expect(Temporal.Instant.compare(retry, now.add({ seconds: 2 }))).toBe(-1);
+    }
+    expect(
+      logged.toSorted((a, b) =>
+        JSON.stringify(a).localeCompare(JSON.stringify(b))
+      )
+    ).toEqual(
+      [
+        ["no policy", "2", "throws"],
+        ["the policy didn't return a Temporal.Instant", "6", "string"],
+        [
+          "the policy returned a time in the past: 2026-08-31T23:59:59Z",
+          "3",
+          "past",
+        ],
+      ].map(([error, jobId, jobKind]) => [
+        "River retry policy failed; using the default schedule",
+        { error, jobId, jobKind },
+      ])
     );
+    // A policy that gives no time leaves the decision to the client.
+    expect(scheduledAt.get(5n)).toEqual(clientRetryAt);
     // Arguments that don't decode leave the decision to the client.
     expect(scheduledAt.get(4n)).toEqual(clientRetryAt);
   });

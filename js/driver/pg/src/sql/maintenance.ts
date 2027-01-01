@@ -8,13 +8,20 @@ import type {
   RuntimeJobCleanupParams,
   RuntimeJobRescue,
   RuntimeLeader,
+  RuntimeLog,
   RuntimeMaintenanceBatch,
   RuntimeQueueCleanupParams,
   RuntimeScheduleParams,
 } from "riverqueue/unstable-driver";
 import type { PgDatabase } from "../database.js";
 import { POSTGRES_IDENTIFIER_MAX_BYTES } from "../database.js";
-import { configurationError, unsupportedError } from "../errors.js";
+import {
+  configurationError,
+  databaseError,
+  errorReason,
+  isServerError,
+  unsupportedError,
+} from "../errors.js";
 import { abortablePromise, PgClientLease } from "../lease.js";
 import type {
   PgJobDeleteBeforeParams,
@@ -166,13 +173,13 @@ export async function jobRescueMany(
       WITH rescued AS (
         SELECT *
         FROM unnest(
-          $1::bigint[], $2::jsonb[], $3::timestamptz[],
+          $1::bigint[], $2::text[], $3::timestamptz[],
           $4::timestamptz[], $5::text[]
         ) AS input(id, error, finalized_at, scheduled_at, state_text)
       )
       UPDATE ${db.table("river_job")} AS river_job
       SET
-        errors = array_append(river_job.errors, rescued.error),
+        errors = array_append(river_job.errors, rescued.error::jsonb),
         finalized_at = rescued.finalized_at,
         scheduled_at = rescued.scheduled_at,
         metadata = river_job.metadata || jsonb_build_object(
@@ -180,6 +187,7 @@ export async function jobRescueMany(
           coalesce(
             CASE
               WHEN jsonb_typeof(river_job.metadata -> 'river:rescue_count') = 'number'
+                AND river_job.metadata ->> 'river:rescue_count' ~ '^[0-9]{1,9}$'
               THEN (river_job.metadata ->> 'river:rescue_count')::int
             END,
             0
@@ -430,7 +438,8 @@ export function maintenanceRescue(
   leader: RuntimeLeader,
   attemptedBefore: Temporal.Instant,
   jobs: readonly RuntimeJobRescue[],
-  tx?: unknown
+  tx?: unknown,
+  batch?: Pick<RuntimeMaintenanceBatch, "signal">
 ): Promise<number> {
   const rescue = (transaction: unknown): Promise<number> =>
     jobRescueMany(
@@ -449,13 +458,7 @@ export function maintenanceRescue(
     );
   const fenced =
     tx === undefined
-      ? withMaintenanceLeader(
-          db,
-          leader,
-          "maintenanceRescue",
-          undefined,
-          rescue
-        )
+      ? withMaintenanceLeader(db, leader, "maintenanceRescue", batch, rescue)
       : withLeaderFenceIn(db, leader, "maintenanceRescue", tx, rescue);
   return fenced.then((count) => count ?? 0);
 }
@@ -650,13 +653,19 @@ export async function indexesExist(
   return new Map(result.rows.map((row) => [row.index_name, row.exists]));
 }
 
-/** Rebuild existing configured indexes with River's artifact safeguards. */
+/**
+ * Rebuild the configured indexes that exist, one at a time, skipping any with
+ * artifacts of an interrupted rebuild. Missing and skipped indexes are logged
+ * to `log`. Like River for Go, an index that can't be rebuilt doesn't keep the
+ * others from it; the call rejects once it has tried them all.
+ */
 export async function maintenanceReindex(
   db: PgDatabase,
   leader: RuntimeLeader,
   indexes: readonly string[],
   timeoutMs: number | null,
-  signal: AbortSignal
+  signal: AbortSignal,
+  log?: RuntimeLog
 ): Promise<number> {
   if (db.pool === null) {
     throw unsupportedError(
@@ -675,21 +684,45 @@ export async function maintenanceReindex(
   }
   if (!(await maintenanceLeaderIsCurrent(db, leader))) return 0;
   const exists = await indexesExist(db, indexes);
+  const missing = indexes.filter((index) => exists.get(index) !== true);
+  if (missing.length > 0) {
+    log?.warn(
+      "River indexes to rebuild don't exist; run migrations or change `reindexerIndexNames`",
+      { indexNames: missing }
+    );
+  }
+  const failed: string[] = [];
   let reindexed = 0;
   for (const index of indexes) {
     if (signal.aborted) throw signal.reason;
-    if (!(await maintenanceLeaderIsCurrent(db, leader))) return reindexed;
     if (exists.get(index) !== true) continue;
-    const artifacts = await indexReindexArtifacts(db, index);
-    if (artifacts.length > 0) continue;
     try {
+      if (!(await maintenanceLeaderIsCurrent(db, leader))) break;
+      const artifacts = await indexReindexArtifacts(db, index);
+      if (artifacts.length > 0) {
+        log?.warn(
+          "River skipped rebuilding an index because an earlier attempt, which likely timed out, left artifacts behind; drop them to have it rebuilt again",
+          { artifactNames: artifacts, indexName: index, timeoutMs }
+        );
+        continue;
+      }
       await reindexOne(db, index, timeoutMs, signal);
       reindexed++;
     } catch (error: unknown) {
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
-      if (signal.aborted) await cleanupReindexArtifacts(db, index);
-      throw error;
+      if (signal.aborted) throw error;
+      log?.error("River could not rebuild an index", {
+        error: errorReason(error),
+        indexName: index,
+      });
+      failed.push(index);
     }
+  }
+  if (failed.length > 0) {
+    throw databaseError(
+      "maintenanceReindex",
+      `Postgres could not rebuild ${failed.join(", ")}`
+    );
   }
   return reindexed;
 }
@@ -721,6 +754,10 @@ async function maintenanceLeaderIsCurrent(
  * replacement (all deletes) for the whole operation, but not against
  * renewal, which updates only `expires_at`. Like Go River, the leader keeps
  * renewing its lease while maintenance is slow or blocked.
+ *
+ * Go has no such step: its maintenance queries run on their own, so one that
+ * starts as the leader loses its lease can still run alongside the next
+ * leader's.
  */
 async function holdLeaderFence(
   db: PgDatabase,
@@ -763,18 +800,24 @@ async function withLeaderFenceIn<T>(
 /**
  * Run `run` in a transaction fenced by `leader`'s exact term, or return null
  * without running it once the lease has moved on. A `batch` bounds every
- * statement with its timeout (`statement_timeout`, or none for `null`), so a
+ * statement with its timeout (`statement_timeout`, or none for `null`; if it's
+ * missing, the connection's own setting stays), so a
  * timed-out batch fails and rolls back like Go's. When the batch's signal
- * aborts, as when its term ends or the client stops, the connection is
- * destroyed, which rolls the transaction back, and the call rejects at
- * once, like a cancelled context in River for Go, so a statement stuck on
- * a half-open socket can't hold up a stop.
+ * aborts, as when its term ends or the client stops, the statement is
+ * cancelled on the server and the connection destroyed, which rolls the
+ * transaction back, and the call rejects at once, like a cancelled context in
+ * River for Go, so a statement stuck on a half-open socket can't hold up a
+ * stop. A statement that only the client gave up on, as with node-postgres's
+ * `query_timeout`, is cancelled in the same way.
  */
 async function withMaintenanceLeader<T>(
   db: PgDatabase,
   leader: RuntimeLeader,
   operation: string,
-  batch: RuntimeMaintenanceBatch | undefined,
+  batch:
+    | (Pick<RuntimeMaintenanceBatch, "signal"> &
+        Partial<RuntimeMaintenanceBatch>)
+    | undefined,
   run: (transaction: PoolClient) => Promise<T>
 ): Promise<T | null> {
   if (db.pool === null) {
@@ -796,7 +839,19 @@ async function withMaintenanceLeader<T>(
   }
   const client = lease.client;
   const signal = batch?.signal;
+  let backend:
+    | { backend_start: string; process_id: number; transaction_start: string }
+    | undefined;
   const destroy = (): void => {
+    // Postgres only notices the destroyed socket once the statement finishes.
+    // Until then the transaction would keep the leader row locked, which
+    // holds up resigning and the next client's election.
+    if (backend !== undefined) {
+      db.cancelBackend(backend.process_id, {
+        backendStart: backend.backend_start,
+        transactionStart: backend.transaction_start,
+      });
+    }
     lease.destroy();
   };
   signal?.addEventListener("abort", destroy, { once: true });
@@ -807,14 +862,28 @@ async function withMaintenanceLeader<T>(
     await step(client.query("BEGIN"));
     transactionStarted = true;
     if (batch !== undefined) {
-      await step(
-        db.query(
+      const result = await step(
+        db.query<NonNullable<typeof backend>>(
           `${operation}Timeout`,
-          "SELECT set_config('statement_timeout', $1::text, true)",
-          [(batch.timeoutMs ?? 0).toString(10)],
+          `
+          SELECT
+            backend_start::text AS backend_start,
+            pg_catalog.pg_backend_pid() AS process_id,
+            CASE WHEN $1::text IS NOT NULL
+              THEN set_config('statement_timeout', $1::text, true)
+            END,
+            now()::text AS transaction_start
+          FROM pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid())
+          `,
+          [
+            batch.timeoutMs === undefined
+              ? null
+              : (batch.timeoutMs ?? 0).toString(10),
+          ],
           { tx: client }
         )
       );
+      backend = result.rows[0];
     }
     const held = await step(holdLeaderFence(db, operation, leader, client));
     if (!held) {
@@ -827,12 +896,12 @@ async function withMaintenanceLeader<T>(
     transactionStarted = false;
     return result;
   } catch (cause: unknown) {
-    if (transactionStarted && !lease.failed && signal?.aborted !== true) {
-      try {
-        await lease.race(client.query("ROLLBACK"));
-      } catch {
-        lease.destroy();
-        throw cause;
+    if (!lease.failed && signal?.aborted !== true) {
+      if (!isServerError(cause)) {
+        // A ROLLBACK would wait behind a statement that's still running.
+        destroy();
+      } else if (transactionStarted) {
+        await lease.race(client.query("ROLLBACK")).catch(destroy);
       }
     }
     throw cause;
@@ -844,7 +913,9 @@ async function withMaintenanceLeader<T>(
 
 /**
  * Reindex one index concurrently on a dedicated connection with a
- * statement timeout, cancelling the statement server side on abort.
+ * statement timeout, cancelling the statement server side on abort, or when
+ * only the client gave up on it. Artifacts of such a rebuild are dropped, but
+ * only once it has started, because others could belong to someone else's.
  */
 async function reindexOne(
   db: PgDatabase,
@@ -856,29 +927,44 @@ async function reindexOne(
   if (signal.aborted) throw signal.reason;
   const lease = new PgClientLease(await db.pool.connect());
   const client = lease.client;
+  let abandoned = false;
+  let processID: number | undefined;
   const abort = () => {
+    abandoned = true;
     // Destroying the socket alone leaves a concurrent reindex running on
     // the server until it next writes to the dead connection.
-    db.cancelBackend(client, REINDEX_STATEMENT);
+    db.cancelBackend(processID, { statementPrefix: REINDEX_STATEMENT });
     lease.destroy();
   };
   let operationError: unknown;
   let operationFailed = false;
+  let started = false;
   try {
     signal.addEventListener("abort", abort, { once: true });
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
     if (signal.aborted) throw signal.reason;
-    await lease.race(
-      client.query("SELECT set_config('statement_timeout', $1::text, false)", [
-        timeoutMs === null ? "0" : timeoutMs.toString(10),
-      ])
+    const backend = await lease.race(
+      db.query<{ process_id: number }>(
+        "maintenanceReindexTimeout",
+        `
+        SELECT
+          pg_catalog.pg_backend_pid() AS process_id,
+          set_config('statement_timeout', $1::text, false)
+        `,
+        [timeoutMs === null ? "0" : timeoutMs.toString(10)],
+        { tx: client }
+      )
     );
+    processID = backend.rows[0]?.process_id;
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
     if (signal.aborted) throw signal.reason;
+    started = true;
     await lease.race(indexReindex(db, index, { tx: client }));
   } catch (error: unknown) {
     operationError = error;
     operationFailed = true;
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
+    if (!signal.aborted && !lease.failed && !isServerError(error)) abort();
   } finally {
     signal.removeEventListener("abort", abort);
   }
@@ -887,7 +973,7 @@ async function reindexOne(
   let resetFailed = false;
   try {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
-    if (!lease.failed && !signal.aborted) {
+    if (!lease.failed && !signal.aborted && !abandoned) {
       await lease.race(client.query("RESET statement_timeout"));
     }
     lease.release();
@@ -896,7 +982,11 @@ async function reindexOne(
     resetFailed = true;
     lease.destroy();
   }
-  if (operationFailed) throw operationError;
+  if (operationFailed) {
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
+    if (started && abandoned) await cleanupReindexArtifacts(db, index);
+    throw operationError;
+  }
   if (resetFailed) throw resetError;
 }
 

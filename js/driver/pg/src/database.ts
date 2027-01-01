@@ -117,14 +117,23 @@ export class PgDatabase {
   /**
    * Best-effort server-side cancellation of the statement an abandoned leased
    * connection is running. The request runs on another pooled connection
-   * and only signals a backend that is still active with a statement starting
-   * with `statementPrefix`. Failures are ignored: the leased socket is
+   * and only signals a backend that is still active and is the one meant,
+   * since Postgres reuses process IDs: by its statement's `statementPrefix`,
+   * or by when it and its transaction started, as a proxy such as PgBouncer
+   * can give the backend to another client in between. Failures are ignored: the leased socket is
    * destroyed regardless, and River's attempt identity guard keeps a
    * statement that commits anyway from overwriting newer work.
+   *
+   * `processID` should come from `pg_backend_pid()` where it can be read first:
+   * node-postgres's own is made up behind such a proxy.
    */
-  cancelBackend(client: PoolClient, statementPrefix: string): void {
+  cancelBackend(
+    processID: unknown,
+    backend:
+      | { readonly backendStart: string; readonly transactionStart: string }
+      | { readonly statementPrefix: string }
+  ): void {
     const pool = this.pool;
-    const processID = (client as { readonly processID?: unknown }).processID;
     if (
       pool === null ||
       typeof processID !== "number" ||
@@ -152,10 +161,17 @@ export class PgDatabase {
               FROM pg_catalog.pg_stat_activity
               WHERE pid = $1::int
                 AND state = 'active'
-                AND left(query, length($2::text)) = $2::text
+                AND ($2::text IS NULL OR left(query, length($2::text)) = $2::text)
+                AND ($3::timestamptz IS NULL OR backend_start = $3::timestamptz)
+                AND ($4::timestamptz IS NULL OR xact_start = $4::timestamptz)
             `,
             types: PG_EXACT_TYPES,
-            values: [processID, statementPrefix],
+            values: [
+              processID,
+              "statementPrefix" in backend ? backend.statementPrefix : null,
+              "backendStart" in backend ? backend.backendStart : null,
+              "transactionStart" in backend ? backend.transactionStart : null,
+            ],
           })
         );
         lease.release();
@@ -301,7 +317,10 @@ export class PgDatabase {
       // Ask Postgres to stop the statement as well: a destroyed socket is
       // only noticed once the statement finishes, so a lock wait would keep
       // running and could still commit.
-      if (cancelPrefix !== undefined) this.cancelBackend(client, cancelPrefix);
+      if (cancelPrefix !== undefined) {
+        const { processID } = client as { readonly processID?: unknown };
+        this.cancelBackend(processID, { statementPrefix: cancelPrefix });
+      }
       lease.destroy();
     };
     signal.addEventListener("abort", abort, { once: true });

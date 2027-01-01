@@ -71,7 +71,7 @@ const MAINTENANCE_START_BACKOFF: BackoffPolicy = Object.freeze({
 const RESCUE_DECISION_CONCURRENCY = 32;
 const SCHEDULER_NOTIFICATION_LOOKAHEAD_MS = 5;
 
-/** Postgres indexes River rebuilds by default to control table bloat. */
+/** Indexes River rebuilds by default to control table bloat. */
 export const REINDEXER_INDEX_NAMES_DEFAULT = Object.freeze([
   "river_job_args_index",
   "river_job_kind",
@@ -637,14 +637,16 @@ export class RuntimeServices {
     let lastRun = Number.NEGATIVE_INFINITY;
     let lastTerm = "";
     while (!signal.aborted) {
-      const now = this.#now();
-      const nowMs = now.epochMilliseconds;
       const term = this.#leader;
       if (term !== null && this.#ownsLeadership(term)) {
         const termKey = `${term.leaderId}\0${term.electedAt.toString()}`;
-        if (termKey !== lastTerm || nowMs - lastRun >= intervalMs) {
+        // The interval is measured on the monotonic clock, like Go's tickers,
+        // so setting the system clock back can't pause the service.
+        const startedAt = this.#timer.now();
+        if (termKey !== lastTerm || startedAt - lastRun >= intervalMs) {
           lastTerm = termKey;
-          lastRun = nowMs;
+          lastRun = startedAt;
+          const now = this.#now();
           const termSignal = this.#termSignal(term, signal);
           await this.#runService(
             name,
@@ -654,7 +656,7 @@ export class RuntimeServices {
           );
         }
       }
-      const elapsed = this.#now().epochMilliseconds - lastRun;
+      const elapsed = this.#timer.now() - lastRun;
       const untilDue =
         term === null || !Number.isFinite(elapsed)
           ? this.#maintenance.electionIntervalMs
@@ -1205,7 +1207,8 @@ export class RuntimeServices {
           attemptedBefore,
           afterId,
           limit,
-          batch
+          batch,
+          this.#logger
         )
       );
       if (jobs.length === 0) break;
@@ -1346,7 +1349,8 @@ export class RuntimeServices {
                   term,
                   this.#maintenance.reindexerIndexNames,
                   this.#maintenance.reindexerTimeoutMs,
-                  termSignal
+                  termSignal,
+                  this.#logger
                 )) ?? 0
               );
             },

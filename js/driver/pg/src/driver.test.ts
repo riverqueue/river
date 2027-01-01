@@ -827,7 +827,12 @@ describe("PgDriver", () => {
     await vi.waitFor(() => expect(canceller.release).toHaveBeenCalledWith());
     const [cancel] = canceller.state.configs;
     expect(cancel?.text).toContain("pg_cancel_backend(pid)");
-    expect(cancel?.values).toEqual([4242, "/* river:jobCompleteMany */"]);
+    expect(cancel?.values).toEqual([
+      4242,
+      "/* river:jobCompleteMany */",
+      null,
+      null,
+    ]);
     expect(leased.query.mock.calls[0]?.[0]).toMatchObject({
       text: expect.stringMatching(/^\/\* river:jobCompleteMany \*\/\n/),
     });
@@ -1127,6 +1132,7 @@ describe("PgDriver", () => {
     } as unknown as Pool;
     const leaseDriver = testPgDriver(pool);
     const failure = new Error("reindex connection terminated");
+    const log = { error: vi.fn(), warn: vi.fn() };
     const reindex = leaseDriver.maintenanceReindex(
       {
         electedAt: CREATED_AT,
@@ -1135,12 +1141,19 @@ describe("PgDriver", () => {
       },
       ["river_job_kind"],
       60_000,
-      new AbortController().signal
+      new AbortController().signal,
+      log
     );
     await vi.waitFor(() => expect(releaseReindex).toBeTypeOf("function"));
     leased.emit("error", failure);
 
-    await expect(reindex).rejects.toBe(failure);
+    await expect(reindex).rejects.toThrow(
+      "Postgres could not rebuild river_job_kind"
+    );
+    expect(log.error).toHaveBeenCalledExactlyOnceWith(
+      "River could not rebuild an index",
+      { error: failure.message, indexName: "river_job_kind" }
+    );
     expect(leased.release).toHaveBeenCalledWith(true);
     leased.emit("end");
     expect(leased.listenerCount("error")).toBe(0);
