@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import {
@@ -237,6 +237,80 @@ describe("SqliteDriver", () => {
     expect(database.prepare("SELECT kind FROM river_job").all()).toEqual([
       { kind: jobA.kind },
     ]);
+  });
+
+  test("matches a batch's rows to its jobs in whatever order they're returned", async () => {
+    const { driver } = await setup();
+    const unique = (byte: number) => ({
+      uniqueKey: new Uint8Array(32).fill(byte),
+      uniqueStates: ["available" as const],
+    });
+    const existing = await driver.jobInsert({
+      args: "existing",
+      kind: "batch",
+      ...unique(1),
+    });
+    const original = StatementSync.prototype.all;
+    const all = vi
+      .spyOn(StatementSync.prototype, "all")
+      .mockImplementation(function (this: StatementSync, ...values) {
+        return Reflect.apply(original, this, values).reverse();
+      });
+    onTestFinished(() => all.mockRestore());
+
+    const results = await driver.jobInsertMany([
+      { args: 0, kind: "batch" },
+      { args: 1, kind: "batch", ...unique(1) },
+      { args: 2, kind: "batch", ...unique(2) },
+      { args: 3, kind: "batch", ...unique(2) },
+      { args: 4, kind: "batch" },
+    ]);
+
+    expect(results.map(({ job, status }) => [job.args, status])).toEqual([
+      [0, "inserted"],
+      ["existing", "duplicate"],
+      [2, "inserted"],
+      [2, "duplicate"],
+      [4, "inserted"],
+    ]);
+    expect(results[1]!.job.id).toBe(existing.job.id);
+  });
+
+  test("inserts a batch with one statement, like Go", async () => {
+    const { driver } = await setup();
+    const unique = (byte: number) => ({
+      uniqueKey: new Uint8Array(32).fill(byte),
+      uniqueStates: ["available" as const],
+    });
+    const existing = await driver.jobInsert({
+      args: {},
+      kind: "existing",
+      ...unique(1),
+    });
+
+    const inserted = await driver.jobInsertMany(
+      Array.from({ length: 2_000 }, (_, index) => ({
+        args: index,
+        kind: "batch",
+        ...(index === 1_000 ? unique(1) : index === 1_001 ? unique(2) : {}),
+      }))
+    );
+
+    expect(inserted.map(({ job }) => job.args)).toEqual(
+      inserted.map((_, index) => (index === 1_000 ? {} : index))
+    );
+    expect(
+      inserted.flatMap(({ status }, index) =>
+        status === "duplicate" ? [index] : []
+      )
+    ).toEqual([1_000]);
+    expect(inserted[1_000]!.job.id).toBe(existing.job.id);
+    expect(inserted[1_001]!.job.uniqueKey).toEqual(unique(2).uniqueKey);
+    // The database's clock stands still during a statement.
+    const createdAt = inserted
+      .filter(({ status }) => status === "inserted")
+      .map(({ job }) => job.createdAt.toString());
+    expect(new Set(createdAt).size).toBe(1);
   });
 
   test("writes insert notifications only for the queues it's given", async () => {

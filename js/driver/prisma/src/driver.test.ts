@@ -172,7 +172,7 @@ describe("PrismaDriver", () => {
     await driver.jobInsertMany([
       fakeInsertParams({
         metadata: { source: "test" },
-        tags: ["urgent"],
+        tags: ["urgent", "high-priority"],
         uniqueKey: Uint8Array.from([1, 2, 3]),
         uniqueStates: ["available", "running"],
       }),
@@ -182,14 +182,14 @@ describe("PrismaDriver", () => {
     const sql = call?.[0] as string;
     const values = call?.slice(1) as unknown[];
     expect(sql).toContain('INSERT INTO "river_job"');
-    expect(sql).toContain("ORDER BY prepared_job_data.input_order");
-    expect(sql).toContain("FROM unnest(");
-    expect(values).toHaveLength(13);
-    expect(values[12]).toEqual([null]);
-    expect(values[3]).toEqual(['{"source":"test"}']);
-    expect(values[8]).toEqual(['["urgent"]']);
-    expect(values[9]).toEqual(["010203"]);
-    expect(values[10]).toEqual(["01000001"]);
+    // A join of the inputs and the inserted rows takes quadratic time.
+    expect(sql).not.toMatch(/\bjoin\b/i);
+    expect(values).toHaveLength(12);
+    expect(values[1]).toEqual([null]);
+    expect(values[4]).toEqual(['{"source":"test"}']);
+    expect(values[9]).toEqual(["urgent,high-priority"]);
+    expect(values[10]).toEqual(["010203"]);
+    expect(values[11]).toEqual(["01000001"]);
   });
 
   it("decodes JSON beyond JavaScript's safe integers exactly", async () => {
@@ -244,8 +244,8 @@ describe("PrismaDriver", () => {
     await driver.notifyInsert(["default"]);
 
     expect(prisma.statements).toHaveBeenCalledOnce();
-    const [sql, , , , metadata] = prisma.statements.mock.calls[0]!;
-    expect(sql).toContain("RETURNING *, false AS conflicted");
+    const [sql, , , , , metadata] = prisma.statements.mock.calls[0]!;
+    expect(sql).toContain("false AS unique_skipped_as_duplicate");
     const nonces = (metadata as string[]).map(
       (text) =>
         (JSON.parse(text) as Record<string, string>)["river:unique_nonce"]

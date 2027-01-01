@@ -420,6 +420,34 @@ describe("PgDriver integration", () => {
     // runner.
   }, 30_000);
 
+  it("returns a batch's jobs in order, with existing ones among them", async () => {
+    const definition = defineJob({ kind: `${filePrefix}_order` });
+    const client = new Client(driver);
+    const item = (index: number) => ({
+      args: { index },
+      job: definition,
+      options: {
+        tags: ["first", "second-tag"],
+        unique: { byArgs: true as const },
+      },
+    });
+    const existing = await client.insertMany([7, 2].map(item));
+
+    const inserted = await client.insertMany(
+      Array.from({ length: 10 }, (_, index) => item(index))
+    );
+
+    expect(inserted.map(({ job }) => job.args)).toEqual(
+      inserted.map((_, index) => ({ index }))
+    );
+    expect(
+      inserted.flatMap(({ job, status }) =>
+        status === "duplicate" ? [job.id] : []
+      )
+    ).toEqual([existing[1]!.job.id, existing[0]!.job.id]);
+    expect(inserted[0]!.job.tags).toEqual(["first", "second-tag"]);
+  });
+
   it("does not conflate active and inactive uniqueness masks", async () => {
     const uniqueKey = Uint8Array.from([7, 7, 7, 7]);
     const results = await driver.jobInsertMany([
