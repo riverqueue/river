@@ -707,13 +707,13 @@ INSERT INTO /* TEMPLATE: schema */river_job(
 ) SELECT
     coalesce(nullif(id, 0), nextval('/* TEMPLATE: schema */river_job_id_seq'::regclass)),
     args,
-    coalesce(nullif(created_at, '0001-01-01 00:00:00 +0000'), now()) AS created_at,
+    CASE WHEN created_at > '0001-01-01 00:00:00 +0000' THEN created_at ELSE now() END AS created_at,
     kind,
     max_attempts,
     coalesce(metadata, '{}'::jsonb) AS metadata,
     priority,
     queue,
-    coalesce(nullif(scheduled_at, '0001-01-01 00:00:00 +0000'), now()) AS scheduled_at,
+    CASE WHEN scheduled_at > '0001-01-01 00:00:00 +0000' THEN scheduled_at ELSE now() END AS scheduled_at,
     state::/* TEMPLATE: schema */river_job_state,
     string_to_array(tags, ',')::varchar(255)[],
     nullif(unique_key, '')::bytea,
@@ -805,6 +805,21 @@ func (q *Queries) JobInsertFastMany(ctx context.Context, db DBTX, arg *JobInsert
 }
 
 const jobInsertFastManyNoReturning = `-- name: JobInsertFastManyNoReturning :execrows
+WITH raw_job_data AS (
+    SELECT
+        unnest($1::text[])::jsonb AS args,
+        unnest($2::timestamptz[]) AS created_at,
+        unnest($3::text[]) AS kind,
+        unnest($4::smallint[]) AS max_attempts,
+        unnest($5::text[])::jsonb AS metadata,
+        unnest($6::smallint[]) AS priority,
+        unnest($7::text[]) AS queue,
+        unnest($8::timestamptz[]) AS scheduled_at,
+        unnest($9::/* TEMPLATE: schema */river_job_state[]) AS state,
+        unnest($10::text[]) AS tags,
+        unnest($11::bytea[]) AS unique_key,
+        unnest($12::integer[]) AS unique_states
+)
 INSERT INTO /* TEMPLATE: schema */river_job(
     args,
     created_at,
@@ -819,20 +834,19 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) SELECT
-    unnest($1::text[])::jsonb,
-    unnest($2::timestamptz[]),
-    unnest($3::text[]),
-    unnest($4::smallint[]),
-    unnest($5::text[])::jsonb,
-    unnest($6::smallint[]),
-    unnest($7::text[]),
-    unnest($8::timestamptz[]),
-    unnest($9::/* TEMPLATE: schema */river_job_state[]),
-
-    string_to_array(unnest($10::text[]), ','),
-
-    nullif(unnest($11::bytea[]), ''),
-    nullif(unnest($12::integer[]), 0)::bit(8)
+    args,
+    CASE WHEN created_at > '0001-01-01 00:00:00 +0000' THEN created_at ELSE now() END AS created_at,
+    kind,
+    max_attempts,
+    metadata,
+    priority,
+    queue,
+    CASE WHEN scheduled_at > '0001-01-01 00:00:00 +0000' THEN scheduled_at ELSE now() END AS scheduled_at,
+    state,
+    string_to_array(tags, ','),
+    nullif(unique_key, ''),
+    nullif(unique_states, 0)::bit(8)
+FROM raw_job_data
 ON CONFLICT (unique_key)
     WHERE unique_key IS NOT NULL
         AND unique_states IS NOT NULL

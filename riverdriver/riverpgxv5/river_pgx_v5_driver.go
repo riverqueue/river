@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -415,19 +416,8 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 		UniqueKey:    make([][]byte, len(params.Jobs)),
 		UniqueStates: make([]int32, len(params.Jobs)),
 	}
-	now := time.Now().UTC()
 	for i := range len(params.Jobs) {
 		params := params.Jobs[i]
-
-		createdAt := now
-		if params.CreatedAt != nil {
-			createdAt = *params.CreatedAt
-		}
-
-		scheduledAt := now
-		if params.ScheduledAt != nil {
-			scheduledAt = *params.ScheduledAt
-		}
 
 		tags := params.Tags
 		if tags == nil {
@@ -436,7 +426,7 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 
 		insertJobsParams.ID[i] = ptrutil.ValOrDefault(params.ID, 0)
 		insertJobsParams.Args[i] = cmp.Or(string(params.EncodedArgs), "{}")
-		insertJobsParams.CreatedAt[i] = createdAt
+		insertJobsParams.CreatedAt[i] = ptrutil.ValOrDefault(params.CreatedAt, time.Time{}) // zero for the database's `now()`
 		insertJobsParams.Kind[i] = params.Kind
 		insertJobsParams.MaxAttempts[i] = int16(min(params.MaxAttempts, math.MaxInt16)) //nolint:gosec
 		metadata := []byte(cmp.Or(string(params.Metadata), "{}"))
@@ -451,7 +441,7 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 		insertJobsParams.Metadata[i] = string(metadata)
 		insertJobsParams.Priority[i] = int16(min(params.Priority, math.MaxInt16)) //nolint:gosec
 		insertJobsParams.Queue[i] = params.Queue
-		insertJobsParams.ScheduledAt[i] = scheduledAt
+		insertJobsParams.ScheduledAt[i] = ptrutil.ValOrDefault(params.ScheduledAt, time.Time{}) // zero for the database's `now()`
 		insertJobsParams.State[i] = string(params.State)
 		insertJobsParams.Tags[i] = strings.Join(tags, ",")
 		insertJobsParams.UniqueKey[i] = sliceutil.FirstNonEmpty(params.UniqueKey)
@@ -483,24 +473,24 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 
 func (e *Executor) JobInsertFastManyNoReturning(ctx context.Context, params *riverdriver.JobInsertFastManyParams) (int, error) {
 	insertJobsParams := make([]*dbsqlc.JobInsertFastManyCopyFromParams, len(params.Jobs))
-	now := time.Now().UTC()
+
+	// Copying can't use a column's default for only some of its rows, so get the
+	// database's time to use for jobs without one.
+	var now time.Time
+	if slices.ContainsFunc(params.Jobs, func(job *riverdriver.JobInsertFastParams) bool {
+		return job.CreatedAt == nil || job.ScheduledAt == nil
+	}) {
+		if err := e.dbtx.QueryRow(ctx, "SELECT now()").Scan(&now); err != nil {
+			return 0, interpretError(err)
+		}
+	}
 
 	for i := range len(params.Jobs) {
 		params := params.Jobs[i]
 
-		createdAt := now
-		if params.CreatedAt != nil {
-			createdAt = *params.CreatedAt
-		}
-
 		metadata := params.Metadata
 		if metadata == nil {
 			metadata = []byte("{}")
-		}
-
-		scheduledAt := now
-		if params.ScheduledAt != nil {
-			scheduledAt = *params.ScheduledAt
 		}
 
 		tags := params.Tags
@@ -510,13 +500,13 @@ func (e *Executor) JobInsertFastManyNoReturning(ctx context.Context, params *riv
 
 		insertJobsParams[i] = &dbsqlc.JobInsertFastManyCopyFromParams{
 			Args:         params.EncodedArgs,
-			CreatedAt:    createdAt,
+			CreatedAt:    ptrutil.ValOrDefault(params.CreatedAt, now),
 			Kind:         params.Kind,
 			MaxAttempts:  int16(min(params.MaxAttempts, math.MaxInt16)), //nolint:gosec
 			Metadata:     metadata,
 			Priority:     int16(min(params.Priority, math.MaxInt16)), //nolint:gosec
 			Queue:        params.Queue,
-			ScheduledAt:  scheduledAt,
+			ScheduledAt:  ptrutil.ValOrDefault(params.ScheduledAt, now),
 			State:        dbsqlc.RiverJobState(params.State),
 			Tags:         tags,
 			UniqueKey:    params.UniqueKey,

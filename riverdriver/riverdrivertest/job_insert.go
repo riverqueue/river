@@ -22,6 +22,7 @@ import (
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/testfactory"
+	"github.com/riverqueue/river/rivershared/util/ptrutil"
 	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivertype"
 )
@@ -89,6 +90,49 @@ func requireStoredJobJSON(ctx context.Context, t *testing.T, exec riverdriver.Ex
 	var stored string
 	require.NoError(t, exec.QueryRow(ctx, fmt.Sprintf("SELECT %s FROM river_job WHERE id = %d", columnSQL, id)).Scan(&stored))
 	requireSameJSON(t, expected, []byte(stored))
+}
+
+// exerciseInsertMissingTimes verifies that jobs inserted without times get the
+// database's, which may differ from this host's, and that others keep theirs.
+// On Postgres, exec must be in a transaction so that now() doesn't change.
+func exerciseInsertMissingTimes(ctx context.Context, t *testing.T, exec riverdriver.Executor, databaseName string, insert func(params *riverdriver.JobInsertFastManyParams) error) {
+	t.Helper()
+
+	if databaseName == riverdriver.DatabaseNameSQLite {
+		t.Skip("SQLite's clock is this host's and doesn't stand still in a transaction")
+	}
+
+	var databaseNow time.Time
+	require.NoError(t, exec.QueryRow(ctx, "SELECT now()").Scan(&databaseNow))
+
+	var (
+		createdAt   = databaseNow.Add(-2 * time.Hour)
+		scheduledAt = databaseNow.Add(-1 * time.Hour)
+		kinds       = []string{"a_neither", "b_created_at", "c_scheduled_at", "d_both"}
+		jobs        = []*riverdriver.JobInsertFastParams{
+			{},
+			{CreatedAt: &createdAt},
+			{ScheduledAt: &scheduledAt},
+			{CreatedAt: &createdAt, ScheduledAt: &scheduledAt},
+		}
+	)
+	for i, job := range jobs {
+		job.EncodedArgs = []byte(`{}`)
+		job.Kind = kinds[i]
+		job.MaxAttempts = rivercommon.MaxAttemptsDefault
+		job.Priority = rivercommon.PriorityDefault
+		job.Queue = rivercommon.QueueDefault
+		job.State = rivertype.JobStateAvailable
+	}
+	require.NoError(t, insert(&riverdriver.JobInsertFastManyParams{Jobs: jobs}))
+
+	for i, kind := range kinds {
+		insertedJobs, err := exec.JobGetByKindMany(ctx, &riverdriver.JobGetByKindManyParams{Kind: []string{kind}})
+		require.NoError(t, err)
+		require.Len(t, insertedJobs, 1)
+		require.WithinDuration(t, ptrutil.ValOrDefault(jobs[i].CreatedAt, databaseNow), insertedJobs[0].CreatedAt, 0)
+		require.WithinDuration(t, ptrutil.ValOrDefault(jobs[i].ScheduledAt, databaseNow), insertedJobs[0].ScheduledAt, 0)
+	}
 }
 
 func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
@@ -248,6 +292,16 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 				expectedMetadata = string(metadata)
 			}
 			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), results[0].Job.ID, "metadata", expectedMetadata)
+		})
+
+		t.Run("MissingTimesUseDatabaseTime", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+			exerciseInsertMissingTimes(ctx, t, exec, bundle.driver.DatabaseName(), func(params *riverdriver.JobInsertFastManyParams) error {
+				_, err := exec.JobInsertFastMany(ctx, params)
+				return err
+			})
 		})
 
 		t.Run("MissingValuesDefaultAsExpected", func(t *testing.T) {
@@ -635,6 +689,16 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
 			require.NoError(t, err)
 			require.Len(t, jobs, 1)
 			requireStoredJobJSON(ctx, t, exec, bundle.driver.DatabaseName(), jobs[0].ID, "metadata", jsonLargeInteger)
+		})
+
+		t.Run("MissingTimesUseDatabaseTime", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+			exerciseInsertMissingTimes(ctx, t, exec, bundle.driver.DatabaseName(), func(params *riverdriver.JobInsertFastManyParams) error {
+				_, err := exec.JobInsertFastManyNoReturning(ctx, params)
+				return err
+			})
 		})
 
 		t.Run("MissingValuesDefaultAsExpected", func(t *testing.T) {
