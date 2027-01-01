@@ -2,8 +2,10 @@ import {
   BackendMismatchError,
   ConfigurationError,
   DatabaseOperationError,
+  LifecycleError,
   UnsupportedCapabilityError,
 } from "riverqueue";
+import type { Pool } from "pg";
 
 /** Backend name recorded on Postgres errors. */
 const POSTGRES_BACKEND = "postgres";
@@ -20,6 +22,28 @@ export function databaseError(
     operation,
     retryable: cause !== undefined && isRetryablePostgresError(cause),
   });
+}
+
+/**
+ * A failure to get a connection from `pool` for an operation, or to keep it: a
+ * {@link LifecycleError} once the application has closed the pool, and
+ * otherwise retryable, whatever the connection failed with.
+ */
+export function connectionError(
+  operation: string,
+  pool: Pick<Pool, "ending">,
+  cause: unknown
+): DatabaseOperationError | LifecycleError {
+  const details = { backend: POSTGRES_BACKEND, operation };
+  return pool.ending
+    ? new LifecycleError(`the pool was closed while ${operation} ran`, {
+        cause,
+        details,
+      })
+    : new DatabaseOperationError(
+        `Postgres operation ${operation} could not reach the database`,
+        { ...details, cause, retryable: true }
+      );
 }
 
 /** What went wrong, as Postgres described it when it did. */

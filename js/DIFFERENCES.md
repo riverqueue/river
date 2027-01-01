@@ -29,6 +29,16 @@ effect, and the other maintenance timeouts don't stop one that has started.
 When an index can't be rebuilt, River emits a `maintenance_failed` event after
 it has tried the others. Go has no events for maintenance.
 
+## Claiming jobs
+
+On Postgres, one statement can claim jobs for several queues, each with its own
+limit. Go's takes one queue at a time. The jobs that it finds for each queue, and
+their order, are the same.
+
+On SQLite, the kinds to claim are bound one by one rather than as a JSON array,
+and the query leaves out Go's `priority >= 0`, which every job meets. SQLite
+finds the jobs through the same index without it.
+
 ## Job completion
 
 The queries are Go's `JobSetStateIfRunningMany` on Postgres, and
@@ -42,13 +52,15 @@ The queries are Go's `JobSetStateIfRunningMany` on Postgres, and
 - On SQLite, a job that has left `running` is left alone when there's no
   metadata to merge, as on Postgres. Go merges an empty object, which adds `{}`
   to metadata that isn't a JSON object.
+- On Postgres, the statement starts with the comment
+  `/* river:jobCompleteMany */`, by which River recognizes it when it has to
+  cancel it after its time limit.
 - A value that isn't used, such as the attempt number when it isn't changing,
   is bound as null. Go's generated code can't, and binds a zero value.
 
 A result that isn't stored because the job is on a later attempt, or is now
 `pending`, is reported as a `job_race` event. Go only logs it.
 
-`completeTx` rejects unless the job was completed by the same attempt, like River
-for Ruby. Go's `JobCompleteTx` also returns a job that was rescued or
-cancelled in the meantime, so its caller has to check the job's state before
-committing.
+`completeTx` rejects unless the job was completed by the same attempt. Go's
+`JobCompleteTx` also returns a job that was rescued or cancelled in the meantime,
+so its caller has to check the job's state before committing.

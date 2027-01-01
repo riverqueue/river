@@ -111,7 +111,8 @@ export class Resumable {
     if (!this.#begin(name, true)) return;
     try {
       this.#pendingCursorSteps.delete(name);
-      await callback(this.#cursors.get(name) ?? null);
+      // A copy, so that only `setCursor` and `checkpoint` change what's saved.
+      await callback(toJsonValue(this.#cursors.get(name) ?? null));
       if (this.#failure !== null) return;
       this.#completedStep = name;
       if (this.#cursors.delete(name)) this.#cursorsDirty = true;
