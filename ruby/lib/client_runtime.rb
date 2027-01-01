@@ -27,6 +27,9 @@ module River
 
     # IDs per query for cancellation requests, like Go.
     CANCELLATION_POLL_BATCH_SIZE = 1_000
+    # How often to try to store a result before giving up or, while the client runs
+    # and the database didn't reject it, starting over.
+    SAVE_TRIES = 3
     # Seconds between checks of running jobs for cancellation requests.
     CANCELLATION_POLL_INTERVAL = 2
     # The same while notifications arrive, in case one is lost.
@@ -82,12 +85,7 @@ module River
       when nil
         now = Time.now.utc
         completed = @driver.job_complete(id: row.id, expected_job: row, finalized_at: now, now: now)
-        case completed
-        when :cancelled
-          finish_failed(row, job, JobCancelError.new, timing, cancelled: true)
-        else
-          publish(EVENT_JOB_COMPLETED, completed, timing) if completed
-        end
+        publish(EVENT_JOB_COMPLETED, completed, timing) if completed
       when JobCancelError
         finish_failed(row, job, error, timing, cancelled: true)
       when JobSnoozeError
@@ -97,7 +95,7 @@ module River
       else
         worker = begin
           resolve_worker(row.kind) if !row.__decode_error && @config.workers.include?(row.kind)
-        rescue => worker_error
+        rescue *CALLBACK_ERRORS => worker_error
           @config.logger.error("River worker initialization failed during finalization: #{worker_error.full_message}")
           nil
         end
@@ -350,6 +348,16 @@ module River
       Time.iso8601(value) != Driver::JobRowDecoder::ZERO_TIME
     end
 
+    # Returns the job of an attempt. If the row's metadata makes that impossible,
+    # returns one without it, and the error that the attempt then fails with.
+    private def build_job(row)
+      [Job.new(@client, row), nil]
+    rescue => error
+      row = row.dup
+      row.metadata = {}
+      [Job.new(@client, row), error]
+    end
+
     private def cancellation_poll_interval(listening:)
       listening ? CANCELLATION_POLL_INTERVAL_LISTENING : CANCELLATION_POLL_INTERVAL
     end
@@ -388,18 +396,19 @@ module River
         @config.error_handler.call(error, job)
       end
       result == :cancel || result == true
-    rescue => handler_error
+    rescue *CALLBACK_ERRORS => handler_error
       @config.logger.error("River error handler failed: #{handler_error.full_message}")
       false
     end
 
     private def execute(row)
       timing = JobTiming.new(Time.now.utc, monotonic_now, row.scheduled_at)
-      job = Job.new(@client, row)
+      job, job_error = build_job(row)
       row = job.__claimed_row
-      worker = nil #: untyped
+      error = worker = nil #: untyped
       begin
         begin
+          raise job_error if job_error
           raise row.__decode_error if row.__decode_error
 
           worker = resolve_worker(row.kind)
@@ -407,52 +416,19 @@ module River
           Thread.handle_interrupt(Interrupted => :immediate, JobCancelError => :immediate) do
             invoke_worker(worker, job)
           end
+        rescue Exception => work_error # standard:disable Lint/RescueException
+          # As with a panic in Go, the attempt fails whatever the error is, or the
+          # job would stay running. A synchronous caller gets errors such as
+          # signals and failed expectations itself.
+          raise if @performing && !work_error.is_a?(StandardError)
+
+          error = work_error
         ensure
           timing.finished_monotonic = monotonic_now
           finish_work(row.id)
         end
 
-        return [:completed, nil] if finish_transactional_completion(row, job, timing)
-
-        finalize_hooks = @config.plugins.any? { |plugin| plugin.respond_to?(:job_finalize) }
-        if finalize_hooks
-          raise JobCancelError if @driver.job_get_cancelled_ids([row.id]).include?(row.id)
-
-          if invoke_plugins(:job_finalize, job, JOB_STATE_COMPLETED).include?(:delete)
-            case @driver.job_delete_if_running(row.id, expected_job: row)
-            when :cancelled then raise JobCancelError
-            when false then merge_late_metadata(row, job.metadata_updates)
-            end
-
-            return [:deleted, nil]
-          end
-        end
-
-        completed_at = Time.now.utc
-        completed = @driver.job_complete(id: row.id, expected_job: row, finalized_at: completed_at, metadata: job.metadata_updates, now: completed_at)
-        case completed
-        when :cancelled then raise JobCancelError
-        when nil then merge_late_metadata(row, job.metadata_updates)
-        else publish(EVENT_JOB_COMPLETED, completed, timing)
-        end
-
-        [:completed, nil]
-      rescue => error
-        return [:completed, nil] if finish_transactional_completion(row, job, timing)
-
-        job.__capture_resumable_metadata!
-        outcome = case error
-        when JobSnoozeError
-          finish_snoozed(row, job, error, timing)
-        when JobCancelError
-          finish_failed(row, job, error, timing, cancelled: true)
-          :cancelled
-        when Interrupted
-          finish_interrupted(row, job, timing)
-        else
-          finish_failed(row, job, error, timing, worker: worker)
-        end
-        [outcome, error]
+        finish(row, job, error, timing, worker)
       ensure
         @mutex.synchronize do
           @running.delete(row.id)
@@ -462,14 +438,39 @@ module River
       end
     end
 
+    # Decides an attempt's outcome once, and stores it. Errors that come from
+    # storing it never become the job's own. Returns the outcome and the error.
+    private def finish(row, job, error, timing, worker)
+      return [:completed, nil] if finish_transactional_completion(row, job, timing)
+
+      unless error
+        outcome, error = finish_successful(row, job, timing)
+        return [outcome, nil] unless error
+      end
+
+      job.__capture_resumable_metadata!
+      outcome = case error
+      when JobSnoozeError
+        finish_snoozed(row, job, error, timing)
+      when JobCancelError
+        finish_failed(row, job, error, timing, cancelled: true)
+        :cancelled
+      when Interrupted
+        finish_interrupted(row, job, timing)
+      else
+        finish_failed(row, job, error, timing, worker: worker)
+      end
+      [outcome, error]
+    end
+
     private def finish_failed(row, job, error, timing, cancelled: false, worker: nil)
       cancelled ||= error_handler_cancel?(error, job)
       now = Time.now.utc
       attempt_error = AttemptError.new(
         at: timing.started_at,
         attempt: row.attempt,
-        error: error.message,
-        trace: Array(error.backtrace).join("\n")
+        error: valid_text(error.message),
+        trace: valid_text(Array(error.backtrace).join("\n"))
       )
       final = cancelled || row.attempt >= job.row.max_attempts || !retry_allowed?(worker, job, error)
       state = if cancelled
@@ -482,15 +483,17 @@ module River
       scheduled_at = final ? nil : next_retry(job.row, error, now, worker: worker)
       state = JOB_STATE_AVAILABLE if scheduled_at && scheduled_at <= now + 5
 
-      updated = @driver.job_set_state_if_running(
-        id: row.id,
-        error: attempt_error,
-        expected_job: row,
-        finalized_at: final ? now : nil,
-        metadata: job.metadata_updates,
-        scheduled_at: scheduled_at,
-        state: state
-      )
+      updated = save(row) do
+        @driver.job_set_state_if_running(
+          id: row.id,
+          error: attempt_error,
+          expected_job: row,
+          finalized_at: final ? now : nil,
+          metadata: job.metadata_updates,
+          scheduled_at: scheduled_at,
+          state: state
+        )
+      end
       event = cancelled ? EVENT_JOB_CANCELLED : EVENT_JOB_FAILED
       updated ? publish(event, updated, timing) : merge_late_metadata(row, job.metadata_updates)
 
@@ -502,14 +505,17 @@ module River
     end
 
     private def finish_interrupted(row, job, timing)
-      interrupted = @driver.job_set_state_if_running(
-        id: row.id,
-        attempt: [row.attempt - 1, 0].max,
-        expected_job: row,
-        metadata: job.metadata_updates,
-        scheduled_at: Time.now.utc,
-        state: JOB_STATE_AVAILABLE
-      )
+      scheduled_at = Time.now.utc
+      interrupted = save(row) do
+        @driver.job_set_state_if_running(
+          id: row.id,
+          attempt: [row.attempt - 1, 0].max,
+          expected_job: row,
+          metadata: job.metadata_updates,
+          scheduled_at: scheduled_at,
+          state: JOB_STATE_AVAILABLE
+        )
+      end
       interrupted ? publish(EVENT_JOB_INTERRUPTED, interrupted, timing) : merge_late_metadata(row, job.metadata_updates)
 
       (interrupted&.state == JOB_STATE_CANCELLED) ? :cancelled : :interrupted
@@ -519,22 +525,53 @@ module River
       scheduled_at = Time.now.utc + error.duration
       state = (error.duration <= 5) ? JOB_STATE_AVAILABLE : JOB_STATE_SCHEDULED
       metadata = job.metadata_updates.merge("snoozes" => next_snooze_count(row.metadata["snoozes"]))
-      updated = @driver.job_set_state_if_running(
-        id: row.id,
-        attempt: [row.attempt - 1, 0].max,
-        expected_job: row,
-        metadata: metadata,
-        scheduled_at: scheduled_at,
-        state: state
-      )
+      updated = save(row) do
+        @driver.job_set_state_if_running(
+          id: row.id,
+          attempt: [row.attempt - 1, 0].max,
+          expected_job: row,
+          metadata: metadata,
+          scheduled_at: scheduled_at,
+          state: state
+        )
+      end
       updated ? publish(EVENT_JOB_SNOOZED, updated, timing) : merge_late_metadata(row, metadata)
       (updated&.state == JOB_STATE_CANCELLED) ? :cancelled : :snoozed
+    end
+
+    # Completes a job whose worker returned. Like Go, does so even if its
+    # cancellation was requested, since the work is done. Returns the outcome, or
+    # an error if a hook fails.
+    private def finish_successful(row, job, timing)
+      if @config.plugins.any? { |plugin| plugin.respond_to?(:job_finalize) }
+        begin
+          delete = invoke_plugins(:job_finalize, job, JOB_STATE_COMPLETED).include?(:delete)
+        rescue *CALLBACK_ERRORS => error
+          return [nil, error]
+        end
+
+        if delete
+          deleted = save(row) { @driver.job_delete_if_running(row.id, expected_job: row) }
+          # The driver keeps a job whose cancellation was requested.
+          unless deleted == :cancelled
+            merge_late_metadata(row, job.metadata_updates) unless deleted
+            return [:deleted, nil]
+          end
+        end
+      end
+
+      completed_at = Time.now.utc
+      completed = save(row) do
+        @driver.job_complete(id: row.id, expected_job: row, finalized_at: completed_at, metadata: job.metadata_updates, now: completed_at)
+      end
+      completed ? publish(EVENT_JOB_COMPLETED, completed, timing) : merge_late_metadata(row, job.metadata_updates)
+      [:completed, nil]
     end
 
     private def finish_transactional_completion(row, job, timing)
       return false unless job.__completion_attempted
 
-      completed = @driver.job_get_by_id(row.id)
+      completed = save(row) { @driver.job_get_by_id(row.id) }
       unless completed
         snapshot = job.__completion_snapshot
         return false unless snapshot
@@ -559,7 +596,7 @@ module River
       # worker commits. Save it without changing the committed state or timestamp.
       # Guard the write too: a retry can happen after the read above.
       metadata = job.metadata_updates
-      completed = @driver.job_metadata_merge(row.id, metadata, completed) || completed unless metadata.empty?
+      completed = save_late_metadata(row) { @driver.job_metadata_merge(row.id, metadata, completed) } || completed unless metadata.empty?
 
       publish(EVENT_JOB_COMPLETED, completed, timing)
       true
@@ -616,6 +653,8 @@ module River
         rescue Interrupted, JobCancelError
           # A late asynchronous interrupt may become pending after work has
           # already finalized. The database transition won that race.
+        rescue Exception => error # standard:disable Lint/RescueException
+          @config.logger.error("River couldn't store the result of job #{row.id}, which stays running until it's rescued: #{error.full_message}")
         end
       end
 
@@ -639,7 +678,7 @@ module River
     # rescued, so its state is already decided. Metadata recorded by the attempt
     # is still stored, unless a later attempt has replaced it.
     private def merge_late_metadata(row, metadata)
-      @driver.job_metadata_merge_for_attempt(row, metadata) unless metadata.empty?
+      save_late_metadata(row) { @driver.job_metadata_merge_for_attempt(row, metadata) } unless metadata.empty?
     end
 
     private def monotonic_now
@@ -877,13 +916,51 @@ module River
 
     private def retry_allowed?(worker, job, error)
       !worker.respond_to?(:retry?) || worker.retry?(job, error)
-    rescue => retry_error
+    rescue *CALLBACK_ERRORS => retry_error
       @config.logger.error("River retry? hook failed; allowing retry: #{retry_error.full_message}")
       true
     end
 
     private def running_count(queue)
       @mutex.synchronize { @running.count { |_id, entry| entry[:queue] == queue } }
+    end
+
+    # Runs the block, which stores part of an attempt's result, and returns what
+    # it returns. Like Go, tries again after failures, with pauses, until the client
+    # stops and then up to three times. If the database rejects the result itself,
+    # that's pointless, so it has three tries without pauses. Raises the error if
+    # it gives up, and always for callers that wait for the result.
+    private def save(row)
+      failures = rejections = 0
+      begin
+        yield
+      rescue => error
+        failures += 1
+        raise if @mutex.synchronize { @performing || @running.none? { |_id, entry| entry[:thread] == Thread.current } }
+
+        # A row that can't be decoded won't change either.
+        rejected = error.is_a?(JobRowDecodeError) || @driver.rejected?(error)
+        rejections += 1 if rejected
+        raise if rejections == SAVE_TRIES || ((failures % SAVE_TRIES).zero? && @mutex.synchronize { @stop_requested })
+
+        delay = rejected ? 0.0 : save_retry_delay(failures)
+        @config.logger.error("River couldn't store the result of job #{row.id} and tries again in #{delay.round(1)} seconds: #{error.full_message}")
+        sleep(delay)
+        retry
+      end
+    end
+
+    # Runs the block, which adds metadata to a job that has stopped running. If
+    # that fails for good, only the metadata is lost.
+    private def save_late_metadata(row, &block)
+      save(row, &block)
+    rescue => error
+      @config.logger.error("River couldn't store the last metadata of job #{row.id}, which had already stopped running: #{error.full_message}")
+      nil
+    end
+
+    private def save_retry_delay(failures)
+      (2.0**((failures - 1) % SAVE_TRIES)) * (0.9 + rand * 0.2)
     end
 
     private def start_cancellation_polling
@@ -960,6 +1037,13 @@ module River
 
     private def wait(duration)
       @mutex.synchronize { @condition.wait(@mutex, duration) unless @stop_requested }
+    end
+
+    # JSON text has to be UTF-8. Like Go, replace what isn't.
+    private def valid_text(text)
+      text = text.to_s
+      text = (text.encoding == Encoding::BINARY) ? text.dup.force_encoding(Encoding::UTF_8) : text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      text.scrub
     end
 
     private def wait_for_queue(queue, duration, generation)

@@ -15,7 +15,7 @@ module River
     def job_get_available: (queue: String, max: Integer, attempted_by: String, ?kinds: Array[String]?, ?now: Time?) -> Array[JobRow]
     def job_claim: (id: Integer, attempted_by: String, ?allow_scheduled: bool, ?now: Time?) -> JobRow?
     def job_get_cancelled_ids: (Array[Integer]) -> Array[Integer]
-    def job_complete: (id: Integer, finalized_at: Time, ?expected_job: JobRow?, ?metadata: Hash[untyped, untyped]?, ?now: Time) -> (JobRow | :cancelled)?
+    def job_complete: (id: Integer, finalized_at: Time, ?expected_job: JobRow?, ?metadata: Hash[untyped, untyped]?, ?now: Time) -> JobRow?
     def job_get_by_kind_and_unique_properties: (Driver::JobGetByKindAndUniquePropertiesParam) -> JobRow?
     def job_get_next_due_id: (String) -> Integer?
     def job_insert: (Driver::JobInsertParams) -> [JobRow, bool]
@@ -46,6 +46,7 @@ module River
     def queue_upsert: (String, ?metadata: Hash[untyped, untyped], ?now: Time?) -> Queue?
     def time_precision: () -> Rational
     def transaction: [T] () { () -> T } -> T
+    def rejected?: (StandardError) -> bool
     def with_statement_limit: [T] (Float | Integer, ?Maintenance::Term?) { () -> T } -> T
 
     # this set of methods is used only in tests
@@ -176,6 +177,9 @@ module River
     end
 
     module Runtime
+      ENCODING_ERRORS: Array[singleton(Exception)]
+      REJECTED_SQLSTATES: Regexp
+      SQLITE_REJECTED_CODES: Array[Integer]
       def runtime_decode_sqlite_job: (untyped) -> JobRow
       def runtime_decode_postgres_job: (untyped) -> JobRow
       @postgres_capabilities_cache: PostgresCapabilities::Cache
@@ -220,6 +224,7 @@ module River
       def queue_upsert: (untyped, ?metadata: untyped, ?now: untyped) -> untyped
 
       def time_precision: () -> Rational
+      def rejected?: (untyped) -> bool
       def with_statement_limit: (untyped, ?untyped) { () -> untyped } -> untyped
 
       private
@@ -227,6 +232,7 @@ module River
       def job_get_by_id: (untyped) -> untyped
       def runtime_append_error: (untyped) -> untyped
       def runtime_cancel_attempted: () -> untyped
+      def runtime_connection_error?: (untyped) -> bool
       def runtime_connection_pool: () -> untyped
       def runtime_cursor_clause: (untyped) -> String
       def runtime_elected_at_predicate: (untyped) -> String
@@ -268,6 +274,7 @@ module River
       def runtime_running_job_predicate: (untyped, ?expected_job: untyped, ?uncancelled: bool) -> String
       def runtime_schedule_postgres: (Time, Integer) -> Array[String]
       def runtime_schedule_sqlite: (Time, Integer) -> Array[String]
+      def runtime_sqlite_code: (untyped) -> Integer?
       def runtime_sqlstate: (untyped) -> untyped
       def runtime_state: (untyped) -> untyped
       def runtime_tag_contains: (untyped) -> untyped

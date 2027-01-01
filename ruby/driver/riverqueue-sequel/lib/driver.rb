@@ -203,6 +203,10 @@ module River::Driver
       runtime_decode_postgres_job(river_job)
     end
 
+    private def runtime_connection_error?(error)
+      error.is_a?(::Sequel::DatabaseConnectionError) || error.is_a?(::Sequel::DatabaseDisconnectError) || error.is_a?(::Sequel::PoolTimeout)
+    end
+
     private def runtime_connection_pool
       @db
     end
