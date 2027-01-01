@@ -4,6 +4,7 @@ import type {
   JobClaimResult,
   JobCompletionCommand,
   JobCompletionResult,
+  JobDeleteManyParams,
   JobListParams,
   JobUpdateParams,
   RuntimeLog,
@@ -507,8 +508,6 @@ function jobListQuery(
       "finalized_at requires only terminal state filters"
     );
   }
-  for (const state of states) validateState(state, "states");
-
   if (params.after !== null) validateInt64(params.after.id, "after.id");
   const values: (bigint | number | string | Uint8Array | null)[] = [
     ...select.values,
@@ -519,19 +518,7 @@ function jobListQuery(
   });
   let sql = `SELECT ${JOB_COLUMNS}${select.sql} FROM river_job WHERE true`;
   if (keyset.after !== null) sql += ` AND ${keyset.after}`;
-  sql = addInFilter(sql, values, "id", params.ids, (value) =>
-    validateInt64(value, "ids")
-  );
-  sql = addInFilter(sql, values, "kind", params.kinds, (value) =>
-    validateName(value, "kinds")
-  );
-  sql = addInFilter(sql, values, "priority", params.priorities, (value) =>
-    validateSmallInteger(value, "priorities", 1, 4)
-  );
-  sql = addInFilter(sql, values, "queue", params.queues, (value) =>
-    validateName(value, "queues")
-  );
-  sql = addInFilter(sql, values, "state", states, (value) => value);
+  sql = addJobFilters(sql, values, params);
   for (const tag of params.tagsAll) {
     sql += " AND EXISTS (SELECT 1 FROM json_each(json(tags)) WHERE value = ?)";
     values.push(tag);
@@ -545,6 +532,55 @@ function jobListQuery(
   sql += ` ORDER BY ${keyset.orderBy} LIMIT ?`;
   values.push(limit);
   return { sql, values };
+}
+
+/** The filters that a list and a bulk delete have in common. */
+function addJobFilters(
+  sql: string,
+  values: (bigint | number | string | Uint8Array | null)[],
+  params: Pick<
+    JobListParams,
+    "ids" | "kinds" | "priorities" | "queues" | "states"
+  >
+): string {
+  sql = addInFilter(sql, values, "id", params.ids, (value) =>
+    validateInt64(value, "ids")
+  );
+  sql = addInFilter(sql, values, "kind", params.kinds, (value) =>
+    validateName(value, "kinds")
+  );
+  sql = addInFilter(sql, values, "priority", params.priorities, (value) =>
+    validateSmallInteger(value, "priorities", 1, 4)
+  );
+  sql = addInFilter(sql, values, "queue", params.queues, (value) =>
+    validateName(value, "queues")
+  );
+  return addInFilter(sql, values, "state", params.states, (value) =>
+    validateState(value, "states")
+  );
+}
+
+/** Delete up to `params.limit` jobs that aren't running, by ID. */
+export function deleteJobs(
+  database: DatabaseSync,
+  params: JobDeleteManyParams
+): readonly SqliteJobRow[] {
+  const values: (bigint | number | string | Uint8Array | null)[] = [];
+  const sql = addJobFilters(
+    "SELECT id FROM river_job WHERE state != 'running'",
+    values,
+    params
+  );
+  // `RETURNING` has no order of its own.
+  return resultStatement(
+    database,
+    `DELETE FROM river_job
+     WHERE id IN (${sql} ORDER BY id ASC LIMIT ?)
+     RETURNING ${JOB_COLUMNS}`
+  )
+    .all(...values, params.limit)
+    .map((raw) => decodeJobRowPartial(raw).job)
+    .sort((left, right) => (left.id < right.id ? -1 : 1));
 }
 
 function jsonContains(actual: JsonValue, expected: JsonValue): boolean {

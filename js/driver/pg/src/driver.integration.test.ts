@@ -692,6 +692,61 @@ describe("PgDriver integration", () => {
     }
   });
 
+  it("deletes or retries a job as another transaction leaves it", async () => {
+    const delayed = {
+      scheduledAt: Temporal.Now.instant().add({ hours: 1 }),
+      state: "retryable",
+    } as const;
+    const claim =
+      "UPDATE river_job SET state = 'running', attempt = 1 WHERE id = $1";
+    const finish =
+      "UPDATE river_job SET state = 'completed', finalized_at = now() WHERE id = $1";
+    const observer = new pg.Client({ connectionString: TEST_DATABASE_URL });
+    await observer.connect();
+    try {
+      for (const [operation, running, change, expected] of [
+        ["jobDelete", false, claim, { status: "running" }],
+        ["jobDelete", true, finish, { status: "deleted" }],
+        ["jobRetry", true, finish, { finalizedAt: null, state: "available" }],
+      ] as const) {
+        const { job } = await driver.jobInsert(
+          insertParams(`${filePrefix}_change`, delayed)
+        );
+        const id = job.id.toString(10);
+        if (running) await pool.query(claim, [id]);
+        const other = await pool.connect();
+        try {
+          await other.query("BEGIN");
+          const { rows } = await other.query<{ pid: number }>(
+            "SELECT pg_backend_pid() AS pid"
+          );
+          await other.query(change, [id]);
+          const result = driver[operation](job.id);
+          await waitFor(async () => {
+            const waiting = await observer.query(
+              `SELECT 1 FROM pg_stat_activity
+               WHERE $1::int = ANY(pg_blocking_pids(pid))`,
+              [rows[0]!.pid]
+            );
+            return (waiting.rowCount ?? 0) > 0;
+          });
+          await other.query("COMMIT");
+
+          expect(await result).toMatchObject(expected);
+        } finally {
+          await other.query("ROLLBACK").catch(() => undefined);
+          other.release();
+        }
+        const stored = await driver.jobGet(job.id);
+        if (operation === "jobDelete" && change !== claim) {
+          expect(stored).toBeNull();
+        }
+      }
+    } finally {
+      await observer.end();
+    }
+  });
+
   it("protects running jobs from deletion", async () => {
     const deletable = await driver.jobInsert(
       insertParams(`${filePrefix}_delete`)

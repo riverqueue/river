@@ -157,7 +157,7 @@ export async function jobDelete(
   const sql = {
     with: `
     WITH job_to_delete AS (
-      SELECT id
+      SELECT *
       FROM ${jobTable}
       WHERE id = $1::bigint
       FOR UPDATE
@@ -166,33 +166,26 @@ export async function jobDelete(
       DELETE FROM ${jobTable} AS river_job
       USING job_to_delete
       WHERE river_job.id = job_to_delete.id
-        AND river_job.state != 'running'
+        AND job_to_delete.state != 'running'
       RETURNING river_job.*
     )
     `,
+    // The locked row decides, not the one that this statement first saw, which
+    // another transaction may have changed while this one waited for the lock.
     text: `
-    SELECT *, false AS was_deleted
-    FROM ${jobTable}
-    WHERE id = $1::bigint
-      AND id NOT IN (SELECT id FROM deleted_job)
+    SELECT *
+    FROM job_to_delete
+    WHERE id NOT IN (SELECT id FROM deleted_job)
     UNION
-    SELECT *, true AS was_deleted
+    SELECT *
     FROM deleted_job
     `,
   };
-  const result = await db.query<PgJobRow & { was_deleted: boolean }>(
-    "jobDelete",
-    sql,
-    [id.toString(10)],
-    options
+  const job = mapOneJobPartial(
+    await db.query<PgJobRow>("jobDelete", sql, [id.toString(10)], options)
   );
-  const row = result.rows[0];
-  if (row === undefined) return { status: "not_found" };
-
-  const job = toJobRowPartial(row).job;
-  return row.was_deleted
-    ? { job, status: "deleted" }
-    : { job, status: "running" };
+  if (job === null) return { status: "not_found" };
+  return { job, status: job.state === "running" ? "running" : "deleted" };
 }
 
 /** Delete a bounded, explicitly authorized set of non-running jobs. */
@@ -223,20 +216,18 @@ export async function jobDeleteMany(
     );
   }
   const jobTable = db.table("river_job");
+  const values: unknown[] = [];
+  const where = jobFilters(db, params, values);
+  values.push(params.limit);
   const result = await db.query<PgJobRow>(
     "jobDeleteMany",
     {
       with: `
       WITH jobs_to_delete AS (
         SELECT id FROM ${jobTable}
-        WHERE state != 'running'
-          AND (cardinality($1::bigint[]) = 0 OR id = ANY($1::bigint[]))
-          AND (cardinality($2::text[]) = 0 OR kind = ANY($2::text[]))
-          AND (cardinality($3::smallint[]) = 0 OR priority = ANY($3::smallint[]))
-          AND (cardinality($4::text[]) = 0 OR queue = ANY($4::text[]))
-          AND (cardinality($5::text[]) = 0 OR state::text = ANY($5::text[]))
+        WHERE ${[...where, "state != 'running'"].join("\n          AND ")}
         ORDER BY id ASC
-        LIMIT $6::int
+        LIMIT $${values.length}::int
         FOR UPDATE SKIP LOCKED
       ),
       deleted AS (
@@ -250,14 +241,7 @@ export async function jobDeleteMany(
       SELECT * FROM deleted ORDER BY id ASC
       `,
     },
-    [
-      params.ids.map((id) => id.toString(10)),
-      params.kinds,
-      params.priorities,
-      params.queues,
-      params.states,
-      params.limit,
-    ],
+    values,
     options
   );
   return result.rows.map((row) => toJobRowPartial(row).job);
@@ -546,6 +530,42 @@ export async function jobCompleteMany(
   });
 }
 
+/**
+ * The conditions of a list or bulk delete for the filters in use, like in Go,
+ * whose values are added to `values`. Equality with a single state lets
+ * Postgres use the order of an index whose first column is `state`, which `ANY`
+ * doesn't.
+ */
+function jobFilters(
+  db: PgDatabase,
+  params: Pick<
+    JobListParams,
+    "ids" | "kinds" | "priorities" | "queues" | "states"
+  >,
+  values: unknown[]
+): string[] {
+  const where: string[] = [];
+  const any = (column: string, type: string, filter: readonly unknown[]) => {
+    if (filter.length === 0) return;
+    where.push(`${column} = ANY($${values.push(filter)}::${type}[])`);
+  };
+  any(
+    "id",
+    "bigint",
+    params.ids.map((id) => id.toString(10))
+  );
+  any("kind", "text", params.kinds);
+  any("priority", "smallint", params.priorities);
+  any("queue", "text", params.queues);
+  const jobState = db.type("river_job_state");
+  if (params.states.length === 1) {
+    where.push(`state = $${values.push(params.states[0])}::${jobState}`);
+  } else {
+    any("state", jobState, params.states);
+  }
+  return where;
+}
+
 /** List jobs through a fixed parameterized filter grammar. */
 export async function jobList(
   db: PgDatabase,
@@ -554,60 +574,45 @@ export async function jobList(
 ): Promise<readonly JobRow[]> {
   validateLimit(params.limit, "job list maximum");
   const keyset = jobListKeyset(validateJobListOrder(params));
-  const field = keyset.timeField;
-  const sql = jobListKeysetSql(keyset, (value) =>
-    typeof value === "bigint" ? "$10::bigint" : "$9::timestamptz"
+  const values: unknown[] = [];
+  const where = jobFilters(db, params, values);
+  // An explicit non-null finalized time matches the partial index for finalized
+  // states.
+  const [state] = params.states;
+  if (
+    keyset.timeField === "finalized_at" &&
+    params.states.length === 1 &&
+    (state === "cancelled" || state === "completed" || state === "discarded")
+  ) {
+    where.push("finalized_at IS NOT NULL");
+  }
+  if (params.tagsAll.length > 0) {
+    where.push(`tags @> $${values.push(params.tagsAll)}::varchar[]`);
+  }
+  if (params.tagsAny.length > 0) {
+    where.push(`tags && $${values.push(params.tagsAny)}::varchar[]`);
+  }
+  if (params.metadata !== null) {
+    const metadata = JSON.stringify(params.metadata);
+    where.push(`metadata @> $${values.push(metadata)}::jsonb`);
+  }
+  const { after, orderBy } = jobListKeysetSql(keyset, (value) =>
+    typeof value === "bigint"
+      ? `$${values.push(value.toString(10))}::bigint`
+      : `$${values.push(instantParameter(value))}::timestamptz`
   );
-  const jobState = db.type("river_job_state");
-  // Like River's Go list builder: equality on a single state lets
-  // Postgres use an index's time ordering (ANY does not fix the state),
-  // and an explicit non-null finalized time matches the partial index for
-  // finalized states.
-  const singleState =
-    params.states.length === 1 ? (params.states[0] ?? null) : null;
-  const statePredicate =
-    singleState === null
-      ? `(cardinality($4::text[]) = 0 OR state = ANY($4::text[]::${jobState}[]))`
-      : `state = $4::${jobState}` +
-        (field === "finalized_at" &&
-        (singleState === "cancelled" ||
-          singleState === "completed" ||
-          singleState === "discarded")
-          ? " AND finalized_at IS NOT NULL"
-          : "");
+  if (after !== null) where.push(after);
+  values.push(params.limit);
   const result = await db.query<PgJobRow>(
     "jobList",
     `
       SELECT *
       FROM ${db.table("river_job")}
-      WHERE (cardinality($1::bigint[]) = 0 OR id = ANY($1::bigint[]))
-        AND (cardinality($2::text[]) = 0 OR kind = ANY($2::text[]))
-        AND (cardinality($3::text[]) = 0 OR queue = ANY($3::text[]))
-        AND ${statePredicate}
-        AND (cardinality($5::smallint[]) = 0 OR priority = ANY($5::smallint[]))
-        AND (cardinality($6::varchar[]) = 0 OR tags @> $6::varchar[])
-        AND (cardinality($7::varchar[]) = 0 OR tags && $7::varchar[])
-        AND ($8::jsonb IS NULL OR metadata @> $8::jsonb)
-        AND ($9::timestamptz IS NULL OR $10::bigint IS NULL OR true)
-        AND ${sql.after ?? "true"}
-      ORDER BY ${sql.orderBy}
-      LIMIT $11::int
+      WHERE ${where.length === 0 ? "true" : where.join("\n        AND ")}
+      ORDER BY ${orderBy}
+      LIMIT $${values.length}::int
     `,
-    [
-      params.ids.map((id) => id.toString(10)),
-      params.kinds,
-      params.queues,
-      singleState ?? params.states,
-      params.priorities,
-      params.tagsAll,
-      params.tagsAny,
-      params.metadata === null ? null : JSON.stringify(params.metadata),
-      instantParameter(
-        keyset.after?.kind === "time" ? keyset.after.time : undefined
-      ),
-      params.after?.id.toString(10) ?? null,
-      params.limit,
-    ],
+    values,
     options
   );
   return result.rows.map((row) => toJobRowPartial(row).job);
@@ -806,7 +811,7 @@ export async function jobRetryWithOptions(
   const sql = {
     with: `
     WITH job_to_update AS (
-      SELECT id
+      SELECT *
       FROM ${jobTable}
       WHERE id = $1::bigint
       FOR UPDATE
@@ -825,24 +830,19 @@ export async function jobRetryWithOptions(
         scheduled_at = coalesce($2::timestamptz, now())
       FROM job_to_update
       WHERE river_job.id = job_to_update.id
-        AND river_job.state != 'running'
+        AND job_to_update.state != 'running'
         AND NOT (
-          river_job.state = 'available'
-          AND river_job.scheduled_at < coalesce($2::timestamptz, now())
+          job_to_update.state = 'available'
+          AND job_to_update.scheduled_at < coalesce($2::timestamptz, now())
         )
       RETURNING river_job.*
     )
     `,
-    // Like a cancel's, the fallback read locks the row so that a retry that
-    // lost a race returns the committed row.
+    // Like for a delete, the locked row decides.
     text: `
-    SELECT * FROM (
-      SELECT *
-      FROM ${jobTable}
-      WHERE id = $1::bigint
-      FOR UPDATE
-    ) AS fallback_job
-    WHERE fallback_job.id NOT IN (SELECT id FROM updated_job)
+    SELECT *
+    FROM job_to_update
+    WHERE id NOT IN (SELECT id FROM updated_job)
     UNION
     SELECT updated_job.*
     FROM updated_job

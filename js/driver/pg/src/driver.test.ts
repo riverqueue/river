@@ -1275,12 +1275,12 @@ describe("PgDriver", () => {
   });
 
   it("returns discriminated delete results", async () => {
-    pgClient.state.rows = [fakePgRow({ was_deleted: true })];
+    pgClient.state.rows = [fakePgRow()];
     await expect(driver.jobDelete(1n)).resolves.toMatchObject({
       status: "deleted",
     });
 
-    pgClient.state.rows = [fakePgRow({ state: "running", was_deleted: false })];
+    pgClient.state.rows = [fakePgRow({ state: "running" })];
     await expect(driver.jobDelete(1n)).resolves.toMatchObject({
       status: "running",
     });
@@ -1314,7 +1314,24 @@ describe("PgDriver", () => {
     expect(config.text).toContain("FOR UPDATE SKIP LOCKED");
     expect(config.text).toContain("state != 'running'");
     expect(config.text).toContain("ORDER BY id ASC");
-    expect(config.values).toEqual([["5"], [], [], [], [], 100]);
+    // Only the filters in use are in the query.
+    expect(config.text).toContain("WHERE id = ANY($1::bigint[])\n");
+    expect(config.text).not.toContain("kind");
+    expect(config.values).toEqual([["5"], 100]);
+
+    await driver.jobDeleteMany({
+      all: false,
+      ids: [],
+      kinds: ["a", "b"],
+      limit: 7,
+      priorities: [1],
+      queues: ["q"],
+      states: ["completed"],
+    });
+    const filtered = pgClient.state.configs.at(-1)!;
+    // Casting the column to text would keep Postgres from using an index on it.
+    expect(filtered.text).toContain('state = $4::"river_job_state"\n');
+    expect(filtered.values).toEqual([["a", "b"], [1], ["q"], "completed", 7]);
 
     await expect(
       driver.jobDeleteMany({
@@ -1715,11 +1732,21 @@ describe("PgDriver", () => {
 
     const config = pgClient.state.configs[0]!;
     expect(config.text).toContain("scheduled_at DESC, id DESC");
-    expect(config.text).toContain("metadata @> $8::jsonb");
-    expect(config.text).toContain("scheduled_at < $9::timestamptz");
-    expect(config.values![7]).toBe('{"tenant":"acme"}');
-    expect(config.values![8]).toBe(SCHEDULED_AT.toString());
-    expect(config.values![9]).toBe("40");
+    expect(config.text).toContain("metadata @> $7::jsonb");
+    expect(config.text).toContain("scheduled_at < $8::timestamptz");
+    expect(config.values).toEqual([
+      ["sort"],
+      [1],
+      ["default"],
+      "available",
+      ["alpha"],
+      ["beta"],
+      '{"tenant":"acme"}',
+      SCHEDULED_AT.toString(),
+      SCHEDULED_AT.toString(),
+      "40",
+      20,
+    ]);
   });
 
   it("filters one state by equality and finalized lists by the partial index", async () => {
@@ -1755,23 +1782,20 @@ describe("PgDriver", () => {
       [completed, "completed"],
       [discarded, "discarded"],
     ] as const) {
-      expect(config!.text).toContain(
-        'state = $4::"river_job_state" AND finalized_at IS NOT NULL'
+      expect(config!.text).toMatch(
+        /state = \$1::"river_job_state"\s+AND finalized_at IS NOT NULL/
       );
       expect(config!.text).toContain("ORDER BY finalized_at DESC, id DESC");
-      expect(config!.values![3]).toBe(state);
+      expect(config!.values).toEqual([state, 20]);
     }
-    expect(running!.text).toContain('state = $4::"river_job_state"\n');
+    expect(running!.text).toContain('state = $1::"river_job_state"\n');
     expect(running!.text).not.toContain("finalized_at IS NOT NULL");
-    expect(byId!.text).toContain('state = $4::"river_job_state"\n');
+    expect(byId!.text).toContain('state = $1::"river_job_state"\n');
     expect(byId!.text).not.toContain("finalized_at IS NOT NULL");
-    for (const config of [many, none]) {
-      expect(config!.text).toContain(
-        'state = ANY($4::text[]::"river_job_state"[])'
-      );
-    }
-    expect(many!.values![3]).toEqual(["completed", "discarded"]);
-    expect(none!.values![3]).toEqual([]);
+    expect(many!.text).toContain('state = ANY($1::"river_job_state"[])');
+    expect(many!.values).toEqual([["completed", "discarded"], 20]);
+    expect(none!.text).toContain("WHERE true\n");
+    expect(none!.values).toEqual([20]);
   });
 
   it("chooses time ordering from the first requested state", async () => {
