@@ -145,11 +145,15 @@ WHERE state = @state;
 -- Notes on JobDelete:
 --
 -- Running jobs are left alone.
+--
+-- Everything is decided from the locked row because that's the job's latest
+-- version. The table's own row is from when the statement started, and may be
+-- outdated if the statement had to wait for another transaction's lock.
 ;
 
 -- name: JobDelete :one
 WITH job_to_delete AS (
-    SELECT id
+    SELECT *
     FROM /* TEMPLATE: schema */river_job
     WHERE river_job.id = @id
     FOR UPDATE
@@ -159,13 +163,12 @@ deleted_job AS (
     FROM /* TEMPLATE: schema */river_job
     USING job_to_delete
     WHERE river_job.id = job_to_delete.id
-        AND river_job.state != 'running'
+        AND job_to_delete.state != 'running'
     RETURNING river_job.*
 )
 SELECT *
-FROM /* TEMPLATE: schema */river_job
-WHERE id = @id::bigint
-    AND id NOT IN (SELECT id FROM deleted_job)
+FROM job_to_delete
+WHERE id NOT IN (SELECT id FROM deleted_job)
 UNION
 SELECT *
 FROM deleted_job;
@@ -209,7 +212,9 @@ WHERE river_job.id = ANY(ARRAY(
 -- Notes on JobDeleteMany:
 --
 -- The last `SELECT` is necessary because there's no other way to define the order
--- records come back in from a `DELETE` statement.
+-- records come back in from a `DELETE` statement. It reads the deleted rows
+-- because the table's own rows are from when the statement started, and may be
+-- outdated if another transaction changed them before they were locked.
 ;
 
 -- name: JobDeleteMany :many
@@ -229,8 +234,7 @@ deleted_jobs AS (
     RETURNING *
 )
 SELECT *
-FROM /* TEMPLATE: schema */river_job
-WHERE id IN (SELECT id FROM deleted_jobs)
+FROM deleted_jobs
 ORDER BY /* TEMPLATE_BEGIN: order_by_clause */ id /* TEMPLATE_END */;
 
 -- Notes on JobGetAvailable:
@@ -617,11 +621,15 @@ WHERE river_job.id = updated_job.id
 --
 -- Running jobs are left alone, as are jobs that are already available with a prior
 -- `scheduled_at`.
+--
+-- Everything is decided from the locked row because that's the job's latest
+-- version. The table's own row is from when the statement started, and may be
+-- outdated if the statement had to wait for another transaction's lock.
 ;
 
 -- name: JobRetry :one
 WITH job_to_update AS (
-    SELECT id
+    SELECT *
     FROM /* TEMPLATE: schema */river_job
     WHERE river_job.id = @id
     FOR UPDATE
@@ -630,26 +638,22 @@ updated_job AS (
     UPDATE /* TEMPLATE: schema */river_job
     SET
         state = 'available',
-        max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END,
+        max_attempts = CASE WHEN river_job.attempt = river_job.max_attempts THEN river_job.max_attempts + 1 ELSE river_job.max_attempts END,
         finalized_at = NULL,
-        metadata = metadata - 'cancel_attempted_at',
+        metadata = river_job.metadata - 'cancel_attempted_at',
         scheduled_at = coalesce(sqlc.narg('now')::timestamptz, now())
     FROM job_to_update
     WHERE river_job.id = job_to_update.id
-        AND river_job.state != 'running'
+        AND job_to_update.state != 'running'
         AND NOT (
-            river_job.state = 'available'
-            AND river_job.scheduled_at < coalesce(sqlc.narg('now')::timestamptz, now())
+            job_to_update.state = 'available'
+            AND job_to_update.scheduled_at < coalesce(sqlc.narg('now')::timestamptz, now())
         )
     RETURNING river_job.*
 )
-SELECT * FROM (
-    SELECT *
-    FROM /* TEMPLATE: schema */river_job
-    WHERE id = @id::bigint
-    FOR UPDATE
-) AS fallback_job
-WHERE fallback_job.id NOT IN (SELECT id FROM updated_job)
+SELECT *
+FROM job_to_update
+WHERE id NOT IN (SELECT id FROM updated_job)
 UNION
 SELECT *
 FROM updated_job;

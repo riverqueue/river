@@ -299,7 +299,7 @@ func (e *Executor) JobDelete(ctx context.Context, params *riverdriver.JobDeleteP
 	if job.State == dbsqlc.RiverJobStateRunning {
 		return nil, rivertype.ErrJobRunning
 	}
-	return jobRowFromInternal(job)
+	return jobRowFromInternal((*dbsqlc.RiverJob)(job))
 }
 
 func (e *Executor) JobDeleteBefore(ctx context.Context, params *riverdriver.JobDeleteBeforeParams) (int, error) {
@@ -330,7 +330,9 @@ func (e *Executor) JobDeleteMany(ctx context.Context, params *riverdriver.JobDel
 	if err != nil {
 		return nil, interpretError(err)
 	}
-	return sliceutil.MapError(jobs, jobRowFromInternal)
+	return sliceutil.MapError(jobs, func(job *dbsqlc.JobDeleteManyRow) (*rivertype.JobRow, error) {
+		return jobRowFromInternal((*dbsqlc.RiverJob)(job))
+	})
 }
 
 func (e *Executor) JobGetAvailable(ctx context.Context, params *riverdriver.JobGetAvailableParams) (*riverdriver.JobGetAvailableResult, error) {
@@ -646,7 +648,7 @@ func (e *Executor) JobRetry(ctx context.Context, params *riverdriver.JobRetryPar
 	if err != nil {
 		return nil, interpretError(err)
 	}
-	return jobRowFromInternal(job)
+	return jobRowFromInternal((*dbsqlc.RiverJob)(job))
 }
 
 func (e *Executor) JobSchedule(ctx context.Context, params *riverdriver.JobScheduleParams) ([]*riverdriver.JobScheduleResult, error) {

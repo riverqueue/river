@@ -271,6 +271,12 @@ func ExerciseClient[TTx any](ctx context.Context, t *testing.T,
 
 	exerciseClientJobDeleteManyWhere(ctx, t, driverWithSchema)
 	exerciseClientJobUpdate(ctx, t, driverWithSchema)
+
+	t.Run("JobDeleteRetryRace", func(t *testing.T) {
+		t.Parallel()
+
+		exerciseJobDeleteRetryRace(ctx, t, driverWithSchema)
+	})
 	t.Run("SupersededAttempt", func(t *testing.T) {
 		t.Parallel()
 
