@@ -9,7 +9,15 @@
 mod support;
 
 use jiff::{SignedDuration as Duration, Timestamp};
-use riverqueue::{Client, JobListCursor, JobListOrderBy, JobListParams, JobState, SortDirection};
+use riverqueue::{
+    Client, InsertOpts, JobArgs, JobDeleteManyParams, JobListCursor, JobListOrderBy, JobListParams,
+    JobState, SortDirection,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, JobArgs, Serialize)]
+#[river(kind = "job_list_tags")]
+struct TagArgs {}
 
 /// A job to seed, with the time fields job lists order by.
 #[derive(Clone, Copy)]
@@ -109,6 +117,53 @@ async fn assert_pagination(
         }
         assert_eq!(got, want, "{direction:?} pagination");
     }
+}
+
+async fn list_ids(client: &Client, params: JobListParams) -> Vec<i64> {
+    let listed = client.jobs().list(params).await.unwrap();
+    listed.jobs.iter().map(|job| job.id).collect()
+}
+
+/// Completed jobs, two of them finalized at the same time, and others without
+/// that time. A bulk delete leaves out the running one.
+fn seeds_to_delete() -> [Seed; 6] {
+    [
+        Seed::new(JobState::Available),
+        Seed::new(JobState::Completed).finalized(at(Duration::from_secs(1))),
+        Seed::new(JobState::Completed).finalized(now()),
+        Seed::new(JobState::Running),
+        Seed::new(JobState::Completed).finalized(at(Duration::from_secs(1))),
+        Seed::new(JobState::Available),
+    ]
+}
+
+/// Deletes the first three jobs by `finalized_at`, the time field of completed
+/// jobs, and returns their IDs.
+async fn delete_three_by_time(client: &Client, direction: SortDirection) -> Vec<i64> {
+    let params = JobListParams::default()
+        .states([JobState::Completed, JobState::Running, JobState::Available])
+        .order_by(JobListOrderBy::Time)
+        .direction(direction)
+        .limit(3);
+    let deleted = client
+        .jobs()
+        .delete_many(JobDeleteManyParams::matching(params))
+        .await
+        .unwrap();
+    deleted.iter().map(|job| job.id).collect()
+}
+
+/// Inserts a job tagged "one" and "two", one tagged "two" and "three", and one
+/// without tags. Returns the IDs of the tagged ones.
+async fn insert_tagged(client: &Client) -> [i64; 2] {
+    let jobs = [&["one", "two"][..], &["two", "three"], &[]].map(|tags| {
+        (
+            TagArgs {},
+            InsertOpts::default().with_tags(tags.iter().copied()),
+        )
+    });
+    let inserted = client.insert_many(jobs).await.unwrap();
+    [inserted[0].id(), inserted[1].id()]
 }
 
 /// Defines each scenario for one backend's `Fixture`.
@@ -238,6 +293,74 @@ macro_rules! scenarios {
 
             fixture.cleanup().await;
         }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn deletes_in_ascending_time_order() {
+            let fixture = Fixture::new().await;
+            let ids = fixture.insert(&seeds_to_delete()).await;
+            let deleted = delete_three_by_time(&fixture.client, SortDirection::Ascending).await;
+            assert_eq!(deleted, [ids[2], ids[1], ids[4]]);
+            assert_eq!(
+                list_ids(&fixture.client, JobListParams::default()).await,
+                [ids[0], ids[3], ids[5]]
+            );
+            fixture.cleanup().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn deletes_in_descending_time_order() {
+            let fixture = Fixture::new().await;
+            let ids = fixture.insert(&seeds_to_delete()).await;
+            let deleted = delete_three_by_time(&fixture.client, SortDirection::Descending).await;
+            assert_eq!(deleted, [ids[5], ids[0], ids[4]]);
+            assert_eq!(
+                list_ids(&fixture.client, JobListParams::default()).await,
+                [ids[1], ids[2], ids[3]]
+            );
+            fixture.cleanup().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn filters_by_tags() {
+            let fixture = Fixture::new().await;
+            let client = &fixture.client;
+            let [one_two, two_three] = insert_tagged(client).await;
+            let params = JobListParams::default;
+            assert_eq!(
+                list_ids(client, params().tags_all(["two"])).await,
+                [one_two, two_three]
+            );
+            assert_eq!(
+                list_ids(client, params().tags_all(["two", "one"])).await,
+                [one_two]
+            );
+            assert_eq!(
+                list_ids(client, params().tags_any(["one", "three"])).await,
+                [one_two, two_three]
+            );
+            assert_eq!(
+                list_ids(client, params().tags_any(["three", "four"])).await,
+                [two_three]
+            );
+            fixture.cleanup().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn combines_filters() {
+            let fixture = Fixture::new().await;
+            let client = &fixture.client;
+            let [one_two, _] = insert_tagged(client).await;
+            let params = JobListParams::default()
+                .kinds(["job_list_tags"])
+                .queues(["default"])
+                .priorities([1])
+                .states([JobState::Available])
+                .tags_all(["two"])
+                .tags_any(["one"]);
+            assert_eq!(list_ids(client, params.clone()).await, [one_two]);
+            assert_eq!(list_ids(client, params.kinds(["other"])).await, [0; 0]);
+            fixture.cleanup().await;
+        }
     };
 }
 
@@ -344,4 +467,14 @@ mod sqlite {
     }
 
     scenarios!();
+
+    /// SQLite allows 32,766 parameters in a statement.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filters_by_more_ids_than_parameters() {
+        let fixture = Fixture::new().await;
+        let ids = fixture.insert(&[Seed::new(JobState::Available)]).await;
+        let params = JobListParams::default().ids(1..=40_000);
+        assert_eq!(list_ids(&fixture.client, params).await, ids);
+        fixture.cleanup().await;
+    }
 }

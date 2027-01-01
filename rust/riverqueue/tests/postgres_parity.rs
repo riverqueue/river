@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::{convert::Infallible, time::Duration};
+use std::{convert::Infallible, future::IntoFuture, time::Duration};
 
 use riverqueue::{
     Client, Error, Job, JobArgs, JobState, QueueConfig, WorkContext, WorkOutcome, Workers,
@@ -214,6 +214,113 @@ async fn concurrent_retry_loser_returns_the_committed_row() {
     assert_eq!(loser.state, JobState::Available);
     assert_eq!(loser.finalized_at, None);
 
+    database.cleanup().await;
+}
+
+/// Runs `request` while another transaction has changed the job with `set`, and
+/// commits that transaction once the request waits for it. The request's
+/// snapshot is then from before the change.
+async fn change_while_waiting<T>(
+    database: &PostgresSchema,
+    id: i64,
+    set: &str,
+    request: impl IntoFuture<Output = T>,
+) -> T {
+    let mut changing = database.pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *changing)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET {set} WHERE id = {id}",
+        database.table("river_job")
+    )))
+    .execute(&mut *changing)
+    .await
+    .unwrap();
+    let commit = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        changing.commit().await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(request.into_future(), commit).0
+    })
+    .await
+    .expect("the request waits for the change and then finishes")
+}
+
+const SET_COMPLETED: &str = "state = 'completed', finalized_at = now()";
+const SET_RUNNING: &str = "state = 'running'";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_sees_a_concurrent_claim() {
+    let database = PostgresSchema::new("rpp_delete_claim").await;
+    let client = insert_only_client(&database);
+    let id = insert_raw_job(&database, "available", None).await;
+
+    let request = client.jobs().delete(id);
+    let error = change_while_waiting(&database, id, SET_RUNNING, request)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::JobRunning), "{error}");
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_sees_a_concurrent_completion() {
+    let database = PostgresSchema::new("rpp_delete_completion").await;
+    let client = insert_only_client(&database);
+    let id = insert_raw_job(&database, "running", None).await;
+
+    let request = client.jobs().delete(id);
+    let deleted = change_while_waiting(&database, id, SET_COMPLETED, request)
+        .await
+        .unwrap();
+    assert_eq!(deleted.state, JobState::Completed);
+    let error = client.jobs().get(id).await.unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error}");
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_sees_a_concurrent_claim() {
+    let database = PostgresSchema::new("rpp_retry_claim").await;
+    let client = insert_only_client(&database);
+    let id = insert_raw_job(&database, "retryable", None).await;
+
+    let request = client.jobs().retry(id);
+    let job = change_while_waiting(&database, id, SET_RUNNING, request)
+        .await
+        .unwrap();
+    assert_eq!(job.state, JobState::Running);
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_sees_a_concurrent_completion() {
+    let database = PostgresSchema::new("rpp_retry_completion").await;
+    let client = insert_only_client(&database);
+    let id = insert_raw_job(&database, "running", None).await;
+
+    let request = client.jobs().retry(id);
+    let job = change_while_waiting(&database, id, SET_COMPLETED, request)
+        .await
+        .unwrap();
+    assert_eq!(job.state, JobState::Available);
+    assert_eq!(job.finalized_at, None);
     database.cleanup().await;
 }
 
