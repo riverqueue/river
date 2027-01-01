@@ -218,7 +218,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres-version: [14, 15, 16, 17, 18]
+        postgres-version: [15, 16, 17, 18]
         node-version: [""]
         include:
           - node-version: "24"

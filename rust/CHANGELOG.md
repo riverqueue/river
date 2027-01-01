@@ -10,6 +10,8 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ## [Unreleased]
 
+⚠️ River no longer supports Postgres 14, which the Postgres project [stopped supporting](https://www.postgresql.org/support/versioning/) on November 12, 2026. The minimum version is now Postgres 15. Upgrade to it or a newer version, because River is no longer tested on Postgres 14. [PR #1674](https://github.com/riverqueue/river/pull/1674).
+
 ### Fixed
 
 - Fixed SQLite clients using their own clocks for leader election, fetching, and changes to jobs and queues. They now use SQLite's clock, like River for Go, so timestamps written by different clients of a database are comparable. [PR #1673](https://github.com/riverqueue/river/pull/1673).

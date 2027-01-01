@@ -90,8 +90,6 @@ jobs:
             postgres-version: 16
           - go-version: "1.27"
             postgres-version: 15
-          - go-version: "1.27"
-            postgres-version: 14
 
           # Also run the previous Go version (the Go version previous to current
           # is the only other officially supported Go version) against the

@@ -25,7 +25,7 @@ RIVER_RUST_DATABASE_URL=postgres://localhost/river_rust_test \
 ```
 
 CI runs unit, doc, and SQLite tests on each supported Rust version, and
-Postgres tests against versions 14 through 18. Rust tests check unique
+Postgres tests against versions 15 through 18. Rust tests check unique
 keys, retry bounds, cron schedules, and snooze counts against fixtures that
 River's Go implementation generates into `conformance/testdata`, which isn't
 committed. The `make test/rust` targets generate them first, so Go is needed
