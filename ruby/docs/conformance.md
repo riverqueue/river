@@ -65,6 +65,13 @@ struct tags. Dotted string keys are literal. Cross-language unique keys require
 the same encoded argument values, including escaping, numeric tokens, and
 nested ordering; Ruby does not override the application's JSON serialization.
 
+Each insert on Postgres notifies the queues in which it makes jobs available, if the
+database supports notifications. Go skips a queue that the same client notified
+during the last fetch cooldown, so inserting jobs one at a time sends more
+notifications from Ruby. A job inserted with a `scheduled_at` in the past is
+`available` right away. Go inserts it as `scheduled`, and its leader makes it
+available within five seconds.
+
 When a job stops running before its attempt finishes, such as by being rescued,
 Ruby stores the metadata that the attempt recorded, as Go does, but it doesn't
 publish an event for the attempt. If a worker completes its job in a transaction
