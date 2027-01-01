@@ -795,6 +795,43 @@ describe("pilot producer sessions", () => {
     expect(rejection).toBeDefined();
   });
 
+  it("works a later attempt of a job whose earlier one is still running", async () => {
+    const release = deferred();
+    const started: number[] = [];
+    let claims = 0;
+    const { client } = setup(
+      () => ({
+        claim: () => {
+          claims++;
+          // As if the job had been rescued, or completed and retried.
+          const row: JobRow = {
+            ...jobRow(1n),
+            attempt: claims,
+            attemptedBy: ["lifetime-client"],
+            state: "running",
+          };
+          return Promise.resolve({ jobs: claims <= 2 ? [row] : [] });
+        },
+      }),
+      {
+        queues: {
+          default: { maxWorkers: 5, pollInterval: { milliseconds: 100 } },
+        },
+        workers: new Workers().add(job, async (context) => {
+          started.push(context.job.attempt);
+          if (context.job.attempt === 1) await release.promise;
+        }),
+      }
+    );
+
+    const run = await client.start();
+    await waitUntil(() => started.length === 2);
+    expect(started).toEqual([1, 2]);
+    release.resolve(undefined);
+    await run.stop();
+    expect(run.state).toBe("stopped");
+  });
+
   it("applies configuration between claims, validating before River changes anything", async () => {
     const configurations: ProducerConfiguration[] = [];
     const claimGate = deferred();

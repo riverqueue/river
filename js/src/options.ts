@@ -103,7 +103,11 @@ export interface MaintenanceOptions {
   readonly notificationRetention?: DurationInput;
   /** How often the queue cleaner runs. */
   readonly queueCleanerInterval?: DurationInput;
-  /** Delete queues nothing has reported for this long. */
+  /**
+   * Delete queues nothing has reported for this long, 24 hours by default. All
+   * clients of a database should use the same value, because each reports its
+   * queues often enough for its own.
+   */
   readonly queueRetention?: DurationInput;
   /**
    * Indexes rebuilt by the reindexer. Ones that don't exist are logged and
@@ -221,20 +225,24 @@ export interface ClientOptions<Transaction = RegisteredTransaction> {
   /** Named collections of hooks and middleware. */
   readonly plugins?: readonly RiverPlugin[];
   /**
-   * Disable notification streams and rely on polling alone. Running jobs
-   * then learn of cancellations by polling every `queueControlPollInterval`.
+   * Disable notification streams and rely on polling alone. Queue
+   * changes and cancellations then take up to `queueControlPollInterval`.
    * A client of a Postgres server without `LISTEN`/`NOTIFY`, such as
    * YugabyteDB without `yb_enable_listen_notify`, polls this way on its own.
    */
   readonly pollOnly?: boolean;
   /**
-   * How often persisted queue pauses and resumes are polled, and, while
-   * notifications don't arrive, running jobs' cancellations. That includes
-   * while a graceful stop waits for jobs. Cancellations are otherwise polled
-   * every minute, in case a notification is lost.
+   * How often queue pauses, resumes, and metadata changes, and running jobs'
+   * cancellations are polled while notifications don't arrive. That includes
+   * while a graceful stop waits for jobs. They're otherwise polled every
+   * minute, in case a notification is lost. Defaults to 2 seconds.
    */
   readonly queueControlPollInterval?: DurationInput;
-  /** How often this client reports its configured queues. */
+  /**
+   * How often this client reports its configured queues, which keeps the queue
+   * cleaner from deleting them. Defaults to 10 minutes, and is never longer than
+   * a third of `maintenance.queueRetention`.
+   */
   readonly queueHeartbeatInterval?: DurationInput;
   /** Queues this client works, keyed by name. */
   readonly queues?: Readonly<Record<string, QueueConfig>>;

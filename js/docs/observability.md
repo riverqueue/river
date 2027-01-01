@@ -123,6 +123,10 @@ for await (const event of failures) {
 | `runtime_event_loop_delay`                                                            | `eventLoopDelay`              |
 | `subscription_lag`                                                                    | `dropped`, `error`            |
 
+`queue_paused` and `queue_resumed` report changes to the queues that this
+client works, whoever pauses or resumes them. Pausing a queue that's already
+paused reports nothing.
+
 A subscription buffers up to `capacity` events (256 by default). A consumer
 that falls behind loses the oldest events and receives one
 `subscription_lag` event saying how many. Subscriptions are for observing

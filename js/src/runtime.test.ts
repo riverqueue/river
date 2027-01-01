@@ -27,6 +27,7 @@ import {
   LifecycleError,
   ValidationError,
 } from "./errors.js";
+import { raceWithAbort } from "./internal/abort.js";
 import { registerDriver } from "./internal/driver-registry.js";
 import { defineJob } from "./job-definition.js";
 import type { RiverEvent } from "./events.js";
@@ -48,6 +49,10 @@ import {
 } from "./runtime.js";
 import type { ClientOptions } from "./options.js";
 import type { QueueRuntimeDiagnostics } from "./runtime.js";
+import {
+  producerReportIntervalMs,
+  queueHeartbeatIntervalMs,
+} from "./runtime/settings.js";
 import { cancel, snooze, Workers } from "./worker.js";
 import type { WorkExecutor } from "./worker.js";
 
@@ -737,6 +742,7 @@ describe("Client runtime", () => {
     const client = new Client(driver, {
       clientId: "runtime-test",
       leaderElectionDisabled: true,
+      pollOnly: true,
       queueControlPollInterval: { milliseconds: 5 },
       queues: { default: { maxWorkers: 50 } },
       workers: new Workers().add(definition, () => undefined),
@@ -3065,6 +3071,42 @@ describe("Client runtime", () => {
     events.close();
   });
 
+  it("ends the job timeout before middleware returns, like Go", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob()];
+    const release = Promise.withResolvers<undefined>();
+    const events: string[] = [];
+    let signal: AbortSignal | undefined;
+    const client = new Client(driver, {
+      clientId: "runtime-test",
+      completionBatchSize: 1,
+      hooks: { onEvent: ({ kind }) => void events.push(kind) },
+      jobStuckThreshold: { milliseconds: 1 },
+      jobTimeout: { milliseconds: 20 },
+      leaderElectionDisabled: true,
+      middleware: [
+        async (context, next) => {
+          const outcome = await next();
+          signal = context.signal;
+          await release.promise;
+          return outcome;
+        },
+      ],
+      queues: {
+        default: { maxWorkers: 1, pollInterval: { milliseconds: 10_000 } },
+      },
+      workers: new Workers().add(defineJob({ kind: "test" }), () => undefined),
+    });
+    const run = await client.start();
+    await waitUntil(() => signal !== undefined);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(signal?.aborted).toBe(false);
+    release.resolve(undefined);
+    await waitUntil(() => driver.completions.length === 1);
+    await run.stop();
+    expect(events).toEqual(["job_started", "job_completed"]);
+  });
+
   it("arms the job timeout only once an executor starts the attempt", async () => {
     const driver = new FakeRuntimeDriver();
     driver.claim = [fakeJob()];
@@ -4071,63 +4113,56 @@ describe("Client runtime", () => {
     expect(errors).toContain("River onEvent hook failed");
   });
 
-  it.each([false, true])(
-    "recovers lost queue controls with pollOnly=%s",
-    async (pollOnly) => {
-      const driver = new FakeRuntimeDriver();
-      const definition = defineJob({ kind: "test" });
-      const observed: string[] = [];
-      const client = new Client(driver, {
-        hooks: {
-          onEvent: ({ kind }) => {
-            observed.push(kind);
-          },
+  it("finds queue changes by polling with pollOnly", async () => {
+    const driver = new FakeRuntimeDriver();
+    const definition = defineJob({ kind: "test" });
+    const observed: string[] = [];
+    const client = new Client(driver, {
+      hooks: {
+        onEvent: ({ kind }) => {
+          observed.push(kind);
         },
-        leaderElectionDisabled: true,
-        pollOnly,
-        queueControlPollInterval: { milliseconds: 1 },
-        queueHeartbeatInterval: { milliseconds: 60_000 },
-        queues: {
-          default: { maxWorkers: 1, pollInterval: { milliseconds: 10_000 } },
-        },
-        workers: new Workers().add(definition, () => undefined),
-      });
-      const events = client.subscribe({
-        kinds: ["queue_paused", "queue_resumed"],
-      });
-      const run = await client.start();
-      const queue = driver.queues.get("default")!;
-      const pausedAt = Temporal.Now.instant();
+      },
+      leaderElectionDisabled: true,
+      pollOnly: true,
+      queueControlPollInterval: { milliseconds: 1 },
+      queueHeartbeatInterval: { milliseconds: 60_000 },
+      queues: {
+        default: { maxWorkers: 1, pollInterval: { milliseconds: 10_000 } },
+      },
+      workers: new Workers().add(definition, () => undefined),
+    });
+    const events = client.subscribe({
+      kinds: ["queue_paused", "queue_resumed"],
+    });
+    const run = await client.start();
+    const queue = driver.queues.get("default")!;
+    const pausedAt = Temporal.Now.instant();
 
-      driver.queues.set("default", { ...queue, pausedAt, updatedAt: pausedAt });
-      await waitUntil(() => run.diagnostics.queues.default?.paused === true);
-      expect((await events.next()).value).toMatchObject({
-        kind: "queue_paused",
-        queue: { name: "default", pausedAt },
-      });
+    driver.queues.set("default", { ...queue, pausedAt, updatedAt: pausedAt });
+    await waitUntil(() => run.diagnostics.queues.default?.paused === true);
+    expect((await events.next()).value).toMatchObject({
+      kind: "queue_paused",
+      queue: { name: "default", pausedAt },
+    });
 
-      const resumedAt = Temporal.Now.instant();
-      driver.queues.set("default", {
-        ...queue,
-        pausedAt: null,
-        updatedAt: resumedAt,
-      });
-      await waitUntil(() => run.diagnostics.queues.default?.paused === false);
-      expect((await events.next()).value).toMatchObject({
-        kind: "queue_resumed",
-        queue: { name: "default", pausedAt: null },
-      });
-      expect(observed.filter((kind) => kind === "queue_paused")).toHaveLength(
-        1
-      );
-      expect(observed.filter((kind) => kind === "queue_resumed")).toHaveLength(
-        1
-      );
+    const resumedAt = Temporal.Now.instant();
+    driver.queues.set("default", {
+      ...queue,
+      pausedAt: null,
+      updatedAt: resumedAt,
+    });
+    await waitUntil(() => run.diagnostics.queues.default?.paused === false);
+    expect((await events.next()).value).toMatchObject({
+      kind: "queue_resumed",
+      queue: { name: "default", pausedAt: null },
+    });
+    expect(observed.filter((kind) => kind === "queue_paused")).toHaveLength(1);
+    expect(observed.filter((kind) => kind === "queue_resumed")).toHaveLength(1);
 
-      events.close();
-      await run.stop();
-    }
-  );
+    events.close();
+    await run.stop();
+  });
 
   it("publishes same-client queue control exactly once", async () => {
     const driver = new FakeRuntimeDriver();
@@ -4834,33 +4869,25 @@ describe("Client runtime", () => {
     const client = new Client(driver);
     const subscription = client.subscribe({ capacity: 1 });
 
-    await client.queues.pause("one");
-    driver.cancelled = fakeJob();
-    await client.jobs.cancel(101n);
-    // queuePause returns null in the fake, but cancellation doesn't emit a
-    // public event without a matching local runtime. Exercise the hub through
-    // a queue transition that returns a row.
     const now = Temporal.Now.instant();
-    driver.queuePause = () => ({
-      createdAt: now,
-      metadata: {},
-      name: "one",
-      pausedAt: now,
-      updatedAt: now,
+    Object.assign(driver, {
+      queueUpdate: (name: string) => ({
+        createdAt: now,
+        metadata: {},
+        name,
+        pausedAt: null,
+        updatedAt: now,
+      }),
     });
-    driver.queueResume = () => ({
-      createdAt: now,
-      metadata: {},
-      name: "one",
-      pausedAt: null,
-      updatedAt: now,
-    });
-    await client.queues.pause("one");
-    await client.queues.resume("one");
+    await client.queues.update("one", { metadata: {} });
+    await client.queues.update("two", { metadata: {} });
 
     const lag = (await subscription.next()).value;
     expect(lag).toMatchObject({ dropped: 1, kind: "subscription_lag" });
-    expect((await subscription.next()).value.kind).toBe("queue_resumed");
+    expect((await subscription.next()).value).toMatchObject({
+      kind: "queue_updated",
+      queue: { name: "two" },
+    });
     subscription.close();
   });
 });
@@ -5124,6 +5151,185 @@ describe("Client runtime database faults", () => {
     }
   });
 
+  it.each([
+    ["two seconds", undefined],
+    ["five minutes", { minutes: 5 }],
+  ])(
+    "polls queue changes once a minute while notifications arrive, rather than every %s",
+    async (_name, queueControlPollInterval) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const driver = new FakeRuntimeDriver();
+      const { client } = faultClient(driver, [], {
+        ...(queueControlPollInterval === undefined
+          ? {}
+          : { queueControlPollInterval }),
+      });
+      const run = await client.start();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        const read = driver.queueGetCalls;
+        // A change whose notification was lost.
+        driver.queues.set("default", {
+          ...driver.queues.get("default")!,
+          pausedAt: Temporal.Now.instant(),
+        });
+        await vi.advanceTimersByTimeAsync(59_000);
+        expect(driver.queueGetCalls).toBe(read);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(driver.queueGetCalls).toBe(read + 1);
+        expect(run.diagnostics.queues.default?.paused).toBe(true);
+      } finally {
+        vi.useRealTimers();
+        await run.stop();
+      }
+    }
+  );
+
+  it("polls queue changes while the notification stream reconnects", async () => {
+    const driver = new FakeRuntimeDriver();
+    const connect = Promise.withResolvers<undefined>();
+    const disconnect = Promise.withResolvers<undefined>();
+    let subscriptions = 0;
+    driver.notificationStream = async function* (_topics, signal, ready) {
+      subscriptions++;
+      if (subscriptions > 1) await connect.promise;
+      ready();
+      if (subscriptions === 1) {
+        await disconnect.promise;
+        throw new Error("listener lost");
+      }
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true })
+      );
+      yield* [];
+    };
+    const { client } = faultClient(driver, [], {
+      queueControlPollInterval: { milliseconds: 5 },
+    });
+    const run = await client.start();
+    try {
+      const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+      await pause();
+      expect(driver.queueGetCalls).toBe(1);
+
+      disconnect.resolve(undefined);
+      await waitUntil(() => driver.queueGetCalls >= 5);
+
+      connect.resolve(undefined);
+      await pause();
+      const reads = driver.queueGetCalls;
+      await pause();
+      expect(driver.queueGetCalls).toBe(reads);
+    } finally {
+      connect.resolve(undefined);
+      disconnect.resolve(undefined);
+      await run.stop();
+    }
+  });
+
+  it.each([
+    ["every ten minutes", {}, 600_000],
+    [
+      "three times per queue retention",
+      { maintenance: { queueRetention: { minutes: 15 } } },
+      300_000,
+    ],
+  ])(
+    "reports queues %s, and a pilot's producers every 30 seconds",
+    async (_name, options, intervalMs) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const driver = new FakeRuntimeDriver();
+      let heartbeats = 0;
+      const upsert = driver.runtimeQueueUpsert.bind(driver);
+      Object.assign(driver, {
+        runtimeQueueUpsert: (name: string, now: Temporal.Instant | null) => {
+          heartbeats++;
+          return upsert(name, now);
+        },
+      });
+      const { client } = faultClient(driver, [], {
+        leaderElectionDisabled: false,
+        ...options,
+      });
+      Object.assign(driver, {
+        maintenanceCleanJobs: () => 0,
+        maintenanceCleanQueues: () => 0,
+        maintenanceGetStuck: () => [],
+        maintenanceLeaderAcquire: () => null,
+        maintenanceLeaderResign: () => true,
+        maintenanceRescue: () => 0,
+        maintenanceSchedule: () => 0,
+      });
+      const run = await client.start();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(heartbeats).toBe(1);
+        await vi.advanceTimersByTimeAsync(intervalMs - 1_000);
+        expect(heartbeats).toBe(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(heartbeats).toBe(2);
+      } finally {
+        vi.useRealTimers();
+        await run.stop();
+      }
+
+      // The cap for the default retention of a day.
+      expect(
+        queueHeartbeatIntervalMs({ queueHeartbeatIntervalMs: 36 * 3_600_000 })
+      ).toBe(8 * 3_600_000);
+      expect(producerReportIntervalMs(600_000)).toBe(30_000);
+      expect(producerReportIntervalMs(10)).toBe(10);
+    }
+  );
+
+  it("publishes a pause or resume only when it changes a queue it works, like Go", async () => {
+    const driver = new FakeRuntimeDriver();
+    const observed: string[] = [];
+    const { client } = faultClient(driver, [], {
+      hooks: {
+        onEvent: (event) => {
+          if (event.kind === "queue_paused" || event.kind === "queue_resumed") {
+            observed.push(`${event.kind}:${event.queue.name}`);
+          }
+        },
+      },
+    });
+    const now = Temporal.Now.instant();
+    const store = (name: string, pausedAt: Temporal.Instant | null) => {
+      const row = {
+        createdAt: now,
+        metadata: {},
+        name,
+        pausedAt,
+        updatedAt: now,
+      };
+      driver.queues.set(name, row);
+      return row;
+    };
+    Object.assign(driver, {
+      queuePause: (name: string) => store(name, now),
+      queueResume: (name: string) => store(name, null),
+    });
+    // Nothing works the queue yet, so the client starts with it paused.
+    await client.queues.pause("default");
+    const run = await client.start();
+    try {
+      await client.queues.resume("default");
+      await client.queues.pause("default");
+      await client.queues.pause("default");
+      await client.queues.pause("other");
+      await client.queues.resume("default");
+      await client.queues.resume("default");
+    } finally {
+      await run.stop();
+    }
+    expect(observed).toEqual([
+      "queue_resumed:default",
+      "queue_paused:default",
+      "queue_resumed:default",
+    ]);
+  });
+
   it("interrupts control backoff for a new notification", async () => {
     const driver = new FakeRuntimeDriver();
     driver.queueGetFaults.push(retryable());
@@ -5278,6 +5484,7 @@ describe("Client runtime database faults", () => {
     const events: string[] = [];
     const { client, timer } = faultClient(driver, logs, {
       hooks: { onEvent: ({ kind }) => void events.push(kind) },
+      pollOnly: true,
       queueControlPollInterval: { milliseconds: 1 },
     });
     const run = await client.start();
@@ -5624,6 +5831,99 @@ describe("Client runtime database faults", () => {
     }
   });
 
+  it("checks soon again when that recovery fails", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob()];
+    let subscriptions = 0;
+    let checksAfterReconnect = 0;
+    let recoveryFails = false;
+    Object.assign(driver, {
+      jobGetCancelRequested: (ids: readonly bigint[]) => {
+        if (subscriptions < 2) return [];
+        checksAfterReconnect++;
+        if (!recoveryFails) return ids;
+        recoveryFails = false;
+        throw new Error("check failed");
+      },
+    });
+    const disconnect = Promise.withResolvers<undefined>();
+    driver.notificationStream = (_topics, signal, ready) => ({
+      [Symbol.asyncIterator]: () => {
+        subscriptions++;
+        ready();
+        return {
+          next: async (): Promise<IteratorResult<RuntimeNotification>> => {
+            if (subscriptions === 1) {
+              await disconnect.promise;
+              throw new Error("listener lost");
+            }
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true })
+            );
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    });
+    const release = Promise.withResolvers<undefined>();
+    const releaseClaim = Promise.withResolvers<undefined>();
+    const signals: AbortSignal[] = [];
+    const { client, timer } = faultClient(driver, [], {
+      queues: {
+        default: {
+          fetchCooldown: { milliseconds: 1 },
+          maxWorkers: 2,
+          pollInterval: { milliseconds: 5 },
+        },
+      },
+      workers: new Workers().add(
+        defineJob({ kind: "test" }),
+        async ({ signal }) => {
+          signals.push(signal);
+          await release.promise;
+        }
+      ),
+    });
+    // The regular check's ticks come only when the test lets them.
+    let tick: PromiseWithResolvers<undefined> | undefined;
+    const delay = timer.delay.bind(timer);
+    timer.delay = (milliseconds, signal) => {
+      if (milliseconds !== 2_000) return delay(milliseconds, signal);
+      tick ??= Promise.withResolvers<undefined>();
+      return raceWithAbort(tick.promise, signal);
+    };
+    const nextTick = async () => {
+      await waitUntil(() => tick !== undefined);
+      tick?.resolve(undefined);
+      tick = undefined;
+    };
+    const run = await client.start();
+    try {
+      await waitUntil(() => signals.length === 1);
+      driver.claimGate = releaseClaim.promise;
+      driver.claim = [{ ...fakeJob(), attempt: 2 }];
+      await waitUntil(() => driver.claimed.length === 2);
+      disconnect.resolve(undefined);
+      await waitUntil(() => checksAfterReconnect === 1);
+      await nextTick(); // the first regular check of the new connection
+      await waitUntil(() => checksAfterReconnect === 2);
+      recoveryFails = true;
+      releaseClaim.resolve(undefined);
+      await waitUntil(() => checksAfterReconnect === 3);
+      await waitUntil(() => signals.length === 2);
+      expect(signals[1]?.aborted).toBe(false);
+
+      await nextTick();
+      await waitUntil(() => signals[1]?.aborted === true);
+      expect(checksAfterReconnect).toBe(4);
+    } finally {
+      disconnect.resolve(undefined);
+      releaseClaim.resolve(undefined);
+      release.resolve(undefined);
+      await run.stop({ mode: "cancel" });
+    }
+  });
+
   it("doesn't bring back a pause that ended while a configuration update waited", async () => {
     const driver = new FakeRuntimeDriver();
     const observed: string[] = [];
@@ -5635,6 +5935,7 @@ describe("Client runtime database faults", () => {
           }
         },
       },
+      pollOnly: true,
       queueControlPollInterval: { milliseconds: 5 },
       queues: {
         default: {
@@ -5753,6 +6054,7 @@ describe("Client runtime database faults", () => {
           }
         },
       },
+      pollOnly: true,
       queueControlPollInterval: { milliseconds: 1 },
       queues: {
         default: {
@@ -6089,33 +6391,47 @@ describe("Client runtime database faults", () => {
     expect(driver.completions[0]?.kind).toBe("cancel");
   });
 
-  it("polls for cancellations every minute while notifications arrive", async () => {
-    const driver = new FakeRuntimeDriver();
-    const { signals, workers } = waitingWorkers();
-    const { client, timer } = faultClient(driver, [], { workers });
-    const ticksAtCheck: number[] = [];
-    Object.assign(driver, {
-      jobGetCancelRequested: () => {
-        ticksAtCheck.push(
-          timer.delays.filter((delayMs) => delayMs === 2_000).length
-        );
-        return [];
-      },
-    });
-    driver.claim = [fakeJob()];
-    const run = await client.start();
-    await waitUntil(() => ticksAtCheck.length >= 4);
+  it.each([
+    [2_000, "notifications", 30],
+    [59_000, "notifications", 30],
+    [300_000, "notifications", 30],
+    [2_000, "polling alone", 1],
+    [90_000, "polling alone", 45],
+  ])(
+    "polls for cancellations on time with an interval of %i ms and %s",
+    async (intervalMs, mode, ticks) => {
+      const driver = new FakeRuntimeDriver();
+      const { signals, workers } = waitingWorkers();
+      const { client, timer } = faultClient(driver, [], {
+        pollOnly: mode === "polling alone",
+        queueControlPollInterval: { milliseconds: intervalMs },
+        workers,
+      });
+      const ticksAtCheck: number[] = [];
+      Object.assign(driver, {
+        jobGetCancelRequested: () => {
+          ticksAtCheck.push(
+            timer.delays.filter((delayMs) => delayMs === 2_000).length
+          );
+          return [];
+        },
+      });
+      driver.claim = [fakeJob()];
+      const run = await client.start();
+      await waitUntil(() => ticksAtCheck.length >= 4);
 
-    // Checks happen every 2 seconds, and only after 30 of them, a minute.
-    const [first, second, third] = ticksAtCheck.slice(-3) as [
-      number,
-      number,
-      number,
-    ];
-    expect([second - first, third - second]).toEqual([30, 30]);
-    expect(signals).toHaveLength(1);
-    await run.stop({ mode: "cancel" });
-  });
+      // The session is looked at every two seconds, and the jobs once a minute
+      // while notifications arrive.
+      const [first, second, third] = ticksAtCheck.slice(-3) as [
+        number,
+        number,
+        number,
+      ];
+      expect([second - first, third - second]).toEqual([ticks, ticks]);
+      expect(signals).toHaveLength(1);
+      await run.stop({ mode: "cancel" });
+    }
+  );
 
   it("repeats a failed cancellation check on the next tick", async () => {
     const driver = new FakeRuntimeDriver();
@@ -6219,6 +6535,7 @@ describe("Client runtime database faults", () => {
       },
     });
     const { client } = faultClient(driver, [], {
+      pollOnly: true,
       queueControlPollInterval: { milliseconds: 1 },
     });
     const run = await client.start();

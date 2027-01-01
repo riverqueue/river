@@ -1728,6 +1728,7 @@ describe("Postgres pilot", () => {
       {
         clientId: `${prefix}_metadata_peer_ahead`,
         leaderElectionDisabled: true,
+        pollOnly: true,
         queueControlPollInterval: { milliseconds: 20 },
         queues: { [queue]: { maxWorkers: 1 } },
         workers: new Workers().add(job, () => undefined),

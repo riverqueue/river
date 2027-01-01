@@ -231,9 +231,14 @@ export class PeerAttempts {
     this.abandon(state);
   }
 
-  /** Whether job `id` is a peer this runtime owns or is claiming. */
-  owns(id: bigint): boolean {
-    return this.#owned.has(id);
+  /**
+   * The attempt of job `id` that this runtime owns as a peer, if any, or
+   * infinity while a claim that returned it is still being committed.
+   */
+  claimedAttempt(id: bigint): number | undefined {
+    const ledger = this.#owned.get(id);
+    if (ledger === undefined) return undefined;
+    return ledger.peers.get(id)?.claimed.attempt ?? Infinity;
   }
 
   async #claim(

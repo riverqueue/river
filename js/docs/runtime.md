@@ -125,7 +125,8 @@ queue's poll backoff. A failed notification stream is resubscribed, and every su
 resubscription polls all queues and their controls so work inserted while the
 listener was down is not left waiting for the next poll interval. It also reads
 the client's running jobs and cancels any that were cancelled while the listener
-was down. A client whose notification stream can't connect and listen when it
+was down. Until it's back, queue controls and cancellations are polled every
+`queueControlPollInterval`. A client whose notification stream can't connect and listen when it
 starts rejects `client.start()` with that error before claiming any job. Leader
 election retries sooner than its normal interval after a failure; maintenance
 services record the failure as a `maintenance_failed` event and try again on

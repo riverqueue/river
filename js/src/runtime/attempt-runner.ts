@@ -58,7 +58,7 @@ import type { RuntimeContext } from "./context.js";
 import { canonicalError, describeError, isRuntimeFault } from "./failures.js";
 import type { PeerAttempts } from "./peer-attempts.js";
 import type { JobStuckHandler, RetryPolicy } from "./settings.js";
-import { validatePlugins } from "./settings.js";
+import { LISTENING_POLL_INTERVAL_MS, validatePlugins } from "./settings.js";
 import type { WorkOutputState } from "./work-context.js";
 import {
   beginWorkAttempt,
@@ -101,12 +101,6 @@ export interface AttemptRunnerOptions {
 /** IDs per cancellation check query, like River for Go's producer. */
 const CANCEL_POLL_BATCH_SIZE = 1_000;
 
-/**
- * Time between cancellation checks while notifications arrive, in case one
- * is lost, like River for Go's `NotificationPollInterval`.
- */
-const CANCEL_POLL_LISTENING_INTERVAL_MS = 60_000;
-
 /** Bound on each cancellation check query, like River for Go's producer. */
 const CANCEL_POLL_TIMEOUT_MS = 10_000;
 
@@ -121,10 +115,12 @@ interface ClaimInFlight {
 export class AttemptRunner {
   readonly #attemptExecutor = new AttemptExecutor();
   /**
-   * In-flight attempts and their job IDs. Several can be of the same job, such
-   * as when it's rescued and starts again.
+   * In-flight attempts and their jobs as claimed. Several can be of the same job,
+   * such as when it's rescued and starts again.
    */
-  readonly #attempts = new Map<AbortController, bigint>();
+  readonly #attempts = new Map<AbortController, JobRow>();
+  /** Whether a cancellation check failed and wasn't repeated yet. */
+  #cancellationCheckFailed = false;
   /** Claims in flight, until they registered their attempts. */
   readonly #claims = new Set<ClaimInFlight>();
   readonly #completions: CompletionPipeline;
@@ -188,18 +184,24 @@ export class AttemptRunner {
    * cancellation notices couldn't arrive, such as while a notification
    * stream was reconnecting. Reads the attempts' jobs like
    * {@link pollCancellations}, in batches of 1,000 IDs each bounded by ten
-   * seconds, and stops when `signal` aborts.
+   * seconds, and stops when `signal` aborts. After a failure,
+   * {@link pollCancellations} checks again soon.
    */
   async recoverCancellations(signal: AbortSignal): Promise<void> {
     const checked = new WeakSet<AbortController>();
+    const recover = () =>
+      this.#recoverCancellations(checked, signal).catch((error: unknown) => {
+        this.#cancellationCheckFailed = true;
+        throw error;
+      });
     await Promise.all([
-      this.#recoverCancellations(checked, signal),
+      recover(),
       // These may have claimed jobs that were then cancelled, but whose
       // attempts weren't registered yet. One queue's claim can take longer than
       // another's.
       ...[...this.#claims].map(async ({ ended }) => {
         await raceWithAbort(ended.promise, signal);
-        await this.#recoverCancellations(checked, signal);
+        await recover();
       }),
     ]);
   }
@@ -248,7 +250,8 @@ export class AttemptRunner {
    *
    * Each check reads the attempts' jobs in batches of 1,000 IDs, each
    * bounded by ten seconds, and reads nothing while no attempt runs. A
-   * failed check is logged and the next one tries again.
+   * failed check, including one of {@link recoverCancellations}, is logged and
+   * repeated at the next tick.
    */
   async pollCancellations(
     intervalMs: number,
@@ -258,23 +261,29 @@ export class AttemptRunner {
     const driver = this.#context.driver;
     const requested = driver.jobGetCancelRequested?.bind(driver);
     if (requested === undefined) return;
+    // Ticks are short so that a long interval ends about on time, and a new
+    // connection is noticed soon.
+    const tickMs = Math.min(intervalMs, 2_000);
     let lastSession: number | null = null;
     let sinceLastCheckMs = 0;
     for (;;) {
       try {
-        await this.#context.timer.delay(intervalMs, signal);
+        await this.#context.timer.delay(tickMs, signal);
       } catch {
         return;
       }
-      sinceLastCheckMs += intervalMs;
+      sinceLastCheckMs += tickMs;
       const session = listeningSession();
       if (
-        session !== null &&
-        session === lastSession &&
-        sinceLastCheckMs + intervalMs <= CANCEL_POLL_LISTENING_INTERVAL_MS
+        session === null
+          ? sinceLastCheckMs < intervalMs
+          : session === lastSession &&
+            !this.#cancellationCheckFailed &&
+            sinceLastCheckMs + tickMs <= LISTENING_POLL_INTERVAL_MS
       ) {
         continue;
       }
+      this.#cancellationCheckFailed = false;
       try {
         await this.#cancelRequested(
           requested,
@@ -285,6 +294,7 @@ export class AttemptRunner {
         sinceLastCheckMs = 0;
       } catch (error: unknown) {
         if (signal.aborted) return;
+        this.#cancellationCheckFailed = true;
         this.#context.logger.error(
           "River could not check running jobs for cancellation requests",
           { error: describeError(error) }
@@ -413,7 +423,7 @@ export class AttemptRunner {
     const registration = workerRegistration(this.#workers, row.kind);
     const attemptController = new AbortController();
     const timeoutController = new AbortController();
-    this.#attempts.set(attemptController, row.id);
+    this.#attempts.set(attemptController, row);
     this.#latestAttempts.set(row.id, attemptController);
     if (cancelled) attemptController.abort(new JobCancelledError(row.id));
     // Like Go, a remote cancellation or shutdown is tracked apart from the
@@ -473,6 +483,9 @@ export class AttemptRunner {
       // Like River for Go, the worker's retry policy applies once the job's
       // arguments decode.
       let workerRetryPolicy: RetryPolicy | undefined;
+      const settleTimers = () => {
+        if (timers.settle()) this.#stuckJobs -= 1;
+      };
       const execution = (
         transformFailure !== undefined
           ? this.#executePreWorkFailure(
@@ -505,11 +518,10 @@ export class AttemptRunner {
                 (started) => {
                   handle = started;
                   timers.started(started);
-                }
+                },
+                settleTimers
               )
-      ).finally(() => {
-        if (timers.settle()) this.#stuckJobs -= 1;
-      });
+      ).finally(settleTimers);
       const result = await this.#awaitResult(execution, signal, () => handle);
       const abortReason: unknown = remotelyCancelled()
         ? cancelSignal.reason
@@ -539,9 +551,23 @@ export class AttemptRunner {
     }
   }
 
-  /** Whether this client is working an attempt of job `id`, or owns it as a peer. */
-  isActive(id: bigint): boolean {
-    return this.isWorking(id) || this.#peers?.owns(id) === true;
+  /**
+   * Whether this client already has `attempt` of job `id`, or a later one, as
+   * an attempt it works or as a peer. An earlier one may still be running when
+   * the job was rescued or retried and starts again.
+   */
+  hasAttempt(id: bigint, attempt: number | undefined): boolean {
+    const peer = this.#peers?.claimedAttempt(id);
+    if (peer !== undefined && !(attempt !== undefined && attempt > peer)) {
+      return true;
+    }
+    return (
+      this.isWorking(id) &&
+      [...this.#attempts.values()].some(
+        (job) =>
+          job.id === id && !(attempt !== undefined && attempt > job.attempt)
+      )
+    );
   }
 
   /** Whether this client is working an attempt of job `id`. */
@@ -550,7 +576,7 @@ export class AttemptRunner {
     // An earlier attempt may have outlived the latest one.
     return (
       this.#attempts.size > this.#latestAttempts.size &&
-      [...this.#attempts.values()].includes(id)
+      [...this.#attempts.values()].some((job) => job.id === id)
     );
   }
 
@@ -680,7 +706,8 @@ export class AttemptRunner {
     registration: WorkerRegistration,
     remotelyCancelled: () => boolean,
     prepareContext: () => Promise<WorkContext>,
-    started: (handle: AttemptExecutionHandle) => void
+    started: (handle: AttemptExecutionHandle) => void,
+    settled: () => void
   ): Promise<WorkAttemptResult> {
     const kindPlugins = registration.options.plugins ?? [];
     validatePlugins(kindPlugins, "worker");
@@ -736,6 +763,9 @@ export class AttemptRunner {
               break;
             }
           }
+          // Like in Go, the timeout covers the handler and these hooks, but not
+          // the middleware and the error handler that run after them.
+          settled();
           workResult = innerResult;
           if (innerResult.status !== "succeeded") throw innerResult.error;
           return innerResult.outcome;
@@ -1142,10 +1172,11 @@ class AttemptTimers {
   }
 
   /**
-   * Stop both timers because execution settled. Returns whether the attempt
-   * had been reported stuck.
+   * Stop both timers because the handler and its hooks settled. Returns
+   * whether that ended an attempt reported stuck, so true at most once.
    */
   settle(): boolean {
+    if (this.#settled) return false;
     this.#settled = true;
     this.#disposeTimeout();
     this.#cancelStuckTimer?.();

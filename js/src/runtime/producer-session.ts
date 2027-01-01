@@ -68,7 +68,7 @@ export class ProducerSession {
     params: JobClaimParams,
     limit: number,
     retrySignal: AbortSignal,
-    isActive: (id: bigint) => boolean
+    hasAttempt: (id: bigint, attempt: number | undefined) => boolean
   ): Promise<JobClaimResult> {
     const claim = this.#producer.claim?.bind(this.#producer);
     if (claim === undefined) {
@@ -119,7 +119,7 @@ export class ProducerSession {
       this.#queue,
       params.attemptedBy,
       limit,
-      isActive
+      hasAttempt
     );
   }
 
@@ -254,7 +254,7 @@ function validateHandoff(
   queue: string,
   attemptedBy: string,
   limit: number,
-  isActive: (id: bigint) => boolean
+  hasAttempt: (id: bigint, attempt: number | undefined) => boolean
 ): JobClaimResult {
   // Annotated so each call narrows like a throw.
   const fail: (reason: string) => never = (reason) => {
@@ -273,8 +273,10 @@ function validateHandoff(
     if (typeof id !== "bigint") fail("a job without an ID");
     if (seen.has(id)) fail(`job ${id} twice`);
     seen.add(id);
-    if (isActive(id)) fail(`job ${id}, which this client is already working`);
     const attempt = row.attempt;
+    if (hasAttempt(id, attempt)) {
+      fail(`job ${id}, which this client is already working`);
+    }
     if (
       !(typeof attempt === "number" && attempt >= 1) &&
       !(partial && attempt === undefined)

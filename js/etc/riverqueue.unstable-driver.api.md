@@ -2446,11 +2446,15 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
   runtimeDeliversNotifications?(
     options?: RuntimeWaitOptions
   ): BackendResult<boolean>;
-  /** Notification hints for inserts, controls, and leadership changes. */
+  /**
+   * Notification hints for inserts, controls, and leadership changes. A driver
+   * that drops some because they arrive too fast logs how many to `log`.
+   */
   runtimeNotificationSubscribe?(
     topics: readonly RuntimeNotification["topic"][],
     signal: AbortSignal,
-    ready: () => void
+    ready: () => void,
+    log?: RuntimeLog
   ): AsyncIterable<RuntimeNotification>;
   /** Broadcast a request for whichever runtime leads to resign its term. */
   runtimeRequestLeadershipResignation?(

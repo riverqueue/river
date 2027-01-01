@@ -28,6 +28,7 @@ import type { PilotOperations } from "./runtime/pilot-operations.js";
 import { QueueProducer } from "./runtime/queue-producer.js";
 import { serviceList, superviseService } from "./runtime/service-supervisor.js";
 import {
+  producerReportIntervalMs,
   resolveQueueConfig,
   resolveRuntimeSettings,
   type PilotQueueParser,
@@ -348,12 +349,17 @@ export class RuntimeController {
       controlPollIntervalMs: settings.queueControlPollIntervalMs,
       fetchKinds: settings.fetchKinds,
       heartbeatIntervalMs: settings.queueHeartbeatIntervalMs,
+      listening: () =>
+        driver.runtimeNotificationSubscribe !== undefined &&
+        this.#notifications.listeningSession !== null,
       ...(startProducer === undefined || binding.database === undefined
         ? {}
         : {
             pilot: {
               database: binding.database,
-              reportIntervalMs: settings.queueHeartbeatIntervalMs,
+              reportIntervalMs: producerReportIntervalMs(
+                settings.queueHeartbeatIntervalMs
+              ),
               startProducer,
             },
           }),
@@ -481,8 +487,8 @@ export class RuntimeController {
   }
 
   /** @internal Apply a queue command already committed by this client. */
-  applyCommittedQueueControl(queue: QueueRow): void {
-    this.#producer.applyCommittedControl(queue);
+  applyCommittedQueueControl(queue: QueueRow): Promise<void> {
+    return this.#producer.applyCommittedControl(queue);
   }
 
   cancelLocal(job: JobRow): void {

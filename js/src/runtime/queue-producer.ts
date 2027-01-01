@@ -42,15 +42,21 @@ import type {
   QueueSettings,
   ResolvedQueue,
 } from "./settings.js";
+import { LISTENING_POLL_INTERVAL_MS } from "./settings.js";
 
 /** Configuration for a {@link QueueProducer}. */
 export interface QueueProducerOptions {
-  /** How often persisted queue controls are polled. */
+  /** How often persisted queue controls are polled without notifications. */
   readonly controlPollIntervalMs: number;
   /** The kinds claims are limited to, or empty to claim every kind. */
   readonly fetchKinds: readonly string[];
   /** How often configured queues' rows are refreshed. */
   readonly heartbeatIntervalMs: number;
+  /**
+   * Whether notifications of queue changes arrive. The queues' controls are
+   * woken when they stop arriving.
+   */
+  readonly listening: () => boolean;
   /** The pilot's producer sessions, when it has any. */
   readonly pilot?: {
     readonly database: PilotDatabase<unknown>;
@@ -112,6 +118,7 @@ export class QueueProducer {
   readonly #controlPollIntervalMs: number;
   readonly #fetchKinds: readonly string[];
   readonly #heartbeatIntervalMs: number;
+  readonly #listening: () => boolean;
   readonly #pilot: QueueProducerOptions["pilot"];
   /** Every generation, from the start of its start to the end of its drain. */
   readonly #queues = new Map<string, QueueRuntime>();
@@ -126,6 +133,7 @@ export class QueueProducer {
     this.#controlPollIntervalMs = options.controlPollIntervalMs;
     this.#fetchKinds = options.fetchKinds;
     this.#heartbeatIntervalMs = options.heartbeatIntervalMs;
+    this.#listening = options.listening;
     this.#pilot = options.pilot;
     this.#runner = runner;
   }
@@ -153,16 +161,19 @@ export class QueueProducer {
     await this.start(validatedName, queue, true);
   }
 
-  /** Apply a queue command already committed by this client. */
-  applyCommittedControl(queue: QueueRow): void {
+  /**
+   * Apply a queue command already committed by this client, and report it if
+   * it changed the queue that this client works.
+   */
+  async applyCommittedControl(queue: QueueRow): Promise<void> {
     const runtime = this.#queues.get(queue.name);
     if (runtime === undefined) return;
-    runtime.paused = queue.pausedAt !== null;
     // Discard a read that started before this local commit, and read again in
     // case another client changed the queue since.
     runtime.controlRevision++;
     runtime.controlWake.abort();
-    runtime.wake?.();
+    // A queue that's still starting reads its controls before its first claim.
+    if (runtime.state === "running") await this.#setPaused(runtime, queue);
   }
 
   /** Each running queue's effective configuration and pause state. */
@@ -453,7 +464,12 @@ export class QueueProducer {
           );
           continue;
         }
-        await interruptibleDelay(this.#controlPollIntervalMs, wait.signal);
+        await interruptibleDelay(
+          this.#listening()
+            ? LISTENING_POLL_INTERVAL_MS
+            : this.#controlPollIntervalMs,
+          wait.signal
+        );
       } catch (error: unknown) {
         // A wake can abort the wait before shutdown aborts the read.
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- shutdown can race the read
@@ -479,6 +495,11 @@ export class QueueProducer {
       // This client may have changed the queue in the meantime.
     } while (revision !== runtime.controlRevision);
     this.#offerPersistedQueue(runtime, queue);
+    await this.#setPaused(runtime, queue);
+  }
+
+  /** Pause or resume a queue like its row, and report it if that's a change. */
+  async #setPaused(runtime: QueueRuntime, queue: QueueRow): Promise<void> {
     const paused = queue.pausedAt !== null;
     if (paused === runtime.paused) return;
     runtime.paused = paused;
@@ -548,8 +569,8 @@ export class QueueProducer {
                   ? // A stop ends a wait for a connection, never a started
                     // claim.
                     this.#context.driver.jobClaim(params, { signal })
-                  : session.claim(params, limit, signal, (id) =>
-                      this.#runner.isActive(id)
+                  : session.claim(params, limit, signal, (id, attempt) =>
+                      this.#runner.hasAttempt(id, attempt)
                     );
               });
             } catch (error: unknown) {

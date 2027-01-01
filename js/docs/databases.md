@@ -53,9 +53,10 @@ YugabyteDB has no `xmax`, so a unique insertion marks each row with a
 `LISTEN`/`NOTIFY`, which needs YugabyteDB 2025.2.3 or later with
 `ysql_yb_enable_listen_notify=true` on both masters and tservers, River sends no
 notifications and a client polls even without `pollOnly: true`: it claims new
-jobs every queue's `pollInterval`, rereads queue pauses, resumes, and metadata,
-and checks its running jobs for cancellations every `queueControlPollInterval`
-(two seconds by default), including while a stop drains them. After enabling
+jobs every queue's `pollInterval`, and it rereads queue pauses, resumes, and
+metadata, and checks its running jobs for cancellations, every
+`queueControlPollInterval` (two seconds by default, instead of the minute
+between checks with notifications), including while a stop drains them. After enabling
 notifications, construct a new driver, for example by restarting, so River
 detects them. On Postgres 18 and later, unique insertions read the conflicting
 row through `RETURNING OLD`.

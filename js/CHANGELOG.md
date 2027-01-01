@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `queue_paused` and `queue_resumed` events are now only published when a queue that the client works is paused or resumed, like in River for Go. Previously, calling `client.queues.pause()` or `resume()` with a queue's name outside of a transaction published one even if the queue was already paused or the client doesn't work it. [PR #1665](https://github.com/riverqueue/river/pull/1665).
+- Clients now query the database less while idle. With notifications, they check for queue changes once a minute instead of every two seconds, in case a notification is lost, and `queueControlPollInterval` applies only without them. `queueHeartbeatInterval` now defaults to 10 minutes instead of 30 seconds, and is never longer than a third of `maintenance.queueRetention`. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - River now rebuilds its indexes daily on SQLite too, like River for Go. The `reindexerIndexNames` and `reindexerSchedule` settings apply, but `reindexerTimeout` doesn't, because SQLite can't stop a rebuild. River logs a warning for configured indexes that don't exist, which on SQLite includes those of the default indexes that are only on Postgres. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - When a worker's or the client's `retryPolicy` throws, or returns something that isn't a `Temporal.Instant`, is in the past, or is after the year 9999, River now logs an error and uses the default schedule. Previously, nothing was logged, and the client's policy decided when a worker's failed. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - ⚠️ **Breaking:** Job arguments can now be any JSON value, not just an object, so TypeScript code that reads fields from unchecked arguments no longer compiles. [PR #1664](https://github.com/riverqueue/river/pull/1664).
@@ -48,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A job's timeout now ends when its worker and `afterWork` hooks finish. Previously, slow middleware could make a finished job time out or be reported as stuck. [PR #1665](https://github.com/riverqueue/river/pull/1665).
+- River now logs a warning when Postgres notifications arrive faster than a client can handle them and some are dropped. [PR #1665](https://github.com/riverqueue/river/pull/1665).
 - On Postgres, deleting or retrying a job by ID while it starts, finishes, or is deleted now acts on the job's latest state. Previously, deleting a job that had just finished threw `JobRunningError`, and retrying it did nothing. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Deleting a few jobs by state from a large Postgres table no longer reads the whole table. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Inserting many jobs at once on Postgres no longer takes disproportionately longer with more jobs, including through the Prisma and Knex drivers. 10,000 jobs took six seconds, and now take half a second. [PR #1657](https://github.com/riverqueue/river/pull/1657).
