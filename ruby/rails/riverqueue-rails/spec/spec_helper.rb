@@ -8,6 +8,7 @@ require "action_mailer/railtie"
 require "riverqueue-rails"
 require "tmpdir"
 require_relative "../../../spec/support/client_test_database"
+require_relative "../../../spec/support/maintenance_helpers"
 
 class RiverTestApplication < Rails::Application
   config.root = File.expand_path("dummy", __dir__)

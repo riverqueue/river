@@ -73,12 +73,12 @@ RSpec.shared_examples "Yugabyte driver compatibility" do |notifications|
 
   it "elects, renews, and replaces leaders without requiring notifications" do
     now = Time.utc(2026, 1, 2)
-    expect(@driver.leader_acquire("first", now: now)).to be true
-    expect(@driver.leader_acquire("second", now: now)).to be false
-    expect(@driver.leader_renew("first", now: now + 1)).to be true
-    @driver.leader_release("first")
-    expect(@driver.leader_acquire("second", now: now + 2)).to be true
-    @driver.leader_release("second")
+    elected_at = @driver.leader_acquire("first", now: now)
+    expect(elected_at).to eq(now)
+    expect(@driver.leader_acquire("second", now: now)).to be_nil
+    expect(@driver.leader_renew("first", elected_at: elected_at, now: now + 1)).to be true
+    @driver.leader_release("first", elected_at: elected_at)
+    expect(@driver.leader_acquire("second", now: now + 2)).to eq(now + 2)
   end
 
   it "polls committed remote cancellations while notifications are unavailable" do

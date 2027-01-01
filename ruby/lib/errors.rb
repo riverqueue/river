@@ -10,9 +10,12 @@ module River
   # A stored job contains fields that cannot be decoded. Administrative reads
   # raise this error; consumers fail this job's attempt without blocking peers.
   class JobRowDecodeError < Error
+    # Names of the columns that couldn't be read.
+    attr_reader :fields
     attr_reader :job
 
-    def initialize(job, detail)
+    def initialize(job, detail, fields: [])
+      @fields = fields
       @job = job
       super("job row #{job.id} couldn't be decoded: #{detail}")
       job.__decode_error = self

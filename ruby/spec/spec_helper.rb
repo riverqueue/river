@@ -24,3 +24,4 @@ if RSpec.configuration.files_to_run.length > 1
 end
 
 require "riverqueue"
+require_relative "support/maintenance_helpers"

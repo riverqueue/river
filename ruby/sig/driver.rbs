@@ -22,18 +22,21 @@ module River
     def job_insert_many: (Array[Driver::JobInsertParams]) -> Array[[JobRow, bool]]
     def job_metadata_merge: (Integer, Hash[untyped, untyped], ?JobRow?) -> JobRow?
     def job_metadata_merge_for_attempt: (JobRow, Hash[untyped, untyped]) -> JobRow?
-    def job_rescue_stuck: (**untyped) -> Integer
+    def job_get_stuck: (horizon: Time, max: Integer, ?after_id: Integer) { (Integer, StandardError) -> void } -> [Array[Integer], Array[JobRow]]
+    def job_rescue_many: (Array[Hash[Symbol, untyped]], horizon: Time, ?now: Time) -> void
     def job_retry: (Integer, ?now: Time?) -> JobRow?
     def job_schedule: (?now: Time?, ?max: Integer) -> Integer
     def job_set_state_if_running: (**untyped) -> JobRow?
     def job_update: (Integer, JobUpdateParams) -> JobRow?
-    def leader_acquire: (String, ?ttl: Integer, ?now: Time?) -> bool
-    def leader_release: (String) -> untyped
-    def leader_renew: (String, ?ttl: Integer, ?now: Time?) -> bool
+    def indexes: () -> untyped
+    def leader_acquire: (String, ?ttl: Integer, ?now: Time?) -> Time?
+    def leader_release: (String, elected_at: Time) -> untyped
+    def leader_renew: (String, elected_at: Time, ?ttl: Integer, ?now: Time?) -> bool
     def normalize_time: (Time) -> Time
     def notification_delete_before: (horizon: Time, ?max: Integer) -> Integer
     def notification_listener: () -> untyped
     def request_resign: () -> nil
+    def queue_delete_expired: (retention: Integer, ?max: Integer, ?now: Time?) -> Integer
     def queue_get: (String) -> Queue?
     def queue_list: (?max: Integer) -> Array[Queue]
     def queue_pause: (String, ?now: Time?) -> Array[Queue]
@@ -42,6 +45,7 @@ module River
     def queue_upsert: (String, ?metadata: Hash[untyped, untyped], ?now: Time?) -> Queue?
     def time_precision: () -> Rational
     def transaction: [T] () { () -> T } -> T
+    def with_statement_limit: [T] (Float | Integer, ?Maintenance::Term?) { () -> T } -> T
 
     # this set of methods is used only in tests
     def advisory_lock_try: (Integer) -> bool
@@ -53,7 +57,7 @@ module River
   module Driver
     class JobRowDecoder
       ZERO_TIME: Time
-      @errors: Array[String]
+      @errors: Hash[Symbol, String]
       def self.attempt_error: (untyped) -> AttemptError
       def self.error_time: (untyped) -> Time
       def self.error_integer: (untyped) -> Integer
@@ -62,6 +66,42 @@ module River
       def json: (Symbol, untyped, ?type: Class?, ?strings: bool, ?default: untyped, ?null: untyped) -> untyped
       def decoded: (Symbol, untyped, ?type: Class?, ?strings: bool, ?default: untyped, ?null: untyped) -> untyped
       def finish: (JobRow) -> JobRow
+      def time: (Symbol, ?default: Time?) { () -> Time? } -> untyped
+    end
+
+    class StatementTimeoutError < Error
+    end
+
+    module Indexes
+      class Postgres
+        POLL_INTERVAL: Float
+        QUERY_TIMEOUT: Integer
+        @connection: untyped
+        @poll_interval: Float
+        @schema: String
+        def initialize: (untyped, String, ?poll_interval: Float) -> void
+        def close: () -> untyped
+        def drop: (String) -> untyped
+        def existing: (Array[String]) -> Array[String]
+        def rebuild: (String, timeout: Float?) { () -> bool } -> untyped
+        def unfinished: (String) -> Array[String]
+
+        private
+
+        def monotonic_now: () -> Float
+        def qualified: (String) -> String
+        def query: (String, (Float | Integer)?) ?{ () -> bool } -> untyped
+      end
+
+      class SQLite
+        @query: untyped
+        @quote: untyped
+        def initialize: (quote: untyped, query: untyped) -> void
+        def close: () -> nil
+        def existing: (Array[String]) -> Array[String]
+        def rebuild: (String, timeout: Float?) ?{ () -> bool } -> untyped
+        def unfinished: (String) -> Array[String]
+      end
     end
 
     module NotificationListener
@@ -135,7 +175,6 @@ module River
     end
 
     module Runtime
-      def runtime_read_job: (untyped) -> untyped
       def runtime_decode_sqlite_job: (untyped) -> JobRow
       def runtime_decode_postgres_job: (untyped) -> JobRow
       @postgres_capabilities_cache: PostgresCapabilities::Cache
@@ -157,17 +196,20 @@ module River
       def job_list: (?untyped) -> untyped
       def job_metadata_merge: (untyped, untyped, ?untyped) -> untyped
       def job_metadata_merge_for_attempt: (untyped, untyped) -> untyped
-      def job_rescue_stuck: (horizon: untyped, retry_policy: untyped, ?now: untyped, ?max: untyped, ?logger: untyped, ?rescue_if: untyped) -> untyped
+      def indexes: () -> untyped
+      def job_get_stuck: (horizon: untyped, max: untyped, ?after_id: untyped) { (Integer, StandardError) -> void } -> untyped
+      def job_rescue_many: (untyped, horizon: untyped, ?now: untyped) -> untyped
       def job_retry: (untyped, ?now: untyped) -> untyped
       def job_schedule: (?now: untyped, ?max: untyped) -> untyped
       def job_set_state_if_running: (id: untyped, state: untyped, ?now: untyped, ?attempt: untyped, ?error: untyped, ?expected_job: untyped, ?finalized_at: untyped, ?metadata: untyped, ?scheduled_at: untyped) -> untyped
       def job_update: (untyped, untyped) -> untyped
       def leader_acquire: (untyped, ?ttl: untyped, ?now: untyped) -> untyped
-      def leader_release: (untyped) -> untyped
-      def leader_renew: (untyped, ?ttl: untyped, ?now: untyped) -> untyped
+      def leader_release: (untyped, elected_at: untyped) -> untyped
+      def leader_renew: (untyped, elected_at: untyped, ?ttl: untyped, ?now: untyped) -> untyped
       def notification_delete_before: (horizon: untyped, ?max: untyped) -> untyped
       def notification_listener: () -> untyped
       def request_resign: () -> nil
+      def queue_delete_expired: (retention: untyped, ?max: untyped, ?now: untyped) -> untyped
       def queue_get: (untyped) -> untyped
       def queue_list: (?max: untyped) -> untyped
       def queue_pause: (untyped, ?now: untyped) -> untyped
@@ -176,6 +218,7 @@ module River
       def queue_upsert: (untyped, ?metadata: untyped, ?now: untyped) -> untyped
 
       def time_precision: () -> Rational
+      def with_statement_limit: (untyped, ?untyped) { () -> untyped } -> untyped
 
       private
 
@@ -184,8 +227,11 @@ module River
       def runtime_cancel_attempted: () -> untyped
       def runtime_connection_pool: () -> untyped
       def runtime_cursor_clause: (untyped) -> String
+      def runtime_elected_at_predicate: (untyped) -> String
+      def runtime_encode_time: (Time) -> String
       def runtime_execute: (String) -> untyped
       def runtime_in_clause: (untyped, untyped) -> untyped
+      def runtime_in_subquery: (String, String) -> String
       def runtime_insert_transaction: (Array[JobInsertParams]) { () -> untyped } -> untyped
       def runtime_job_attempt_predicate: (untyped) -> String
       def runtime_job_columns: () -> String
@@ -213,11 +259,14 @@ module River
       def runtime_queue_columns: () -> untyped
       def runtime_queue_from_row: (untyped) -> untyped
       def runtime_quote: (untyped) -> String
-      def runtime_rescue_retry: (untyped, untyped, untyped, untyped, untyped) -> Time
+      def runtime_raw_connection: () -> untyped
+      def runtime_rescue_postgres: (untyped, untyped, untyped) -> untyped
+      def runtime_rescue_sqlite: (untyped, untyped, untyped) -> untyped
       def runtime_returning_ids: (untyped) -> untyped
       def runtime_running_job_predicate: (untyped, ?expected_job: untyped, ?uncancelled: bool) -> String
       def runtime_schedule_postgres: (Time, Integer) -> Array[String]
       def runtime_schedule_sqlite: (Time, Integer) -> Array[String]
+      def runtime_sqlstate: (untyped) -> untyped
       def runtime_state: (untyped) -> untyped
       def runtime_tag_contains: (untyped) -> untyped
       def runtime_time: (untyped) -> untyped

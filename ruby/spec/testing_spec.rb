@@ -17,9 +17,11 @@ RSpec.describe River::Testing, database: :sqlite do
   end
 
   let(:worker) { Object.new.tap { |object| object.define_singleton_method(:work) { |_job| } } }
+  let(:output) { StringIO.new }
   let(:plugins) { [] }
   let(:client) do
     River::Client.new(River::Driver::Sequel.new(database), config: River::Config.new(
+      logger: Logger.new(output),
       plugins: plugins,
       workers: River::Workers.new.add("testing", worker)
     ))
@@ -52,15 +54,21 @@ RSpec.describe River::Testing, database: :sqlite do
   end
 
   [Float::NAN, Float::INFINITY, -Float::INFINITY, -1].each do |timeout|
-    it "reports an invalid worker timeout of #{timeout} as a normal attempt error" do
+    it "uses the client's job timeout for an invalid worker timeout of #{timeout}" do
       worker.define_singleton_method(:timeout) { |_job| timeout }
-      worker.define_singleton_method(:work) { |_job| raise "must not execute" }
+      worker.define_singleton_method(:work) { |_job| }
 
       result = described_class.perform_job(client, insert.id)
 
-      expect(result.outcome).to eq(:retried)
-      expect(result.error).to be_a(ArgumentError).and have_attributes(message: /timeout must be finite/)
+      expect(result).to have_attributes(error: nil, outcome: :completed)
+      expect(output.string).to include("using the client's job timeout", "timeout must be finite")
     end
+  end
+
+  it "cancels a job whose timeout does so" do
+    worker.define_singleton_method(:timeout) { |_job| raise River.job_cancel("stop") }
+
+    expect(described_class.perform_job(client, insert.id).outcome).to eq(:cancelled)
   end
 
   {

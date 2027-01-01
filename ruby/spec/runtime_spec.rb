@@ -350,10 +350,7 @@ RSpec.describe "River worker runtime", database: :sqlite do
     stuck = client.driver.job_get_available(attempted_by: "stuck", max: 1, queue: "runtime").first
     client.job_update(stuck.id, River::JobUpdateParams.new(attempted_at: Time.now.utc - 7_200))
 
-    expect(client.driver.job_rescue_stuck(
-      horizon: Time.now.utc - 3_600,
-      retry_policy: River::DefaultClientRetryPolicy.new(random: Random.new(1))
-    )).to eq(1)
+    expect(rescue_stuck(client.driver, horizon: Time.now.utc - 3_600)).to eq(1)
     expect(client.job_get(stuck.id).state).to satisfy { |state| [River::JOB_STATE_AVAILABLE, River::JOB_STATE_RETRYABLE].include?(state) }
 
     old = client.insert(RuntimeArgs.new, insert_opts: River::InsertOpts.new(queue: "runtime")).job
@@ -367,12 +364,12 @@ RSpec.describe "River worker runtime", database: :sqlite do
 
     now = Time.now.utc
 
-    expect(client.driver.leader_acquire("leader-a", now: now)).to be true
-    expect(client.driver.leader_acquire("leader-b", now: now)).to be false
-    expect(client.driver.leader_renew("leader-a", now: now)).to be true
-    client.driver.leader_release("leader-a")
+    elected_at = client.driver.leader_acquire("leader-a", now: now)
+    expect(client.driver.leader_acquire("leader-b", now: now)).to be_nil
+    expect(client.driver.leader_renew("leader-a", elected_at: elected_at, now: now)).to be true
+    client.driver.leader_release("leader-a", elected_at: elected_at)
 
-    expect(client.driver.leader_acquire("leader-b", now: now)).to be true
+    expect(client.driver.leader_acquire("leader-b", now: now)).to be_a(Time)
   end
 
   it "filters jobs by metadata, tags, priorities, queues, and cursor" do
