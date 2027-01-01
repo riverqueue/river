@@ -481,6 +481,19 @@ func TestJobExecutor_Execute(t *testing.T) {
 		require.Nil(t, ClaimedFromWorkContext(ctx))
 	})
 
+	t.Run("CancelOnlyOnce", func(t *testing.T) {
+		t.Parallel()
+
+		executor, _ := setup(t)
+
+		var causes []error
+		executor.CancelFunc = func(cause error) { causes = append(causes, cause) }
+
+		executor.Cancel(ctx)
+		executor.Cancel(ctx)
+		require.Equal(t, []error{rivertype.ErrJobCancelledRemotely}, causes)
+	})
+
 	t.Run("SoftStopCancelMakesJobAvailableAndDecrementsAttempt", func(t *testing.T) {
 		t.Parallel()
 
