@@ -16,12 +16,15 @@ module River
     attr_reader :resume_step
     attr_accessor :step_name
 
+    # Like Go, treats progress of another type as if none had been saved.
     def initialize(metadata)
+      cursors = metadata[RESUMABLE_CURSOR_METADATA_KEY]
+      resume_step = metadata[RESUMABLE_STEP_METADATA_KEY]
       @all_step_names = {}
       @completed_step = nil
-      @cursors = (metadata[RESUMABLE_CURSOR_METADATA_KEY] || {}).dup
+      @cursors = cursors.is_a?(Hash) ? cursors.dup : {}
       @cursors_dirty = false
-      @resume_step = metadata[RESUMABLE_STEP_METADATA_KEY]
+      @resume_step = resume_step.is_a?(String) ? resume_step : nil
       @step_name = nil
 
       @resume_matched = @resume_step.to_s.empty?
@@ -166,7 +169,8 @@ module River
 
       @resumable_state.step_name = name
       begin
-        value = (cursor && @resumable_state.cursors.key?(name)) ? @resumable_state.cursors[name] : default
+        # Copy the cursor so that changing it in place doesn't change the saved one.
+        value = (cursor && @resumable_state.cursors.key?(name)) ? JSON.parse(JSON.generate(@resumable_state.cursors[name])) : default
         @resumable_state.pending_cursor_steps.delete(name) if cursor
         result = cursor ? yield(value) : yield
         @resumable_state.completed_step = name

@@ -685,20 +685,6 @@ RSpec.describe River::ClientRuntime do
     expect(checked).to eq([1])
   end
 
-  it "turns a post-work cancellation marker into a cancelled attempt" do
-    worker = Class.new {
-      def work(_job)
-      end
-    }
-
-    driver = Object.new
-    driver.define_singleton_method(:job_complete) { |**| :cancelled }
-    driver.define_singleton_method(:job_set_state_if_running) { |**| nil }
-    value = runtime(driver: driver, worker: worker)
-
-    expect(execute(value, row).first).to eq(:cancelled)
-  end
-
   it "handles an interrupt after another actor has already transitioned the job" do
     worker = Class.new { def work(_job) = raise(River::ClientRuntime::Interrupted) }
     driver = Object.new
@@ -716,6 +702,19 @@ RSpec.describe River::ClientRuntime do
     value = runtime(driver: driver, worker: worker)
 
     expect { execute(value, row) }.not_to raise_error
+  end
+
+  it "fails the attempt of a job that can't be built from its row" do
+    updates = []
+    driver = Object.new
+    driver.define_singleton_method(:job_set_state_if_running) { |**params| updates << params && nil }
+    value = runtime(driver: driver)
+    invalid = row(metadata: nil)
+    value.instance_variable_get(:@running)[invalid.id] = {queue: invalid.queue, thread: Thread.current, working: false}
+
+    expect(execute(value, invalid)).to match([:discarded, be_a(NoMethodError)])
+    expect(updates).to match([include(expected_job: have_attributes(id: invalid.id), state: "discarded")])
+    expect(value.instance_variable_get(:@running)).to be_empty
   end
 
   it "handles a failure after another actor has already transitioned the job" do

@@ -198,9 +198,12 @@ module River
     # propagate rollback errors so the runtime can retry the job. A committed
     # completion takes precedence over any subsequent worker error.
     #
-    # Raises NotFoundError for a missing job, JobCancelError for a pending
-    # cancellation, and Error if there is no active transaction or the job is
-    # no longer running or completed.
+    # Completes the job even if its cancellation was requested. A job that
+    # stopped running, such as because it was rescued, is left alone and
+    # returned as it is.
+    #
+    # Raises NotFoundError for a missing job, and Error if there is no active
+    # transaction or the job is on a later attempt.
     def job_complete_tx(job)
       raise ArgumentError, "job must be a River::Job" unless job.is_a?(Job)
       raise ArgumentError, "job must belong to this client" unless job.client.equal?(self)
@@ -214,13 +217,11 @@ module River
       now = time_now_utc
       claimed = job.__claimed_row
       completed = @driver.job_complete(id: claimed.id, finalized_at: now, expected_job: claimed, metadata: job.metadata_updates, now: now)
-      raise JobCancelError if completed == :cancelled
-
       completed ||= job_get(claimed.id)
-      unless completed.attempt == claimed.attempt && completed.attempted_at == claimed.attempted_at
+      if completed.state == JOB_STATE_RUNNING || completed.attempt != claimed.attempt || completed.attempted_at != claimed.attempted_at
         raise Error, "job attempt is no longer current"
       end
-      raise Error, "job must be running" unless completed.state == JOB_STATE_COMPLETED
+      return completed unless completed.state == JOB_STATE_COMPLETED
 
       # Retention or application code may delete the row before work returns.
       # Only retain a snapshot after the caller's outer transaction commits;

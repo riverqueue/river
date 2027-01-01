@@ -509,6 +509,7 @@ module River
     CALLBACK_ERRORS: Array[singleton(Exception)]
     RFC3339_TIME: Regexp
     LATEST_RETRY: Time
+    SAVE_TRIES: Integer
     QUEUE_REPORT_INTERVAL: Integer
 
     @client: Client
@@ -554,13 +555,16 @@ module River
     private
 
     def begin_work: (Integer) -> untyped
+    def build_job: (JobRow) -> [Job, StandardError?]
     def cancellation_time?: (untyped) -> bool
     def check_remote_cancellations: (String) -> untyped
     def error_handler_cancel?: (Exception, Job) -> bool
     def execute: (JobRow) -> untyped
     def finish_failed: (JobRow, Job, Exception, JobTiming, ?cancelled: bool, ?worker: untyped) -> untyped
+    def finish: (JobRow, Job, untyped, JobTiming, untyped) -> [Symbol, untyped]
     def finish_interrupted: (JobRow, Job, JobTiming) -> untyped
     def finish_snoozed: (JobRow, Job, JobSnoozeError, JobTiming) -> untyped
+    def finish_successful: (JobRow, Job, JobTiming) -> [untyped, untyped]
     def finish_transactional_completion: (JobRow, Job, JobTiming) -> bool
     def finish_work: (Integer) -> untyped
     def invoke_plugins: (Symbol, *untyped) -> Array[untyped]
@@ -582,10 +586,14 @@ module River
     def remove_subscription: (Subscription) -> Subscription?
     def resolve_worker: (String) -> untyped
     def running_count: (String) -> Integer
+    def save: (JobRow) { () -> untyped } -> untyped
+    def save_late_metadata: (JobRow) { () -> untyped } -> untyped
+    def save_retry_delay: (Integer) -> Float
     def start_maintenance: () -> untyped
     def start_notifications: () -> untyped
     def start_producer: (String, QueueConfig) -> untyped
     def stuck_job_outcome: (JobRow, AttemptError, Time) -> [String, Time?]?
+    def valid_text: (untyped) -> String
     def wait: (Float | Integer) -> untyped
     def wait_for_queue: (String, Float | Integer, Integer) -> untyped
     def wait_for_running_jobs: (String, Float | Integer) -> untyped

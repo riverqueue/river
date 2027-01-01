@@ -237,6 +237,10 @@ module River::Driver
       [runtime_decode_postgres_job(river_job), river_job["unique_skipped_as_duplicate"]]
     end
 
+    private def runtime_connection_error?(error)
+      error.is_a?(::ActiveRecord::ConnectionFailed) || error.is_a?(::ActiveRecord::ConnectionNotEstablished)
+    end
+
     private def runtime_connection_pool
       @connection_class.connection_pool
     end
