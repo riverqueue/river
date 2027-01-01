@@ -616,6 +616,37 @@ func exerciseJobRead[TTx any](ctx context.Context, t *testing.T, executorWithTx 
 			}
 		})
 
+		// SQLite only: as above, for a timestamp column.
+		t.Run("InvalidTimestampJobReturnedWithDecodeError", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+			if bundle.driver.DatabaseName() != riverdriver.DatabaseNameSQLite {
+				t.Skip("only SQLite's timestamp columns can hold invalid timestamps")
+			}
+
+			var (
+				goodJob    = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{})
+				invalidJob = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{})
+			)
+			sqliteSetJobColumnMalformed(ctx, t, exec, invalidJob.ID, "created_at")
+
+			res, err := exec.JobGetAvailable(ctx, &riverdriver.JobGetAvailableParams{
+				ClientID:       testClientID,
+				MaxAttemptedBy: maxAttemptedBy,
+				MaxToLock:      maxToLock,
+				Queue:          rivercommon.QueueDefault,
+			})
+			require.NoError(t, err)
+			require.Equal(t, []int64{goodJob.ID, invalidJob.ID},
+				sliceutil.Map(res.Jobs, func(j *rivertype.JobRow) int64 { return j.ID }))
+			require.Len(t, res.DecodeErrors, 1)
+			require.EqualError(t, res.DecodeErrors[invalidJob.ID], "error decoding `created_at`: not a timestamp: "+sqliteMalformedValue)
+			require.Zero(t, res.Jobs[1].CreatedAt)
+			require.NotNil(t, res.Jobs[1].AttemptedAt)
+			require.Equal(t, goodJob.ScheduledAt, res.Jobs[0].ScheduledAt)
+		})
+
 		// Every locked job is returned, with decode errors keyed by job ID so
 		// the caller can fail only the attempts whose rows couldn't be decoded.
 		t.Run("UndecodableJobsReturnedWithDecodeErrors", func(t *testing.T) {
@@ -894,6 +925,41 @@ func exerciseJobRead[TTx any](ctx context.Context, t *testing.T, executorWithTx 
 				sliceutil.Map(stuckJobs, func(j *rivertype.JobRow) int64 { return j.ID }))
 			require.Equal(t, stuckJob1.Kind, stuckJobs[0].Kind)
 			require.Nil(t, stuckJobs[0].Tags)
+		})
+
+		// SQLite only: a stuck job with an invalid timestamp is returned with the
+		// timestamp left empty, along with the others.
+		t.Run("InvalidTimestampJobReturned", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+			if bundle.driver.DatabaseName() != riverdriver.DatabaseNameSQLite {
+				t.Skip("only SQLite's timestamp columns can hold invalid timestamps")
+			}
+
+			var (
+				horizon       = time.Now().UTC()
+				beforeHorizon = horizon.Add(-1 * time.Minute)
+			)
+
+			stuckJob1 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{AttemptedAt: &beforeHorizon, State: new(rivertype.JobStateRunning)})
+			stuckJob2 := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{AttemptedAt: &beforeHorizon, State: new(rivertype.JobStateRunning)})
+
+			require.NoError(t, exec.Exec(ctx, "UPDATE river_job SET attempted_at = '' WHERE id = ?", stuckJob1.ID)) // sorts before the horizon
+			sqliteSetJobColumnMalformed(ctx, t, exec, stuckJob1.ID, "created_at")
+			sqliteSetJobColumnMalformed(ctx, t, exec, stuckJob1.ID, "scheduled_at")
+
+			stuckJobs, err := exec.JobGetStuck(ctx, &riverdriver.JobGetStuckParams{
+				Max:          10,
+				StuckHorizon: horizon,
+			})
+			require.NoError(t, err)
+			require.Equal(t, []int64{stuckJob1.ID, stuckJob2.ID},
+				sliceutil.Map(stuckJobs, func(j *rivertype.JobRow) int64 { return j.ID }))
+			require.Nil(t, stuckJobs[0].AttemptedAt)
+			require.Zero(t, stuckJobs[0].CreatedAt)
+			require.Zero(t, stuckJobs[0].ScheduledAt)
+			require.Equal(t, stuckJob2, stuckJobs[1])
 		})
 
 		// A stuck job whose row can't be fully decoded is still returned so that

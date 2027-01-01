@@ -70,6 +70,16 @@ func (m *leaderReelectExecutorMock) LeaderAttemptReelect(ctx context.Context, pa
 	return m.LeaderAttemptReelectFunc(ctx, params)
 }
 
+type leaderResignExecutorMock struct {
+	riverdriver.Executor
+
+	LeaderResignFunc func(ctx context.Context, params *riverdriver.LeaderResignParams) (bool, error)
+}
+
+func (m *leaderResignExecutorMock) LeaderResign(ctx context.Context, params *riverdriver.LeaderResignParams) (bool, error) {
+	return m.LeaderResignFunc(ctx, params)
+}
+
 type localNowTimeGeneratorStub struct {
 	now time.Time
 }
@@ -320,6 +330,36 @@ func TestElectorRunLeaderState(t *testing.T) {
 
 		return elector, exec
 	}
+
+	// Maintenance has to stop right away, even if resigning takes a while.
+	t.Run("PublishesLossOfLeadershipBeforeResigning", func(t *testing.T) {
+		t.Parallel()
+
+		elector, exec := setup(t)
+		elector.publishLeadershipState(true)
+
+		sub := elector.Listen()
+		t.Cleanup(sub.Unlisten)
+		require.True(t, riversharedtest.WaitOrTimeout(t, sub.C()).IsLeader)
+
+		resignCalled := make(chan struct{})
+		elector.exec = &leaderResignExecutorMock{
+			Executor: exec,
+			LeaderResignFunc: func(ctx context.Context, params *riverdriver.LeaderResignParams) (bool, error) {
+				defer close(resignCalled)
+				require.False(t, riversharedtest.WaitOrTimeout(t, sub.C()).IsLeader)
+				return true, nil
+			},
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		cancel()
+
+		now := time.Now()
+		err := elector.runLeaderState(runCtx, newLeadershipTerm(elector.config.ClientID, now, now, elector.leaderTTL()))
+		require.ErrorIs(t, err, context.Canceled)
+		riversharedtest.WaitOrTimeout(t, resignCalled)
+	})
 
 	t.Run("ResignsCurrentTermAfterReelectErrorsExhaustTrust", func(t *testing.T) {
 		t.Parallel()

@@ -571,7 +571,8 @@ LIMIT @max;
 --
 -- As in JobSetStateIfRunning, an errors value that's been changed out of band
 -- is wrapped in an array so the rescue error is still appended, and metadata
--- that isn't valid JSON is left in place.
+-- that isn't a JSON object is left in place. `jsonb_set` does the latter by itself
+-- in SQLite, but can return null in Turso.
 --
 -- Rescue a job.
 -- name: JobRescue :exec
@@ -585,6 +586,8 @@ SET
     finalized_at = cast(sqlc.narg('finalized_at') as text),
     scheduled_at = cast(@scheduled_at AS text),
     metadata = CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata)
+                    THEN metadata
+                    WHEN json_type(metadata) <> 'object'
                     THEN metadata
                     ELSE jsonb_set(
                         metadata,

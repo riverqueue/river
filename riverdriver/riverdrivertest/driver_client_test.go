@@ -1730,6 +1730,13 @@ func ExerciseClient[TTx any](ctx context.Context, t *testing.T,
 		}
 	})
 
+	t.Run("JobRescuerInvalidJobs", func(t *testing.T) {
+		t.Parallel()
+
+		driver, schema := driverWithSchema(ctx, t)
+		exerciseJobRescuerInvalidJobs(ctx, t, driver, schema)
+	})
+
 	// Attempt errors in an unexpected shape are decoded leniently, so the job
 	// is still worked.
 	t.Run("JobWithUnexpectedAttemptErrorsWorked", func(t *testing.T) {

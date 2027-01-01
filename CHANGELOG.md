@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a stuck job with unusual values preventing every stuck job from being rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+
+  This affected jobs whose metadata isn't a JSON object, or contains a `cancel_attempted_at` that isn't a time. On Postgres, it also affected jobs whose `river:rescue_count` was changed to a number that isn't an integer or is too large, and on SQLite, jobs with a timestamp that isn't valid. The rescuer now treats a job whose metadata it can't read as not cancelled, and skips one whose timestamps it can't read. An invalid timestamp on SQLite no longer prevents other jobs from being fetched or scheduled either.
+- Fixed a worker's `NextRetry` or a custom `ClientRetryPolicy` crashing the whole program if it panics after its job fails, and keeping other jobs from finishing or being rescued if it returns a time too far ahead for the database. The default retry policy is now used in both cases, and an error is logged. A worker's `Timeout` that panics no longer crashes the program while its job is rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed the reindexer leaving an unfinished index behind when it's interrupted by cancelling the context given to `Client.Start`, which then kept that index from being rebuilt again. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed a leader that lost its connection to the database running maintenance for several seconds after its leadership had expired, while it was trying to resign. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed a running job taking up to a minute to be cancelled by another client while its own client was stopping gracefully. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 
   A client stops receiving notifications as soon as a graceful stop begins, but kept relying on them while it waited for its running jobs. It now looks for cancellations every two seconds until the last job finishes. It also does while it reconnects to the database for notifications, and once more after it has, because a notification sent in the meantime is lost.

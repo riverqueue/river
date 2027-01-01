@@ -3,7 +3,6 @@ package maintenance
 import (
 	"cmp"
 	"context"
-	"errors"
 	"log/slog"
 	"time"
 
@@ -216,7 +215,10 @@ func (s *Reindexer) reindexableIndexNames(ctx context.Context) ([]string, error)
 }
 
 func (s *Reindexer) reindexOne(ctx context.Context, indexName string) (bool, error) {
-	var cancel func()
+	var (
+		cancel  func()
+		stopCtx = ctx // done when the reindexer stops, but not when a build times out
+	)
 	if s.Config.Timeout > -1 {
 		ctx, cancel = context.WithTimeout(ctx, s.Config.Timeout)
 		defer cancel()
@@ -260,12 +262,12 @@ func (s *Reindexer) reindexOne(ctx context.Context, indexName string) (bool, err
 		// leave a concurrent index artifact which would cause the reindexer to
 		// skip work on future runs.
 		//
-		// So here, in the case of a cancellation due to stop, take a little
-		// extra time to drop any artifacts that may result from the cancelled
-		// build. This will slow shutdown somewhat, but should still be
-		// reasonably fast since we're only dropping indexes rather than
-		// building them.
-		if errors.Is(context.Cause(ctx), startstop.ErrStop) {
+		// So here, in the case of a cancellation due to stop (including when
+		// the context given to `Start` is cancelled), take a little extra time
+		// to drop any artifacts that may result from the cancelled build. This
+		// will slow shutdown somewhat, but should still be reasonably fast
+		// since we're only dropping indexes rather than building them.
+		if stopCtx.Err() != nil {
 			ctx := context.WithoutCancel(ctx)
 
 			ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
