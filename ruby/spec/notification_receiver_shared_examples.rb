@@ -342,6 +342,51 @@ RSpec.shared_examples "notification receiving" do |backend|
     end
   end
 
+  it "keeps its queue's row in use, and adds it again if it was deleted" do
+    client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
+    runtime = client.instance_variable_get(:@runtime)
+    events = client.subscribe(:queue_paused, :queue_resumed)
+    client.start
+    client.queue_pause(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_paused)
+    @driver.send(:runtime_execute, "DELETE FROM river_queue WHERE name = 'notifications'")
+    runtime.instance_variable_get(:@queue_reported_at)["notifications"] -= 600
+    Timeout.timeout(3) { sleep(0.005) until @driver.queue_get("notifications") }
+    fetches = observe_fetches
+    receive_signal(fetches) # The new row isn't paused.
+    expect(receive_signal(events).kind).to eq(:queue_resumed)
+
+    old = Time.now.utc - 3600
+    @driver.queue_upsert("notifications", now: old)
+    sleep(0.1)
+    expect(@driver.queue_get("notifications").updated_at).to be_within(1).of(old)
+    runtime.instance_variable_get(:@queue_reported_at)["notifications"] -= 600
+    Timeout.timeout(3) { sleep(0.005) until @driver.queue_get("notifications").updated_at > old + 60 }
+  ensure
+    client&.stop_and_cancel
+  end
+
+  if backend == :postgres
+    it "removes a queue in a transaction that changed it when its row is due for an update" do
+      client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
+      runtime = client.instance_variable_get(:@runtime)
+      touches = Queue.new
+      touch = @driver.method(:queue_touch)
+      @driver.define_singleton_method(:queue_touch) do |queue|
+        touch.call(queue).tap { |touched| touches << touched }
+      end
+      client.start
+      @driver.transaction do
+        client.queue_pause(:notifications)
+        runtime.instance_variable_get(:@queue_reported_at)["notifications"] -= 600
+        expect(receive_signal(touches)).to be(false)
+        Timeout.timeout(3) { client.queue_remove(:notifications) }
+      end
+    ensure
+      client&.stop_and_cancel
+    end
+  end
+
   it "observes remote queue pause and wildcard resume without waiting for a poll" do
     fetches = observe_fetches
     worked = Queue.new

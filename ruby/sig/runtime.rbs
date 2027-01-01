@@ -512,6 +512,7 @@ module River
     CANCELLATION_POLL_BATCH_SIZE: Integer
     CANCELLATION_POLL_INTERVAL: Integer
     CANCELLATION_POLL_INTERVAL_LISTENING: Integer
+    QUEUE_REPORT_INTERVAL: Integer
 
     @cancellation_check_missed_jobs: bool
     @client: Client
@@ -531,6 +532,7 @@ module River
     @queue_configs: Hash[String, QueueConfig]
     @queue_generations: Hash[String, Integer]
     @queue_paused: Hash[String, bool]
+    @queue_reported_at: Hash[String, Float]
     @removed_queues: Hash[String, bool]
     @running: Hash[Integer, untyped]
     @started: bool

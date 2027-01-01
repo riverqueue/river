@@ -6,6 +6,10 @@ module River
   class ClientRuntime
     class Interrupted < StandardError; end
 
+    # How often producers update their queue's row, in seconds, like River for Go.
+    QUEUE_REPORT_INTERVAL = 600
+    private_constant :QUEUE_REPORT_INTERVAL
+
     # Keep wall time for queue latency and error timestamps, and monotonic time
     # for execution and completion durations. Externally executed jobs start
     # with no locally observed execution time. Snapshot queue latency before
@@ -57,6 +61,7 @@ module River
       @queue_configs = config.queues.dup
       @queue_generations = Hash.new(0)
       @queue_paused = {}
+      @queue_reported_at = {}
       @removed_queues = {}
       @running = {}
       @started = false
@@ -765,6 +770,14 @@ module River
         # Refresh controls even when every worker slot is occupied. A pause
         # can also arrive during cooldown, so read immediately before fetching.
         queue_state = @driver.queue_get(queue)
+        now = monotonic_now
+        if @mutex.synchronize { now - @queue_reported_at.fetch(queue, now) >= QUEUE_REPORT_INTERVAL }
+          # Leaders delete the rows of queues that haven't been used for a while.
+          # Don't wait for a transaction that's changing the row, since it might
+          # also remove the queue and wait for this producer.
+          reported = queue_state ? @driver.queue_touch(queue) : (queue_state = @driver.queue_upsert(queue))
+          @mutex.synchronize { @queue_reported_at[queue] = now } if reported
+        end
         publish_queue(queue_state.paused_at ? EVENT_QUEUE_PAUSED : EVENT_QUEUE_RESUMED, queue_state) if queue_state
         if capacity.positive? && !queue_state&.paused_at
           listening_session = @mutex.synchronize do
@@ -907,6 +920,7 @@ module River
         return if @stop_requested || @removed_queues[name] || @producer_threads.key?(name)
 
         @queue_paused[name] = !queue.paused_at.nil? if queue
+        @queue_reported_at[name] = monotonic_now
 
         # Shutdown must see every launched thread, including a producer whose
         # database setup overlapped a stop or queue removal.
@@ -949,7 +963,8 @@ module River
     end
 
     private def wait_for_queue(queue, duration, generation)
-      deadline = monotonic_now + duration
+      # Wake in time to show that the queue is in use, even if it's rarely polled.
+      deadline = monotonic_now + [duration, QUEUE_REPORT_INTERVAL].min
       @mutex.synchronize do
         while !@stop_requested && !@removed_queues[queue] && @queue_generations[queue] == generation && (remaining = deadline - monotonic_now).positive?
           @condition.wait(@mutex, remaining)

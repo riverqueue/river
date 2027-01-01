@@ -432,6 +432,23 @@ RSpec.describe River::ClientRuntime do
     expect(fetched).to be true
   end
 
+  it "wakes to show that its queue is in use, even if it's rarely polled" do
+    driver = Object.new
+    driver.define_singleton_method(:queue_get) { |_queue| nil }
+    value = runtime(driver: driver)
+    waits = []
+    condition = Object.new
+    condition.define_singleton_method(:wait) do |_mutex, duration|
+      waits << duration
+      value.instance_variable_set(:@stop_requested, true)
+    end
+    value.instance_variable_set(:@condition, condition)
+
+    value.send(:wait_for_queue, "branch", 3_600, 0)
+
+    expect(waits).to match([be_between(1, 600)])
+  end
+
   it "honors fetch cooldown even when inserts or completions wake the producer early" do
     now = 100.0
     fetched_at = []

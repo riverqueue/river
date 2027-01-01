@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed queues used only by Ruby clients being deleted after a day by other languages' queue cleaners, along with their paused state and metadata. Clients now update their queues' rows every ten minutes, like River for Go, and add them again if they're deleted. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed each periodic job being inserted once more when another client became leader, if it had been due while that client wasn't the leader. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed periodic jobs running a little later each time. Each run is now scheduled from the time of the previous one, rather than from when it was inserted. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed two clients running maintenance at the same time when one of them took too long to renew its leadership. A leader now stops its maintenance before its lease expires. [PR #1655](https://github.com/riverqueue/river/pull/1655).
