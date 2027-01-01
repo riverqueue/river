@@ -34,6 +34,16 @@ const MigrationLineMain = "main"
 var (
 	ErrClosedPool     = errors.New("underlying driver pool is closed")
 	ErrNotImplemented = errors.New("driver does not implement this functionality")
+
+	// ErrStatementRejected matches an error from a statement that the database
+	// rejected in a way that may be the fault of the values in it, like a null
+	// character. The same statement would fail again, but others can succeed.
+	ErrStatementRejected = errors.New("database rejected statement")
+
+	// ErrStatementTimeout matches an error from a statement that the database gave
+	// up on, like because it waited too long for a locked row. The same statement
+	// can succeed later.
+	ErrStatementTimeout = errors.New("database timed out statement")
 )
 
 // Driver provides a database driver for use with river.Client.
