@@ -123,7 +123,7 @@ RSpec.shared_examples "transactional job completion" do
     expect(result.job).to have_attributes(metadata: include("output" => "after rollback"), state: "completed")
   end
 
-  it "honors cancellation and rolls back the caller's other writes" do
+  it "completes a job whose cancellation was requested" do
     transaction = method(:completion_transaction)
     completion_worker.define_singleton_method(:work) do |job|
       job.client.job_cancel(job.id)
@@ -135,9 +135,9 @@ RSpec.shared_examples "transactional job completion" do
 
     result = River::Testing.perform_job(completion_client, insert_completion_job.id)
 
-    expect(result).to have_attributes(error: be_a(River::JobCancelError), outcome: :cancelled)
-    expect(result.job.state).to eq("cancelled")
-    expect(completion_client.job_list(kinds: [:followup]).jobs).to be_empty
+    expect(result).to have_attributes(error: nil, outcome: :completed)
+    expect(result.job.state).to eq("completed")
+    expect(completion_client.job_list(kinds: [:followup]).jobs.length).to eq(1)
   end
 
   it "returns an already committed completion without changing its timestamp or metadata" do
@@ -157,12 +157,20 @@ RSpec.shared_examples "transactional job completion" do
     expect(completion_client.job_get(job.id).state).to eq("available")
   end
 
-  it "rejects stale running jobs whose persisted state changed" do
-    job = claim_completion_job
-    completion_client.job_update(job.id, state: :scheduled)
+  it "returns a job that stopped running meanwhile as it is" do
+    completion_worker.define_singleton_method(:work) do |job|
+      job.client.job_update(job.id, state: :scheduled)
+      transaction = job.client.driver.transaction { job.client.job_complete_tx(job) }
+      raise "changed" unless transaction.state == "scheduled"
+    end
+    events = completion_client.subscribe(:job_completed)
 
-    expect { completion_transaction { completion_client.job_complete_tx(job) } }.to raise_error(River::Error, "job must be running")
-    expect(completion_client.job_get(job.id).state).to eq("scheduled")
+    result = River::Testing.perform_job(completion_client, insert_completion_job.id)
+
+    expect(result).to have_attributes(error: nil, job: have_attributes(finalized_at: nil, state: "scheduled"))
+    expect { events.pop(true) }.to raise_error(ThreadError)
+  ensure
+    events&.close
   end
 
   %w[running completed cancelled].product([false, true]).each do |state, reuse_attempt|

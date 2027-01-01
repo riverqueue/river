@@ -135,6 +135,22 @@ RSpec.describe "resumable job execution" do
     )
   end
 
+  it "doesn't save changes that a worker makes to its cursor in place" do
+    metadata = {River::RESUMABLE_STEP_METADATA_KEY => "one", River::RESUMABLE_CURSOR_METADATA_KEY => {"one" => {"id" => 1}, "two" => {"id" => 2}}}
+    job = River::Job.new(nil, build_row(metadata: metadata))
+    job.resumable_step_cursor(:one) { |_cursor| job.resumable_set_cursor({"id" => 3}) }
+    expect do
+      job.resumable_step_cursor(:two) do |cursor|
+        cursor["id"] = 6
+        raise "failed"
+      end
+    end.to raise_error("failed")
+
+    job.__capture_resumable_metadata!
+
+    expect(job.metadata_updates.fetch(River::RESUMABLE_CURSOR_METADATA_KEY)).to eq("two" => {"id" => 2})
+  end
+
   %i[resumable_set_cursor resumable_checkpoint].each do |method|
     it "rejects unsupported JSON cursors before changing progress in #{method}" do
       nested = 150.times.reduce(nil) { |value, _| [value] }

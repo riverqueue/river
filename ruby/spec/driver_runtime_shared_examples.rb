@@ -116,7 +116,7 @@ RSpec.shared_examples "driver timestamp precision" do
         client.job_cancel(bulk.id)
         client_time = Time.now.utc
         exhausted = driver.job_set_state_if_running(id: bulk.id, finalized_at: client_time, state: "discarded")
-        expect(exhausted).to have_attributes(finalized_at: driver.normalize_time(client_time), state: "cancelled")
+        expect(exhausted).to have_attributes(finalized_at: driver.normalize_time(client_time), state: "discarded")
       end
 
       it "records queue changes by the database's clock" do
@@ -480,15 +480,23 @@ RSpec.shared_examples "driver job state machine" do
     expect(driver.job_complete(id: -1, finalized_at: now)).to be_nil
   end
 
-  it "leaves cancellation-marked jobs for normal cancellation handling" do
+  it "completes a job even if its cancellation was requested" do
     row = insert_job(1, scheduled_at: now - 1)
     driver.job_claim(id: row.id, attempted_by: "test", now: now)
-    driver.job_metadata_merge(row.id, "cancel_attempted_at" => nil)
-    expect(driver.job_complete(id: row.id, finalized_at: now)).to eq(:cancelled)
-    expect(driver.job_get_by_id(row.id).state).to eq("running")
-    savepoint(driver) do
-      expect(driver.job_complete(id: row.id, finalized_at: now)).to eq(:cancelled)
-      raise driver.rollback_exception
+    driver.job_cancel(row.id)
+    expect(driver.job_complete(id: row.id, finalized_at: now)).to have_attributes(
+      finalized_at: now.round(3), metadata: include("cancel_attempted_at"), state: "completed"
+    )
+  end
+
+  %w[cancelled completed discarded].each do |state|
+    it "keeps the #{state} outcome of a job whose cancellation was requested" do
+      row = insert_job(1, scheduled_at: now - 1)
+      driver.job_claim(id: row.id, attempted_by: "test", now: now)
+      driver.job_cancel(row.id, now: now)
+      expect(driver.job_set_state_if_running(id: row.id, finalized_at: now + 10, now: now, state: state)).to have_attributes(
+        finalized_at: be_within(0.001).of(now + 10), state: state
+      )
     end
   end
 
@@ -498,25 +506,6 @@ RSpec.shared_examples "driver job state machine" do
 
     expect { driver.job_update(job.id, River::JobUpdateParams.new(max_attempts: 30)) }
       .to raise_error(River::JobRowDecodeError, /metadata/)
-  end
-
-  it "preserves a cancellation committed immediately before the completion update" do
-    row = insert_job(1, scheduled_at: now - 1)
-    driver.job_claim(id: row.id, attempted_by: "test", now: now)
-    cancel_before_write = true
-    driver.define_singleton_method(:runtime_query_rows) do |sql|
-      if cancel_before_write
-        cancel_before_write = false
-        job_cancel(row.id)
-      end
-      super(sql)
-    end
-
-    expect(driver.job_complete(id: row.id, finalized_at: now, metadata: {"output" => "done"}, now: now)).to eq(:cancelled)
-    expect(driver.job_get_by_id(row.id)).to have_attributes(
-      finalized_at: nil, metadata: include("cancel_attempted_at"), state: "running"
-    )
-    expect(driver.job_get_by_id(row.id).metadata).not_to have_key("output")
   end
 
   it "preserves completion when cancellation arrives afterward" do
@@ -530,7 +519,7 @@ RSpec.shared_examples "driver job state machine" do
   end
 
   [false, true].each do |finalize_hooks|
-    it "finalizes a cancellation racing with a worker's completion with finalize hooks #{finalize_hooks}" do
+    it "completes a job whose cancellation races with its worker's completion with finalize hooks #{finalize_hooks}" do
       plugin = Object.new
       plugin.define_singleton_method(:job_finalize) { |_job, _state| } if finalize_hooks
       worker = Class.new {
@@ -549,15 +538,15 @@ RSpec.shared_examples "driver job state machine" do
 
       completed, error, outcome = client.__perform_job(row.id)
 
-      expect(completed).to have_attributes(state: "cancelled", finalized_at: be_a(Time))
-      expect(error).to be_a(River::JobCancelError)
-      expect(outcome).to eq(:cancelled)
-      expect(subscription.pop(true)).to have_attributes(kind: :job_cancelled, job: have_attributes(state: "cancelled"))
+      expect(completed).to have_attributes(state: "completed", finalized_at: be_a(Time))
+      expect(error).to be_nil
+      expect(outcome).to eq(:completed)
+      expect(subscription.pop(true)).to have_attributes(kind: :job_completed, job: have_attributes(state: "completed"))
       expect { subscription.pop(true) }.to raise_error(ThreadError)
     end
   end
 
-  it "honors cancellation when finalizing an externally claimed job" do
+  it "completes an externally claimed job even if its cancellation was requested" do
     row = insert_job(1, scheduled_at: now - 1)
     claimed = driver.job_claim(id: row.id, attempted_by: "test", now: now)
     driver.job_cancel(row.id, now: now)
@@ -565,8 +554,8 @@ RSpec.shared_examples "driver job state machine" do
 
     client.__finish_claimed_job(claimed)
 
-    expect(client.job_get(row.id)).to have_attributes(state: "cancelled", finalized_at: be_a(Time))
-    expect(subscription.pop(true).kind).to eq(:job_cancelled)
+    expect(client.job_get(row.id)).to have_attributes(state: "completed", finalized_at: be_a(Time))
+    expect(subscription.pop(true).kind).to eq(:job_completed)
     expect { subscription.pop(true) }.to raise_error(ThreadError)
   end
 
@@ -586,7 +575,7 @@ RSpec.shared_examples "driver job state machine" do
     expect(driver.job_get_by_id(row.id)).to have_attributes(state: "running", metadata: include("cancel_attempted_at"))
   end
 
-  it "finalizes cancellation when a deleting finalization hook races with cancellation" do
+  it "keeps and completes a job whose cancellation races with a finalization hook that deletes it" do
     plugin = Object.new
     plugin.define_singleton_method(:job_finalize) do |job, _state|
       job.client.job_cancel(job.row.id)
@@ -604,10 +593,10 @@ RSpec.shared_examples "driver job state machine" do
 
     completed, error, outcome = client.__perform_job(row.id)
 
-    expect(completed).to have_attributes(state: "cancelled", finalized_at: be_a(Time))
-    expect(error).to be_a(River::JobCancelError)
-    expect(outcome).to eq(:cancelled)
-    expect(subscription.pop(true).kind).to eq(:job_cancelled)
+    expect(completed).to have_attributes(state: "completed", finalized_at: be_a(Time))
+    expect(error).to be_nil
+    expect(outcome).to eq(:completed)
+    expect(subscription.pop(true).kind).to eq(:job_completed)
     expect { subscription.pop(true) }.to raise_error(ThreadError)
   end
 
@@ -1215,7 +1204,7 @@ RSpec.shared_examples "driver job state machine" do
     expect(driver.job_get_by_id(inserted.id)).to have_attributes(state: River::JOB_STATE_AVAILABLE)
   end
 
-  %w[available cancelled completed discarded pending retryable scheduled].each do |state|
+  %w[available retryable scheduled].each do |state|
     it "honors cancellation in an atomic transition to #{state}" do
       inserted = insert_job(1, scheduled_at: now - 1)
       driver.job_claim(id: inserted.id, attempted_by: "worker", now: now)
@@ -1228,8 +1217,7 @@ RSpec.shared_examples "driver job state machine" do
       )
 
       expect(updated).to have_attributes(
-        # Like Go, an outcome that finalizes the job keeps its own time.
-        finalized_at: be_within(0.001).of(%w[cancelled completed discarded].include?(state) ? now + 10 : now),
+        finalized_at: be_within(0.001).of(now),
         state: "cancelled", scheduled_at: inserted.scheduled_at, attempt: 1,
         errors: contain_exactly(have_attributes(error: "worker failed"))
       )
@@ -1237,7 +1225,7 @@ RSpec.shared_examples "driver job state machine" do
   end
 
   [1, 25].each do |max_attempts|
-    it "reports cancellation when a failed attempt races with discard at max_attempts #{max_attempts}" do
+    it "discards a job whose cancellation races with its last failure at max_attempts #{max_attempts}" do
       worker = Object.new
       worker.define_singleton_method(:work) { |_job| raise "worker failed" }
       worker.define_singleton_method(:retry?) { |*_args| false }
@@ -1253,10 +1241,10 @@ RSpec.shared_examples "driver job state machine" do
 
       row, error, outcome = client.__perform_job(inserted.id)
 
-      expect(row).to have_attributes(state: "cancelled", finalized_at: be_a(Time))
+      expect(row).to have_attributes(state: "discarded", finalized_at: be_a(Time))
       expect(error.message).to eq("worker failed")
-      expect(outcome).to eq(:cancelled)
-      expect(subscription.pop(true).kind).to eq(:job_cancelled)
+      expect(outcome).to eq(:discarded)
+      expect(subscription.pop(true).kind).to eq(:job_failed)
       expect { subscription.pop(true) }.to raise_error(ThreadError)
     end
   end

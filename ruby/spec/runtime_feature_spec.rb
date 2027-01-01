@@ -466,19 +466,6 @@ RSpec.describe "River worker execution features", database: :sqlite do
     expect(calls).to eq(["completed"])
   end
 
-  it "checks cancellation before invoking finalization hooks" do
-    calls = []
-    plugin = Object.new
-    plugin.define_singleton_method(:job_finalize) { |_job, state| calls << state }
-    worker = Class.new
-    client = build_client(worker, plugins: [plugin])
-    row = insert(client)
-    worker.define_method(:work) { |_job| client.job_cancel(row.id) }
-    client.start
-    wait_until { client.job_get(row.id).state == "cancelled" }
-    expect(calls).to be_empty
-  end
-
   it "completes an externally claimed job through the extension boundary" do
     client = build_client(queues: {})
     inserted = client.insert(RuntimeFeatureArgs.new).job

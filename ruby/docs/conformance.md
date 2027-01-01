@@ -71,6 +71,12 @@ publish an event for the attempt. If a worker completes its job in a transaction
 and the job is then retried, Ruby drops metadata recorded after the completion,
 while Go stores it until the job is claimed again.
 
+Each job's result is stored with a statement of its own, on the thread that
+worked the job, where Go stores the results of many jobs with one statement on
+Postgres. Finishing jobs therefore takes more round trips, but a job whose row is
+locked only holds up itself. Results are stored again as often as in Go, without
+Go's limit of ten seconds for each try.
+
 Maintenance follows Go's services, intervals, batch sizes, and time limits, with
 these differences:
 

@@ -9,6 +9,15 @@ module River::Driver
   # provide execution, quoting, row access, and connection management inside
   # driver modules; callers use the driver's public operations and Ruby values.
   module Runtime
+    # Errors about a value that can't be encoded for the database.
+    ENCODING_ERRORS = [ArgumentError, EncodingError, JSON::JSONError, RangeError, TypeError].freeze
+    # Classes of errors about data, constraints, check options of views, and
+    # program limits, and of those that triggers raise.
+    REJECTED_SQLSTATES = /\A(?:22|23|44|54|P0)/
+    # SQLITE_TOOBIG, CONSTRAINT, and MISMATCH.
+    SQLITE_REJECTED_CODES = [18, 19, 20].freeze
+    private_constant :ENCODING_ERRORS, :REJECTED_SQLSTATES, :SQLITE_REJECTED_CODES
+
     def init_driver
       postgres_capabilities if runtime_postgres?
     end
@@ -72,26 +81,18 @@ module River::Driver
       runtime_claim_jobs(predicate, 1, attempted_by, now).first
     end
 
-    # The cancellation predicate must be part of the completion update so it is
-    # checked against the row we lock, including concurrent cancellations.
-    # :cancelled asks the runtime to apply its normal cancellation/error hooks.
+    # Completes a running job, even if its cancellation was requested meanwhile.
     # When supplied, expected_job keeps the result from being stored for another
     # attempt of the same job. That job is left alone, and nil is returned.
     def job_complete(id:, finalized_at:, expected_job: nil, metadata: nil, now: Time.now.utc)
-      id = Integer(id)
-      predicate = "id = #{id}"
-      predicate += " AND #{runtime_job_attempt_predicate(expected_job)}" if expected_job
       assignments = ["state = 'completed'", "finalized_at = #{runtime_time(finalized_at)}"]
       assignments << "metadata = #{runtime_merge_metadata(metadata)}" unless metadata.nil? || metadata.empty?
 
-      updated = runtime_query_jobs(<<~SQL, tolerate_decode_errors: true).first
+      runtime_query_jobs(<<~SQL, tolerate_decode_errors: true).first
         UPDATE river_job SET #{assignments.join(", ")}
-        WHERE #{runtime_running_job_predicate(id, expected_job: expected_job, uncancelled: true)}
+        WHERE #{runtime_running_job_predicate(id, expected_job: expected_job)}
         RETURNING #{runtime_job_columns}
       SQL
-      return updated if updated
-
-      :cancelled if runtime_returning_ids("SELECT id FROM river_job WHERE #{predicate} AND (#{runtime_cancel_attempted})").any?
     end
 
     def job_delete(id)
@@ -123,9 +124,9 @@ module River::Driver
       SQL
     end
 
-    # A finalization hook's deletion must honor the same cancellation marker as
-    # completion. Return :cancelled so the runtime can record the cancellation.
-    # When supplied, expected_job prevents deleting a job on another attempt.
+    # Deletes a running job, or returns :cancelled and leaves it alone if its
+    # cancellation was requested. The caller decides what happens to it then. When
+    # supplied, expected_job prevents deleting a job on another attempt.
     def job_delete_if_running(id, expected_job: nil)
       id = Integer(id)
       predicate = "id = #{id}"
@@ -161,6 +162,8 @@ module River::Driver
       return [] if kinds&.empty?
 
       predicate = "state = 'available' AND queue = #{runtime_quote(queue)} AND scheduled_at <= #{runtime_now(now)}"
+      # As in Go's query for SQLite. All priorities are positive.
+      predicate += " AND priority >= 0" unless runtime_postgres?
       predicate += " AND #{runtime_in_clause("kind", kinds)}" if kinds
       runtime_claim_jobs(predicate, max, attempted_by, now)
     end
@@ -303,9 +306,9 @@ module River::Driver
     def job_set_state_if_running(id:, state:, now: nil, attempt: nil,
       error: nil, expected_job: nil, finalized_at: nil, metadata: nil, scheduled_at: nil)
       state = state.to_s
-      # Cancellation wins over every attempt outcome, including exhausted
-      # retries, direct completion, and transitions requested by extensions.
-      cancel_path = runtime_cancel_attempted
+      # As in Go, a requested cancellation replaces an outcome after which the job
+      # would run again, but not one that finalizes it.
+      cancel_path = %w[available retryable scheduled].include?(state) ? runtime_cancel_attempted : "false"
 
       assignments = [] #: Array[String]
       assignments << "attempt = CASE WHEN NOT (#{cancel_path}) THEN #{Integer(attempt)} ELSE attempt END" unless attempt.nil?
@@ -313,11 +316,7 @@ module River::Driver
 
       # As in Go, an outcome that finalizes the job keeps the client's time. The
       # database's is for a cancellation that replaces any other outcome.
-      assignments << if finalized_at && %w[cancelled completed discarded].include?(state)
-        "finalized_at = #{runtime_time(finalized_at)}"
-      else
-        "finalized_at = CASE WHEN #{cancel_path} THEN #{runtime_now(now)} ELSE #{runtime_nullable_time(finalized_at)} END"
-      end
+      assignments << "finalized_at = CASE WHEN #{cancel_path} THEN #{runtime_now(now)} ELSE #{runtime_nullable_time(finalized_at)} END"
       assignments << "metadata = #{runtime_merge_metadata(metadata)}" unless metadata.nil? || metadata.empty?
       assignments << "scheduled_at = CASE WHEN NOT (#{cancel_path}) THEN #{runtime_time(scheduled_at)} ELSE scheduled_at END" if scheduled_at
 
@@ -556,6 +555,29 @@ module River::Driver
       raise StatementTimeoutError, "statement took longer than #{timeout} seconds: #{error.message}"
     end
 
+    # Whether an error may be the fault of the values being stored, so that trying
+    # again is pointless. Any other, such as about a lost connection, a missing
+    # table, or a row that's locked for too long, may pass.
+    def rejected?(error)
+      return false if runtime_connection_error?(error)
+
+      if runtime_postgres?
+        sqlstate = runtime_sqlstate(error)
+        return REJECTED_SQLSTATES.match?(sqlstate) if sqlstate
+      elsif (code = runtime_sqlite_code(error))
+        # SQLITE_ERROR is for anything else, including missing tables and columns.
+        # Both adapters put the error's class before its message.
+        return SQLITE_REJECTED_CODES.include?(code) || (code == 1 && !error.message.match?(/\A(?:SQLite3::\w+: )?no such /))
+      end
+
+      while error
+        return true if ENCODING_ERRORS.any? { |encoding_error| encoding_error === error }
+
+        error = error.cause
+      end
+      false
+    end
+
     private def notification_query(sql)
       runtime_query_rows(sql)
     end
@@ -588,7 +610,7 @@ module River::Driver
 
     private def runtime_claim_jobs(predicate, max, attempted_by, now)
       attempted_by_sql = if runtime_postgres?
-        "array_append(CASE WHEN cardinality(attempted_by) >= 100 THEN attempted_by[(cardinality(attempted_by) - 98):] ELSE attempted_by END, #{runtime_quote(attempted_by)})"
+        "array_append(CASE WHEN cardinality(river_job.attempted_by) >= 100 THEN river_job.attempted_by[(cardinality(river_job.attempted_by) - 98):] ELSE river_job.attempted_by END, #{runtime_quote(attempted_by)})"
       else
         # Preserve corrupt history so decoding can fail this attempt instead
         # of silently repairing it or aborting the entire claim batch. Trim
@@ -606,24 +628,47 @@ module River::Driver
         SQL
       end
 
-      lock_clause = runtime_postgres? ? "FOR UPDATE SKIP LOCKED" : ""
       # An administratively requeued job may already be at the counter limit.
       # Saturate instead of letting that row abort the entire claim batch.
-      runtime_query_jobs(<<~SQL, tolerate_decode_errors: true)
-        UPDATE river_job
-        SET attempt = CASE WHEN attempt < #{River::MAX_ATTEMPTS_LIMIT} THEN attempt + 1 ELSE attempt END,
-            attempted_at = #{runtime_now(now)},
-            attempted_by = #{attempted_by_sql},
-            state = 'running'
-        WHERE id IN (
-          SELECT id FROM river_job
-          WHERE #{predicate}
-          ORDER BY priority ASC, scheduled_at ASC, id ASC
-          LIMIT #{Integer(max)}
-          #{lock_clause}
-        )
-        RETURNING #{runtime_job_columns}
+      assignments = <<~SQL
+        attempt = CASE WHEN river_job.attempt < #{River::MAX_ATTEMPTS_LIMIT} THEN river_job.attempt + 1 ELSE river_job.attempt END,
+        attempted_at = #{runtime_now(now)},
+        attempted_by = #{attempted_by_sql},
+        state = 'running'
       SQL
+      candidates = <<~SQL
+        FROM river_job
+        WHERE #{predicate}
+        ORDER BY priority ASC, scheduled_at ASC, id ASC
+        LIMIT #{Integer(max)}
+      SQL
+      # A CTE that locks rows runs only once, so it can't claim more than the
+      # limit, as a subquery could.
+      sql = if runtime_postgres?
+        <<~SQL
+          WITH locked_jobs AS (
+            SELECT *
+            #{candidates}
+            FOR UPDATE SKIP LOCKED
+          )
+          UPDATE river_job
+          SET #{assignments}
+          FROM locked_jobs
+          WHERE river_job.id = locked_jobs.id
+          RETURNING river_job.*
+        SQL
+      else
+        <<~SQL
+          UPDATE river_job
+          SET #{assignments}
+          WHERE id IN (
+            SELECT id
+            #{candidates}
+          )
+          RETURNING #{runtime_job_columns}
+        SQL
+      end
+      runtime_query_jobs(sql, tolerate_decode_errors: true)
     end
 
     private def runtime_decode_postgres_job(row)
@@ -1134,6 +1179,14 @@ module River::Driver
       while error
         result = error.respond_to?(:result) && error.result
         return result.error_field(67) if result.respond_to?(:error_field) # PG::Result::PG_DIAG_SQLSTATE
+
+        error = error.cause
+      end
+    end
+
+    private def runtime_sqlite_code(error)
+      while error
+        return error.code & 0xFF if error.respond_to?(:code) && error.code.is_a?(Integer)
 
         error = error.cause
       end

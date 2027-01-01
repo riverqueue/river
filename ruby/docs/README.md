@@ -243,8 +243,9 @@ Sequel 5.20 or later is required so transaction callbacks respect savepoints.
 `job_complete_tx` accepts the running `River::Job` passed to the worker and returns
 an updated `River::JobRow`, leaving the original job unchanged. Set output and
 metadata before calling it so they're included in the transaction. A missing
-job raises `River::NotFoundError`; a pending cancellation raises
-`River::JobCancelError`, allowing the transaction to roll back.
+job raises `River::NotFoundError`. A job is completed even if its cancellation was
+requested meanwhile, and one that has already stopped running, such as because it
+was rescued, is returned as it is. Check the returned state if that matters.
 The supplied job must still belong to the current attempt; a stale worker cannot
 complete a replacement attempt.
 Metadata added afterward, including persisted logs, is saved separately when
@@ -370,7 +371,7 @@ config = River::Config.new(
 
 ### [Cancelling jobs](https://riverqueue.com/docs/cancelling-jobs)
 
-Cancel a job externally with `client.job_cancel(id)`. Available jobs finalize immediately; running workers are interrupted after the runtime observes the cancellation marker. A worker can cancel itself by raising the error returned from `River.job_cancel`.
+Cancel a job externally with `client.job_cancel(id)`. Available jobs finalize immediately; running workers are interrupted after the runtime observes the cancellation marker. A job whose worker returns before that is still completed. A worker can cancel itself by raising the error returned from `River.job_cancel`.
 
 ```ruby
 client.job_cancel job_id
