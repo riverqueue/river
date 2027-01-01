@@ -450,7 +450,7 @@ async fn erased_transactions_run_requests_in_the_callers_transaction() {
 #[tokio::test]
 async fn completion_retries_recover_from_a_transient_error() {
     let attempts = AtomicU64::new(0);
-    let result = with_completion_retries("test completion", || async {
+    let result = with_completion_retries("test completion", true, || async {
         if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
             Err(Error::from(sqlx::Error::PoolTimedOut))
         } else {
@@ -465,7 +465,7 @@ async fn completion_retries_recover_from_a_transient_error() {
 #[tokio::test]
 async fn completion_retries_stop_immediately_for_a_closed_pool() {
     let attempts = AtomicU64::new(0);
-    let result = with_completion_retries("test completion", || async {
+    let result = with_completion_retries("test completion", true, || async {
         attempts.fetch_add(1, Ordering::SeqCst);
         Err::<(), _>(Error::from(sqlx::Error::PoolClosed))
     })
@@ -652,6 +652,7 @@ async fn completer_abandons_its_backlog_when_a_batch_fails_during_shutdown() {
                 peer: None,
                 scheduled_at: None,
                 state: JobState::Completed,
+                timeouts: 0,
                 timing: CompletionTiming {
                     completion_started: now,
                     queue_wait_duration: Duration::ZERO,
@@ -666,7 +667,7 @@ async fn completer_abandons_its_backlog_when_a_batch_fails_during_shutdown() {
     // One batch's retry cycle sleeps about three seconds.
     tokio::time::timeout(
         Duration::from_secs(30),
-        run_completion_batcher(Arc::clone(&inner), receiver),
+        run_completion_batcher(Arc::clone(&inner), receiver, CancellationToken::new()),
     )
     .await
     .expect("the completer stops after the first failed batch")
