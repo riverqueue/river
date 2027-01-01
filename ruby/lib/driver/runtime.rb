@@ -75,6 +75,8 @@ module River::Driver
     # The cancellation predicate must be part of the completion update so it is
     # checked against the row we lock, including concurrent cancellations.
     # :cancelled asks the runtime to apply its normal cancellation/error hooks.
+    # When supplied, expected_job keeps the result from being stored for another
+    # attempt of the same job. That job is left alone, and nil is returned.
     def job_complete(id:, finalized_at:, expected_job: nil, metadata: nil, now: Time.now.utc)
       id = Integer(id)
       predicate = "id = #{id}"
@@ -117,15 +119,19 @@ module River::Driver
 
     # A finalization hook's deletion must honor the same cancellation marker as
     # completion. Return :cancelled so the runtime can record the cancellation.
-    def job_delete_if_running(id)
+    # When supplied, expected_job prevents deleting a job on another attempt.
+    def job_delete_if_running(id, expected_job: nil)
       id = Integer(id)
+      predicate = "id = #{id}"
+      predicate += " AND #{runtime_job_attempt_predicate(expected_job)}" if expected_job
+
       deleted = runtime_returning_ids(<<~SQL).any?
         DELETE FROM river_job
-        WHERE #{runtime_running_job_predicate(id, uncancelled: true)}
+        WHERE #{runtime_running_job_predicate(id, expected_job: expected_job, uncancelled: true)}
         RETURNING id
       SQL
       return true if deleted
-      return :cancelled if job_get_cancelled_ids([id]).include?(id)
+      return :cancelled if runtime_returning_ids("SELECT id FROM river_job WHERE #{predicate} AND (#{runtime_cancel_attempted})").any?
 
       false
     end
@@ -278,8 +284,10 @@ module River::Driver
       end
     end
 
+    # When supplied, expected_job keeps an outcome from being stored for another
+    # attempt of the same job. That job is left alone, and nil is returned.
     def job_set_state_if_running(id:, state:, now: Time.now.utc, attempt: nil,
-      error: nil, finalized_at: nil, metadata: nil, scheduled_at: nil)
+      error: nil, expected_job: nil, finalized_at: nil, metadata: nil, scheduled_at: nil)
       state = state.to_s
       # Cancellation wins over every attempt outcome, including exhausted
       # retries, direct completion, and transitions requested by extensions.
@@ -298,7 +306,7 @@ module River::Driver
       runtime_query_jobs(<<~SQL, tolerate_decode_errors: true).first
         UPDATE river_job
         SET #{assignments.join(",\n    ")}
-        WHERE #{runtime_running_job_predicate(id)}
+        WHERE #{runtime_running_job_predicate(id, expected_job: expected_job)}
         RETURNING #{runtime_job_columns}
       SQL
     end
@@ -322,7 +330,15 @@ module River::Driver
       values.each do |field, value|
         raise ArgumentError, "unknown update field: #{field}" unless River::JobUpdateParams.method_defined?(field)
 
-        assignments << "#{field} = #{runtime_update_value(field, value)}"
+        value = runtime_update_value(field, value)
+        if field == :attempted_at && value == "NULL"
+          # Clients compare a running job's claim time before storing its result,
+          # and use it to find jobs to rescue. Without it, the job would never
+          # leave the running state.
+          state = values.key?(:state) ? runtime_update_value(:state, values[:state]) : runtime_job_state_column
+          value = "CASE WHEN #{state} = 'running' THEN attempted_at END"
+        end
+        assignments << "#{field} = #{value}"
       end
 
       return job_get_by_id(id) if assignments.empty?

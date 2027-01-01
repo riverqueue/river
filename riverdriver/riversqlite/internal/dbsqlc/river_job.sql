@@ -742,13 +742,18 @@ RETURNING
 -- Metadata that isn't valid JSON is left in place, and columns are listed out
 -- to tolerate values that aren't valid JSON. See JobGetAvailable.
 -- The shared metadata_merge.sql template applies top-level replacements.
+--
+-- Like the Postgres version of JobSetStateIfRunningMany, the row of a job
+-- that's since been claimed again by a later attempt is returned as is.
 -- name: JobSetMetadataIfNotRunning :one
 UPDATE /* TEMPLATE: schema */river_job
-SET metadata = CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata)
+SET metadata = CASE WHEN state != 'running'
+                         AND (NOT cast(@expected_attempt_do_check AS boolean) OR attempt = @expected_attempt)
+                         AND (NOT cast(@expected_attempted_at_do_check AS boolean) OR attempted_at = cast(@expected_attempted_at AS text))
+                         AND (typeof(metadata) <> 'text' OR json_valid(metadata))
                     THEN /* TEMPLATE_BEGIN: metadata_merge_clause */ metadata /* TEMPLATE_END */
                     ELSE metadata END
 WHERE id = @id
-    AND state != 'running'
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,
@@ -788,6 +793,10 @@ RETURNING
 -- `cancel_attempted_at`, and is left in place instead of being merged into.
 -- Columns are listed out to tolerate values that aren't valid JSON. See
 -- JobGetAvailable.
+--
+-- `expected_attempt` and `expected_attempted_at` skip a job that's since been
+-- claimed again by a later attempt. See notes on the Postgres version of
+-- JobSetStateIfRunningMany.
 -- name: JobSetStateIfRunning :one
 UPDATE /* TEMPLATE: schema */river_job
 SET
@@ -817,6 +826,8 @@ SET
                         ELSE @state END
 WHERE id = @id
     AND state = 'running'
+    AND (NOT cast(@expected_attempt_do_check AS boolean) OR attempt = @expected_attempt)
+    AND (NOT cast(@expected_attempted_at_do_check AS boolean) OR attempted_at = cast(@expected_attempted_at AS text))
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,

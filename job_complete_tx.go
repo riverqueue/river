@@ -29,7 +29,9 @@ import (
 // precedence. the job remains completed and a resulting subscribe event has
 // kind EventKindJobCompleted. The error has no effect.
 //
-// Returns the updated, completed job.
+// Returns the updated, completed job. If the job is already on a later attempt,
+// like if this one was rescued after running for too long, the job isn't changed
+// and an error is returned so that the transaction can be rolled back.
 func JobCompleteTx[TDriver riverdriver.Driver[TTx], TTx any, TArgs JobArgs](ctx context.Context, tx TTx, job *Job[TArgs]) (*Job[TArgs], error) {
 	if job.State != rivertype.JobStateRunning {
 		return nil, errors.New("job must be running")
@@ -57,18 +59,27 @@ func JobCompleteTx[TDriver riverdriver.Driver[TTx], TTx any, TArgs JobArgs](ctx 
 		}
 	}
 
+	// The job's row may have been refreshed since it was claimed, like by a hook,
+	// so prefer the attempt that's known to be the one being worked.
+	attemptRow := job.JobRow
+	if claimed := jobexecutor.ClaimedFromWorkContext(ctx); claimed != nil && claimed.ID == job.ID {
+		attemptRow = claimed
+	}
+
 	execTx := driver.UnwrapExecutor(tx)
-	params := riverdriver.JobSetStateCompleted(job.ID, client.baseService.Time.Now(), nil)
+	params := riverdriver.JobSetStateCompleted(job.ID, client.baseService.Time.Now(), nil).ForAttemptOf(attemptRow)
 	rows, err := pilot.JobSetStateIfRunningMany(ctx, execTx, &riverdriver.JobSetStateIfRunningManyParams{
-		ID:              []int64{params.ID},
-		Attempt:         []*int{params.Attempt},
-		ErrData:         [][]byte{params.ErrData},
-		FinalizedAt:     []*time.Time{params.FinalizedAt},
-		MetadataDoMerge: []bool{hasMetadataUpdates},
-		MetadataUpdates: [][]byte{metadataUpdatesBytes},
-		ScheduledAt:     []*time.Time{params.ScheduledAt},
-		Schema:          client.config.Schema,
-		State:           []rivertype.JobState{params.State},
+		ID:                  []int64{params.ID},
+		Attempt:             []*int{params.Attempt},
+		ErrData:             [][]byte{params.ErrData},
+		ExpectedAttempt:     []*int{params.ExpectedAttempt},
+		ExpectedAttemptedAt: []*time.Time{params.ExpectedAttemptedAt},
+		FinalizedAt:         []*time.Time{params.FinalizedAt},
+		MetadataDoMerge:     []bool{hasMetadataUpdates},
+		MetadataUpdates:     [][]byte{metadataUpdatesBytes},
+		ScheduledAt:         []*time.Time{params.ScheduledAt},
+		Schema:              client.config.Schema,
+		State:               []rivertype.JobState{params.State},
 	})
 	if err != nil {
 		return nil, err
@@ -79,6 +90,12 @@ func JobCompleteTx[TDriver riverdriver.Driver[TTx], TTx any, TArgs JobArgs](ctx 
 		}
 
 		return nil, rivertype.ErrNotFound
+	}
+	// A job on the expected attempt can't still be running at this point. One that
+	// was never claimed isn't on another attempt either, and is returned as is like
+	// any other job that isn't running.
+	if rows[0].State == rivertype.JobStateRunning || (rows[0].Attempt > 0 || rows[0].AttemptedAt != nil) && params.IsSuperseded(rows[0]) {
+		return nil, errors.New("job attempt is no longer current")
 	}
 	updatedJob := &Job[TArgs]{JobRow: rows[0]}
 

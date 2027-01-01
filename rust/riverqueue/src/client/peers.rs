@@ -529,8 +529,7 @@ impl PeerLedger {
                 inner: Arc::clone(inner),
             },
             coordinator.cancellation_token().clone(),
-            row.id,
-            &row.metadata,
+            &row,
         );
         for (key, value) in shared_metadata {
             context.insert_metadata(key.clone(), value.clone());

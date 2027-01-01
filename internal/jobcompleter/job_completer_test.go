@@ -823,6 +823,179 @@ func TestBatchCompleter_JobStatsSnapshotsPerUpdate(t *testing.T) {
 	require.NotSame(t, firstUpdates[0].JobStats, secondUpdates[0].JobStats)
 }
 
+// Batches hold one result per job, so when two attempts of a job finish around
+// the same time, their results go to the database one after the other. If one
+// replaced the other, the current attempt's could be lost, and the job would be
+// stuck running.
+func TestBatchCompleter_TwoAttemptsOfSameJob(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	type testBundle struct {
+		current     *riverdriver.JobSetStateIfRunningParams
+		execMock    *partialExecutorMock
+		outdated    *riverdriver.JobSetStateIfRunningParams
+		subscribeCh <-chan []CompleterJobUpdated
+	}
+
+	setup := func(t *testing.T) (*BatchCompleter, *testBundle) {
+		t.Helper()
+
+		var (
+			execMock    = &partialExecutorMock{}
+			subscribeCh = make(chan []CompleterJobUpdated, 2)
+			completer   = NewBatchCompleter(riversharedtest.BaseServiceArchetype(t), "", execMock, &riverpilot.StandardPilot{}, subscribeCh)
+			now         = time.Now()
+		)
+		completer.disableSleep = true
+
+		// The attempts have the same number, like after a snooze, and the clock
+		// moved backwards between them, so nothing shows which one is current
+		// except the job's row in the database.
+		current := &rivertype.JobRow{ID: 1, Attempt: 1, AttemptedAt: &now, State: rivertype.JobStateRunning}
+		outdated := &rivertype.JobRow{ID: 1, Attempt: 1, AttemptedAt: new(now.Add(time.Hour))}
+
+		row := *current
+		execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+			require.Equal(t, []int64{1}, params.ID)
+			if params.ExpectedAttemptedAt[0].Equal(now) {
+				row.State = params.State[0]
+			}
+			return []*rivertype.JobRow{new(row)}, nil
+		}
+
+		return completer, &testBundle{
+			current:     riverdriver.JobSetStateCompleted(1, now, nil).ForAttemptOf(current),
+			execMock:    execMock,
+			outdated:    riverdriver.JobSetStateDiscarded(1, now, []byte("{}"), nil).ForAttemptOf(outdated),
+			subscribeCh: subscribeCh,
+		}
+	}
+
+	setState := func(t *testing.T, completer *BatchCompleter, params ...*riverdriver.JobSetStateIfRunningParams) {
+		t.Helper()
+
+		for _, params := range params {
+			require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, params))
+		}
+	}
+
+	requireCurrentCompleted := func(t *testing.T, bundle *testBundle) {
+		t.Helper()
+
+		updates := riversharedtest.WaitOrTimeout(t, bundle.subscribeCh)
+		require.Len(t, updates, 1)
+		require.Equal(t, riverdriver.JobSetStateReasonCompleted, updates[0].Reason)
+		require.Empty(t, bundle.subscribeCh)
+	}
+
+	t.Run("BothStored", func(t *testing.T) {
+		t.Parallel()
+
+		for _, currentFirst := range []bool{true, false} {
+			completer, bundle := setup(t)
+
+			if currentFirst {
+				setState(t, completer, bundle.current, bundle.outdated)
+			} else {
+				setState(t, completer, bundle.outdated, bundle.current)
+			}
+			require.Equal(t, 2, completer.backlogSizeLocked())
+
+			require.NoError(t, completer.handleBatch(ctx))
+			require.Equal(t, 1, completer.backlogSizeLocked())
+			require.NoError(t, completer.handleBatch(ctx))
+			require.Zero(t, completer.backlogSizeLocked())
+
+			requireCurrentCompleted(t, bundle)
+		}
+	})
+
+	t.Run("BothStoredAfterBatchFails", func(t *testing.T) {
+		t.Parallel()
+
+		completer, bundle := setup(t)
+
+		var (
+			expectedErr = errors.New("error from batch completion")
+			numCalls    int
+			succeed     = bundle.execMock.JobSetStateIfRunningManyFunc
+		)
+		bundle.execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+			numCalls++
+			if numCalls == 1 {
+				setState(t, completer, bundle.outdated)
+			}
+			if numCalls <= numRetries {
+				return nil, expectedErr
+			}
+			return succeed(ctx, params)
+		}
+
+		setState(t, completer, bundle.current)
+		require.ErrorIs(t, completer.handleBatch(ctx), expectedErr)
+		require.Equal(t, 2, completer.backlogSizeLocked())
+
+		require.NoError(t, completer.handleBatch(ctx))
+		require.NoError(t, completer.handleBatch(ctx))
+		requireCurrentCompleted(t, bundle)
+	})
+
+	// An outdated result that can never be stored, like one whose output isn't
+	// valid in the database, doesn't hold up the current one.
+	t.Run("CurrentStoredIfOutdatedAlwaysFails", func(t *testing.T) {
+		t.Parallel()
+
+		completer, bundle := setup(t)
+
+		var (
+			expectedErr = errors.New("error from batch completion")
+			succeed     = bundle.execMock.JobSetStateIfRunningManyFunc
+		)
+		bundle.execMock.JobSetStateIfRunningManyFunc = func(ctx context.Context, params *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
+			if params.State[0] == rivertype.JobStateDiscarded {
+				return nil, expectedErr
+			}
+			return succeed(ctx, params)
+		}
+
+		setState(t, completer, bundle.outdated, bundle.current)
+		require.ErrorIs(t, completer.handleBatch(ctx), expectedErr)
+		require.NoError(t, completer.handleBatch(ctx))
+		requireCurrentCompleted(t, bundle)
+		require.ErrorIs(t, completer.handleBatch(ctx), expectedErr)
+	})
+
+	t.Run("BothStoredOnStop", func(t *testing.T) {
+		t.Parallel()
+
+		completer, bundle := setup(t)
+
+		setState(t, completer, bundle.outdated, bundle.current)
+
+		// Start with a cancelled context so that the only batches are those from
+		// stopping.
+		startCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		require.NoError(t, completer.Start(startCtx))
+		completer.Stop()
+
+		updates := riversharedtest.WaitOrTimeout(t, bundle.subscribeCh)
+		require.Len(t, updates, 1)
+		require.Equal(t, riverdriver.JobSetStateReasonCompleted, updates[0].Reason)
+	})
+
+	t.Run("SameAttemptReplaced", func(t *testing.T) {
+		t.Parallel()
+
+		completer, bundle := setup(t)
+
+		setState(t, completer, bundle.current, bundle.outdated, bundle.outdated, bundle.current)
+		require.Equal(t, 2, completer.backlogSizeLocked())
+	})
+}
+
 func TestInlineCompleter(t *testing.T) {
 	t.Parallel()
 
@@ -1126,10 +1299,8 @@ func testCompleter[TCompleter JobCompleter](
 	})
 
 	// JobSetStateIfRunningMany returns rows it didn't update in their current
-	// state. A job moved to `pending` out of band while its completion is in
-	// flight, or a stale `running` version that Postgres returns when a
-	// concurrent transaction (like a rescue) changes the job's state first,
-	// must not produce a completion event or crash the completer.
+	// state. A job moved to `pending` or still `running` must not produce a
+	// completion event or crash the completer.
 	t.Run("NonFinalizedJobsSkipped", func(t *testing.T) {
 		t.Parallel()
 
@@ -1175,6 +1346,56 @@ func testCompleter[TCompleter JobCompleter](
 
 		requireState(t, bundle, job1.ID, rivertype.JobStateCompleted)
 		requireState(t, bundle, job2.ID, rivertype.JobStatePending)
+	})
+
+	t.Run("SupersededAttemptsSkipped", func(t *testing.T) {
+		t.Parallel()
+
+		completer, bundle := setup(t)
+
+		var (
+			job1 = testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{Attempt: new(1), Schema: bundle.schema, State: new(rivertype.JobStateRunning)})
+			job2 = testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{Attempt: new(1), Schema: bundle.schema, State: new(rivertype.JobStateRunning)})
+			job3 = testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{Attempt: new(1), Schema: bundle.schema, State: new(rivertype.JobStateRunning)})
+		)
+
+		// Job 2 is on another attempt, and job 3's other attempt also finished.
+		nextAttempt := func(job *rivertype.JobRow, state rivertype.JobState) *rivertype.JobRow {
+			updatedJob, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+				ID:                  job.ID,
+				AttemptDoUpdate:     true,
+				Attempt:             2,
+				AttemptedAtDoUpdate: true,
+				AttemptedAt:         new(time.Now().Add(time.Minute)),
+				FinalizedAtDoUpdate: state == rivertype.JobStateCompleted,
+				FinalizedAt:         new(time.Now()),
+				Schema:              bundle.schema,
+				StateDoUpdate:       true,
+				State:               state,
+			})
+			require.NoError(t, err)
+			return updatedJob
+		}
+		job2Later := nextAttempt(job2, rivertype.JobStateRunning)
+		job3Later := nextAttempt(job3, rivertype.JobStateCompleted)
+
+		for _, job := range []*rivertype.JobRow{job1, job2, job3} {
+			require.NoError(t, completer.JobSetStateIfRunning(ctx, &jobstats.JobStatistics{}, riverdriver.JobSetStateCompleted(job.ID, time.Now(), []byte(`{"foo":"bar"}`)).ForAttemptOf(job)))
+		}
+
+		completer.Stop()
+
+		// Stop closes the subscribe channel, so this collects every update.
+		var jobUpdates []CompleterJobUpdated
+		for updates := range bundle.subscribeCh {
+			jobUpdates = append(jobUpdates, updates...)
+		}
+		require.Len(t, jobUpdates, 1)
+		require.Equal(t, job1.ID, jobUpdates[0].Job.ID)
+
+		requireState(t, bundle, job1.ID, rivertype.JobStateCompleted)
+		require.Equal(t, job2Later, requireJob(t, bundle, job2.ID))
+		require.Equal(t, job3Later, requireJob(t, bundle, job3.ID))
 	})
 
 	t.Run("MultipleCycles", func(t *testing.T) {

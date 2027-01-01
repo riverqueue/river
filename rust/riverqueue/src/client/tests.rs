@@ -12,6 +12,8 @@ use super::completer::{persisted_completion_event_kind, with_completion_retries}
 use super::executor::scheduled_after;
 use super::notifier::dispatch_notification;
 use super::*;
+#[cfg(feature = "sqlite")]
+use crate::storage::AttemptIdentity;
 use crate::{AttemptError, JobCancelError, JobEventKind, JobRow, JobState, WorkError, WorkResult};
 #[cfg(feature = "sqlite")]
 use crate::{InsertOpts, InsertParams, WorkContext, WorkOutcome};
@@ -643,6 +645,7 @@ async fn completer_abandons_its_backlog_when_a_batch_fails_during_shutdown() {
                 cancellation,
                 error: None,
                 event_kind: JobEventKind::Completed,
+                expected_attempt: AttemptIdentity::default(),
                 finalized_at: Some(Timestamp::now()),
                 job_id,
                 metadata: Map::new(),

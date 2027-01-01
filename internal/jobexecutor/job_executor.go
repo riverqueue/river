@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -58,6 +59,19 @@ type ErrorHandlerResult struct {
 var errExecutorDefaultCancel = errors.New("context cancelled as executor finished")
 
 type contextKey string
+
+// ContextKeyClaimed is the context key for what identifies the attempt being
+// worked, as of when its job was claimed.
+const ContextKeyClaimed contextKey = "river_claimed"
+
+// ClaimedFromWorkContext returns what identifies the attempt being worked in the
+// context, or nil if there's none. Unlike the row given to a worker, it's never
+// changed, such as by a hook that refreshes the row. It's also in the context
+// given to error handlers.
+func ClaimedFromWorkContext(ctx context.Context) *rivertype.JobRow {
+	claimed, _ := ctx.Value(ContextKeyClaimed).(*rivertype.JobRow)
+	return claimed
+}
 
 // ContextKeyMetadataUpdates is the context key for the metadata updates map
 // stored in the context. It's exposed from this internal package solely so
@@ -142,9 +156,11 @@ type JobExecutor struct {
 	WorkUnit               workunit.WorkUnit
 
 	// Meant to be used from within the job executor only.
-	slotClosed atomic.Bool
-	start      time.Time
-	stats      *jobstats.JobStatistics // initialized by the executor, and handed off to completer
+	claimed     *rivertype.JobRow           // identifies the job's attempt; see copyClaimed
+	claimedByID map[int64]*rivertype.JobRow // like claimed, for all jobs in a multi-job result
+	slotClosed  atomic.Bool
+	start       time.Time
+	stats       *jobstats.JobStatistics // initialized by the executor, and handed off to completer
 }
 
 // TryCloseSlot marks this executor's producer slot as closed. A closed slot
@@ -164,6 +180,8 @@ func (e *JobExecutor) Execute(ctx context.Context) {
 	// Ensure that the context is cancelled no matter what, or it will leak:
 	defer e.CancelFunc(errExecutorDefaultCancel)
 
+	e.claimed = copyClaimed(e.JobRow)
+	e.claimedByID = nil
 	e.start = e.Time.Now()
 	e.stats = &jobstats.JobStatistics{
 		QueueWaitDuration: e.start.Sub(e.JobRow.ScheduledAt),
@@ -172,6 +190,50 @@ func (e *JobExecutor) Execute(ctx context.Context) {
 	res := e.execute(ctx)
 	e.reportResults(ctx, res)
 	e.ProducerCallbacks.JobDone(e.JobRow)
+}
+
+// copyClaimed copies what identifies the attempt that a job was claimed for, and
+// its number of attempts in case a worker clears its row.
+// Workers, middleware, hooks, error handlers, and retry policies can change the
+// rows they're given, for example by refreshing them from the database while a
+// later attempt is running, so none of them are given the copy.
+func copyClaimed(jobRow *rivertype.JobRow) *rivertype.JobRow {
+	claimed := &rivertype.JobRow{ID: jobRow.ID, Attempt: jobRow.Attempt, MaxAttempts: jobRow.MaxAttempts}
+	if jobRow.AttemptedAt != nil {
+		claimed.AttemptedAt = new(*jobRow.AttemptedAt)
+	}
+	return claimed
+}
+
+// claimedFor returns the copy made of a job by copyClaimed.
+func (e *JobExecutor) claimedFor(jobRow *rivertype.JobRow) *rivertype.JobRow {
+	if jobRow == e.JobRow || jobRow.ID == e.claimed.ID {
+		return e.claimed
+	}
+	if claimed, ok := e.claimedByID[jobRow.ID]; ok {
+		return claimed
+	}
+	return copyClaimed(jobRow)
+}
+
+// trackClaimedJobs copies what identifies the attempts of other jobs that were
+// worked along with the executor's own. They only become known when a multi-job
+// error is returned, so this must run before anything else is given the error.
+func (e *JobExecutor) trackClaimedJobs(err error) {
+	multiJobErrors, ok := err.(withJobsAndErrorsByID)
+	if !ok {
+		return
+	}
+
+	jobRows := multiJobErrors.Jobs()
+	if e.claimedByID == nil {
+		e.claimedByID = make(map[int64]*rivertype.JobRow, len(jobRows))
+	}
+	for _, jobRow := range jobRows {
+		if _, ok := e.claimedByID[jobRow.ID]; !ok {
+			e.claimedByID[jobRow.ID] = copyClaimed(jobRow)
+		}
+	}
 }
 
 func (e *JobExecutor) reportResults(ctx context.Context, res *jobExecutorResult) {
@@ -187,6 +249,8 @@ func (e *JobExecutor) reportResults(ctx context.Context, res *jobExecutorResult)
 }
 
 func (e *JobExecutor) reportMultiJobResults(ctx context.Context, res *jobExecutorResult, multiJobErrors withJobsAndErrorsByID) {
+	e.trackClaimedJobs(res.Err) // in case the error came from middleware
+
 	cancelCause := context.Cause(ctx)
 	remotelyCancelled := errors.Is(cancelCause, rivertype.ErrJobCancelledRemotely)
 	if remotelyCancelled {
@@ -197,12 +261,14 @@ func (e *JobExecutor) reportMultiJobResults(ctx context.Context, res *jobExecuto
 
 	errorsByID := multiJobErrors.ErrorsByID()
 	for _, jobRow := range multiJobErrors.Jobs() {
-		if remotelyCancelled && jobRow.ID == e.JobRow.ID {
+		claimed := e.claimedFor(jobRow) // a hook may have cleared the row's ID
+		if remotelyCancelled && claimed == e.claimed {
 			continue
 		}
 
 		jobSpecificRes := *res
-		jobSpecificRes.Err = errorsByID[jobRow.ID]
+		jobSpecificRes.Err = errorsByID[claimed.ID]
+		jobSpecificRes.MetadataUpdates = maps.Clone(res.MetadataUpdates) // a snooze adds its job's own count
 		e.reportResult(ctx, jobRow, &jobSpecificRes)
 	}
 }
@@ -215,6 +281,7 @@ func (e *JobExecutor) reportMultiJobResults(ctx context.Context, res *jobExecuto
 func (e *JobExecutor) execute(ctx context.Context) (res *jobExecutorResult) {
 	metadataUpdates := make(map[string]any)
 	ctx = context.WithValue(ctx, ContextKeyMetadataUpdates, metadataUpdates)
+	ctx = context.WithValue(ctx, ContextKeyClaimed, e.claimed)
 	jobArgsUnmarshaled := false
 
 	defer func() {
@@ -288,6 +355,7 @@ func (e *JobExecutor) execute(ctx context.Context) (res *jobExecutorResult) {
 		}
 
 		err := e.WorkUnit.Work(ctx)
+		e.trackClaimedJobs(err)
 
 		{
 			for _, hook := range append(
@@ -295,6 +363,7 @@ func (e *JobExecutor) execute(ctx context.Context) (res *jobExecutorResult) {
 				pluginLookupByJob.ByKind(pluginlookup.PluginKindHookWorkEnd)...,
 			) {
 				err = hook.(rivertype.HookWorkEnd).WorkEnd(ctx, e.JobRow, err) //nolint:forcetypeassert
+				e.trackClaimedJobs(err)
 			}
 		}
 
@@ -407,7 +476,11 @@ func (e *JobExecutor) invokeErrorHandler(ctx context.Context, jobRow *rivertype.
 }
 
 func (e *JobExecutor) reportResult(ctx context.Context, jobRow *rivertype.JobRow, res *jobExecutorResult) {
-	var snoozeErr *rivertype.JobSnoozeError
+	var (
+		claimed   = e.claimedFor(jobRow)
+		snoozeErr *rivertype.JobSnoozeError
+	)
+	ctx = context.WithValue(ctx, ContextKeyClaimed, claimed) // for error handlers
 
 	marshalMetadataUpdates := func(metadataUpdates map[string]any) ([]byte, error) {
 		if len(metadataUpdates) == 0 {
@@ -450,11 +523,11 @@ func (e *JobExecutor) reportResult(ctx context.Context, jobRow *rivertype.JobRow
 		// smaller than the scheduler's run interval.
 		var params *riverdriver.JobSetStateIfRunningParams
 		if nextAttemptScheduledAt.Sub(e.Time.Now()) <= e.SchedulerInterval {
-			params = riverdriver.JobSetStateSnoozedAvailable(jobRow.ID, nextAttemptScheduledAt, jobRow.Attempt-1, metadataUpdatesBytes)
+			params = riverdriver.JobSetStateSnoozedAvailable(claimed.ID, nextAttemptScheduledAt, claimed.Attempt-1, metadataUpdatesBytes)
 		} else {
-			params = riverdriver.JobSetStateSnoozed(jobRow.ID, nextAttemptScheduledAt, jobRow.Attempt-1, metadataUpdatesBytes)
+			params = riverdriver.JobSetStateSnoozed(claimed.ID, nextAttemptScheduledAt, claimed.Attempt-1, metadataUpdatesBytes)
 		}
-		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params); err != nil {
+		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params.ForAttemptOf(claimed)); err != nil {
 			e.Logger.ErrorContext(ctx, e.Name+": Error snoozing job",
 				slog.Int64("job_id", jobRow.ID),
 			)
@@ -469,11 +542,11 @@ func (e *JobExecutor) reportResult(ctx context.Context, jobRow *rivertype.JobRow
 	}
 
 	if res.Err != nil || res.PanicVal != nil {
-		e.reportError(ctx, jobRow, res, metadataUpdatesBytes)
+		e.reportError(ctx, jobRow, claimed, res, metadataUpdatesBytes)
 		return
 	}
 
-	if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateCompleted(jobRow.ID, e.Time.Now(), metadataUpdatesBytes)); err != nil {
+	if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateCompleted(claimed.ID, e.Time.Now(), metadataUpdatesBytes).ForAttemptOf(claimed)); err != nil {
 		e.Logger.ErrorContext(ctx, e.Name+": Error completing job",
 			slog.String("err", err.Error()),
 			slog.Int64("job_id", jobRow.ID),
@@ -482,10 +555,14 @@ func (e *JobExecutor) reportResult(ctx context.Context, jobRow *rivertype.JobRow
 	}
 }
 
-func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow, res *jobExecutorResult, metadataUpdates []byte) {
+func (e *JobExecutor) reportError(ctx context.Context, jobRow, claimed *rivertype.JobRow, res *jobExecutorResult, metadataUpdates []byte) {
 	var (
 		cancelJob bool
 		cancelErr *rivertype.JobCancelError
+
+		// Workers and error handlers can change the number of attempts, so it's
+		// read whenever it's needed.
+		maxAttempts = func() int { return cmp.Or(jobRow.MaxAttempts, claimed.MaxAttempts) }
 	)
 	softStopped := isSoftStopCancelError(ctx, res.Err)
 
@@ -502,7 +579,7 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 	case softStopped:
 		e.Logger.InfoContext(ctx, e.Name+": Job stopped due to client shutdown; retrying", logAttrs...)
 	case res.Err != nil:
-		if jobRow.Attempt >= jobRow.MaxAttempts {
+		if claimed.Attempt >= maxAttempts() {
 			e.Logger.InfoContext(ctx, e.Name+": Job errored", logAttrs...)
 		} else {
 			e.Logger.InfoContext(ctx, e.Name+": Job errored; retrying", logAttrs...)
@@ -519,8 +596,8 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 	now := e.Time.Now()
 
 	if softStopped {
-		params := riverdriver.JobSetStateInterrupted(jobRow.ID, now, max(jobRow.Attempt-1, 0), metadataUpdates)
-		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params); err != nil {
+		params := riverdriver.JobSetStateInterrupted(claimed.ID, now, max(claimed.Attempt-1, 0), metadataUpdates)
+		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params.ForAttemptOf(claimed)); err != nil {
 			e.Logger.ErrorContext(ctx, e.Name+": Failed to make soft-stopped job available", logAttrs...)
 		}
 		return
@@ -528,7 +605,7 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 
 	attemptErr := rivertype.AttemptError{
 		At:      e.start,
-		Attempt: jobRow.Attempt,
+		Attempt: claimed.Attempt,
 		Error:   res.ErrorStr(),
 		Trace:   res.PanicTrace,
 	}
@@ -540,14 +617,14 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 	}
 
 	if cancelJob {
-		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateCancelled(jobRow.ID, now, errData, metadataUpdates)); err != nil {
+		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateCancelled(claimed.ID, now, errData, metadataUpdates).ForAttemptOf(claimed)); err != nil {
 			e.Logger.ErrorContext(ctx, e.Name+": Failed to cancel job and report error", logAttrs...)
 		}
 		return
 	}
 
-	if jobRow.Attempt >= jobRow.MaxAttempts {
-		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateDiscarded(jobRow.ID, now, errData, metadataUpdates)); err != nil {
+	if claimed.Attempt >= maxAttempts() {
+		if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, riverdriver.JobSetStateDiscarded(claimed.ID, now, errData, metadataUpdates).ForAttemptOf(claimed)); err != nil {
 			e.Logger.ErrorContext(ctx, e.Name+": Failed to discard job and report error", logAttrs...)
 		}
 		return
@@ -578,11 +655,11 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow *rivertype.JobRow,
 	// `available` if their retry was smaller than the scheduler's run interval.
 	var params *riverdriver.JobSetStateIfRunningParams
 	if nextRetryScheduledAt.Sub(e.Time.Now()) <= e.SchedulerInterval {
-		params = riverdriver.JobSetStateErrorAvailable(jobRow.ID, nextRetryScheduledAt, errData, metadataUpdates)
+		params = riverdriver.JobSetStateErrorAvailable(claimed.ID, nextRetryScheduledAt, errData, metadataUpdates)
 	} else {
-		params = riverdriver.JobSetStateErrorRetryable(jobRow.ID, nextRetryScheduledAt, errData, metadataUpdates)
+		params = riverdriver.JobSetStateErrorRetryable(claimed.ID, nextRetryScheduledAt, errData, metadataUpdates)
 	}
-	if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params); err != nil {
+	if err := e.Completer.JobSetStateIfRunning(ctx, e.stats, params.ForAttemptOf(claimed)); err != nil {
 		e.Logger.ErrorContext(ctx, e.Name+": Failed to report error for job", logAttrs...)
 	}
 }

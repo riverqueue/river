@@ -85,9 +85,10 @@ impl<'a> Jobs<'a> {
     /// with [`tx`](JobCompleteRequest::tx) and awaited. The job becomes
     /// completed only when the transaction commits. If this completes a job
     /// that is still being worked, the worker's own result is discarded when
-    /// it finishes, because the job is no longer running. Workers can use
-    /// [`WorkContext::job_complete_tx`](crate::WorkContext::job_complete_tx), which also records metadata set on
-    /// the work context.
+    /// it finishes, because the job is no longer running. This applies to
+    /// whichever attempt of the job is running. Workers should use
+    /// [`WorkContext::job_complete_tx`](crate::WorkContext::job_complete_tx) instead, which only completes their
+    /// own attempt and also records metadata set on the work context.
     ///
     /// ```no_run
     /// # #[cfg(feature = "postgres")]
@@ -445,6 +446,8 @@ impl<'a> IntoFuture for JobCompleteTxRequest<'a> {
                 &self.client.inner,
                 connection,
                 self.id,
+                // Completing by ID applies to whichever attempt is running.
+                crate::storage::AttemptIdentity::default(),
                 &Map::new(),
             )
             .await

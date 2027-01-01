@@ -81,6 +81,11 @@ module River
   # A job being worked, with access to its persisted row and attempt-local
   # metadata changes.
   class Job
+    # Internal copy of the row as it was claimed. Workers, plugins, and retry
+    # policies can change the job's row, such as to refresh it, but this always
+    # identifies the attempt that's being worked.
+    attr_reader :__claimed_row
+
     # Internal runtime hint; persisted state determines whether completion committed.
     attr_accessor :__completion_attempted
 
@@ -94,6 +99,7 @@ module River
     attr_reader :row
 
     def initialize(client, row)
+      @__claimed_row = row.dup
       @client = client
       @__completion_attempted = false
       @__completion_snapshot = nil

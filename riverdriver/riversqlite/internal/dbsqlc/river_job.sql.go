@@ -1835,11 +1835,13 @@ func (q *Queries) JobScheduleSetDiscarded(ctx context.Context, db DBTX, arg *Job
 
 const jobSetMetadataIfNotRunning = `-- name: JobSetMetadataIfNotRunning :one
 UPDATE /* TEMPLATE: schema */river_job
-SET metadata = CASE WHEN typeof(metadata) <> 'text' OR json_valid(metadata)
+SET metadata = CASE WHEN state != 'running'
+                         AND (NOT cast(?1 AS boolean) OR attempt = ?2)
+                         AND (NOT cast(?3 AS boolean) OR attempted_at = cast(?4 AS text))
+                         AND (typeof(metadata) <> 'text' OR json_valid(metadata))
                     THEN /* TEMPLATE_BEGIN: metadata_merge_clause */ metadata /* TEMPLATE_END */
                     ELSE metadata END
-WHERE id = ?1
-    AND state != 'running'
+WHERE id = ?5
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,
@@ -1860,6 +1862,14 @@ RETURNING
     unique_key,
     unique_states
 `
+
+type JobSetMetadataIfNotRunningParams struct {
+	ExpectedAttemptDoCheck     bool
+	ExpectedAttempt            int64
+	ExpectedAttemptedAtDoCheck bool
+	ExpectedAttemptedAt        string
+	ID                         int64
+}
 
 type JobSetMetadataIfNotRunningRow struct {
 	ID           int64
@@ -1889,8 +1899,17 @@ type JobSetMetadataIfNotRunningRow struct {
 // Metadata that isn't valid JSON is left in place, and columns are listed out
 // to tolerate values that aren't valid JSON. See JobGetAvailable.
 // The shared metadata_merge.sql template applies top-level replacements.
-func (q *Queries) JobSetMetadataIfNotRunning(ctx context.Context, db DBTX, id int64) (*JobSetMetadataIfNotRunningRow, error) {
-	row := db.QueryRowContext(ctx, jobSetMetadataIfNotRunning, id)
+//
+// Like the Postgres version of JobSetStateIfRunningMany, the row of a job
+// that's since been claimed again by a later attempt is returned as is.
+func (q *Queries) JobSetMetadataIfNotRunning(ctx context.Context, db DBTX, arg *JobSetMetadataIfNotRunningParams) (*JobSetMetadataIfNotRunningRow, error) {
+	row := db.QueryRowContext(ctx, jobSetMetadataIfNotRunning,
+		arg.ExpectedAttemptDoCheck,
+		arg.ExpectedAttempt,
+		arg.ExpectedAttemptedAtDoCheck,
+		arg.ExpectedAttemptedAt,
+		arg.ID,
+	)
 	var i JobSetMetadataIfNotRunningRow
 	err := row.Scan(
 		&i.ID,
@@ -1944,6 +1963,8 @@ SET
                         ELSE ?1 END
 WHERE id = ?12
     AND state = 'running'
+    AND (NOT cast(?13 AS boolean) OR attempt = ?14)
+    AND (NOT cast(?15 AS boolean) OR attempted_at = cast(?16 AS text))
 RETURNING
     id,
     cast(CASE WHEN typeof(args) = 'text' AND NOT json_valid(args) THEN args ELSE json(args) END AS blob) AS args,
@@ -1966,18 +1987,22 @@ RETURNING
 `
 
 type JobSetStateIfRunningParams struct {
-	State               string
-	AttemptDoUpdate     bool
-	Attempt             int64
-	ErrorsDoUpdate      bool
-	Error               interface{}
-	Now                 *string
-	FinalizedAtDoUpdate bool
-	FinalizedAt         *string
-	MetadataDoMerge     bool
-	ScheduledAtDoUpdate bool
-	ScheduledAt         string
-	ID                  int64
+	State                      string
+	AttemptDoUpdate            bool
+	Attempt                    int64
+	ErrorsDoUpdate             bool
+	Error                      interface{}
+	Now                        *string
+	FinalizedAtDoUpdate        bool
+	FinalizedAt                *string
+	MetadataDoMerge            bool
+	ScheduledAtDoUpdate        bool
+	ScheduledAt                string
+	ID                         int64
+	ExpectedAttemptDoCheck     bool
+	ExpectedAttempt            int64
+	ExpectedAttemptedAtDoCheck bool
+	ExpectedAttemptedAt        string
 }
 
 type JobSetStateIfRunningRow struct {
@@ -2020,6 +2045,10 @@ type JobSetStateIfRunningRow struct {
 // `cancel_attempted_at`, and is left in place instead of being merged into.
 // Columns are listed out to tolerate values that aren't valid JSON. See
 // JobGetAvailable.
+//
+// `expected_attempt` and `expected_attempted_at` skip a job that's since been
+// claimed again by a later attempt. See notes on the Postgres version of
+// JobSetStateIfRunningMany.
 func (q *Queries) JobSetStateIfRunning(ctx context.Context, db DBTX, arg *JobSetStateIfRunningParams) (*JobSetStateIfRunningRow, error) {
 	row := db.QueryRowContext(ctx, jobSetStateIfRunning,
 		arg.State,
@@ -2034,6 +2063,10 @@ func (q *Queries) JobSetStateIfRunning(ctx context.Context, db DBTX, arg *JobSet
 		arg.ScheduledAtDoUpdate,
 		arg.ScheduledAt,
 		arg.ID,
+		arg.ExpectedAttemptDoCheck,
+		arg.ExpectedAttempt,
+		arg.ExpectedAttemptedAtDoCheck,
+		arg.ExpectedAttemptedAt,
 	)
 	var i JobSetStateIfRunningRow
 	err := row.Scan(

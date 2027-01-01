@@ -232,12 +232,7 @@ pub async fn claim_job_for_test(
             .await?;
     let row = session.storage(inner).job_claim(id).await?;
     session.commit().await?;
-    let context = crate::WorkContext::for_job(
-        client.clone(),
-        CancellationToken::new(),
-        row.id,
-        &row.metadata,
-    );
+    let context = crate::WorkContext::for_job(client.clone(), CancellationToken::new(), &row);
     Ok((row, context))
 }
 
@@ -691,9 +686,11 @@ pub struct JobSetStateParams<'a> {
     /// Selected database backend configuration.
     pub database: DatabaseConfig,
     /// The ID of every job in the batch, including jobs deleted while their
-    /// workers ran, which have no row in `jobs`. Per-attempt resources, such
-    /// as running counts, are released by [`PilotProducer::job_finished`]
-    /// instead, which doesn't wait for persistence.
+    /// workers ran, which have no row in `jobs`. A job that's on a later
+    /// attempt than the one that ended is left out of both. Per-attempt
+    /// resources, such as running counts, are released by
+    /// [`PilotProducer::job_finished`] instead, which doesn't wait for
+    /// persistence.
     pub job_ids: &'a [i64],
     /// Every job in the batch that still exists, as returned by the update,
     /// including jobs that were no longer running and so kept their state.
@@ -1488,7 +1485,8 @@ impl<'a> PeerAttempts<'a> {
     /// Completes peers through River's ordinary completion pipeline: the
     /// error handler, the coordinator's recorded metadata, retry selection,
     /// the extension's set-state step, events, and fenced persistence.
-    /// Returns once every outcome persisted.
+    /// Returns once every outcome persisted, or was dropped because its job is
+    /// on another attempt or no longer exists.
     ///
     /// Outcomes are accepted all or none: each job must be a peer of this
     /// attempt at the attempt it was claimed at, appear once, and have no

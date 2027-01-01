@@ -6,6 +6,7 @@ require_relative "recorded_output_shared_examples"
 require_relative "runtime_draining_shared_examples"
 require_relative "runtime_finishing_shared_examples"
 require_relative "support/json_args"
+require_relative "superseded_attempt_shared_examples"
 require_relative "transactional_completion_shared_examples"
 
 RSpec.shared_examples "Postgres state update races" do
@@ -337,6 +338,7 @@ RSpec.shared_examples "client driver end to end" do
   it_behaves_like "cancellation while draining"
   it_behaves_like "externally claimed job finalization"
   it_behaves_like "recorded output size limit"
+  it_behaves_like "superseded attempt results"
   it_behaves_like "transactional job completion"
   it "keeps an omitted cursor-only step recoverable" do
     received = []

@@ -18,12 +18,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     BoxError, Client, Error, Job, JobArgs, JobMetadata, JobRow, JobUpdateParams, WorkError,
-    database::DatabaseTransactionExecutor,
+    database::DatabaseTransactionExecutor, storage::AttemptIdentity,
 };
 
 /// Context available while a job is running.
 #[derive(Clone)]
 pub struct WorkContext {
+    attempt: AttemptIdentity,
     cancellation: CancellationToken,
     client: Option<Client>,
     job_id: Option<i64>,
@@ -38,6 +39,7 @@ impl WorkContext {
     #[must_use]
     pub(crate) fn new(cancellation: CancellationToken) -> Self {
         Self {
+            attempt: AttemptIdentity::default(),
             cancellation,
             client: None,
             job_id: None,
@@ -73,17 +75,19 @@ impl WorkContext {
     /// alongside business writes the job performed.
     ///
     /// Metadata recorded on this context, including output, is merged into
-    /// the job. The job becomes completed only when the transaction commits,
-    /// and River then leaves the completed row unchanged when the worker
-    /// returns. [`Jobs::complete`](crate::Jobs::complete) completes a running
+    /// the job. The job becomes completed only when the transaction commits.
+    /// When the worker returns, River leaves the rest of the row alone, but
+    /// merges all metadata recorded on this context again, unless another
+    /// attempt has started. [`Jobs::complete`](crate::Jobs::complete) completes a running
     /// job by ID outside a worker.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Runtime`] when this context doesn't belong to a
     /// running worker, [`Error::JobNotRunning`] when the job is no longer
-    /// running, [`Error::DatabaseMismatch`] for a transaction from another
-    /// backend, [`Error::Extension`] when an extension's completion hook
+    /// running, [`Error::JobAttemptNotCurrent`] when it's running another
+    /// attempt than this context's, [`Error::DatabaseMismatch`] for a
+    /// transaction from another backend, [`Error::Extension`] when an extension's completion hook
     /// fails, and [`Error::Database`] when the database operation fails.
     ///
     /// # Cancel safety
@@ -97,7 +101,12 @@ impl WorkContext {
     {
         let (client, job_id) = self.current_job()?;
         client
-            .job_complete_tx_with_metadata(connection, job_id, self.metadata_updates())
+            .job_complete_tx_with_metadata(
+                connection,
+                job_id,
+                self.attempt,
+                self.metadata_updates(),
+            )
             .await
     }
 
@@ -493,17 +502,13 @@ impl WorkContext {
         self.lock_metadata().clone()
     }
 
-    pub(crate) fn for_job(
-        client: Client,
-        cancellation: CancellationToken,
-        job_id: i64,
-        metadata: &JobMetadata,
-    ) -> Self {
-        let state = ResumableState::from_metadata(metadata);
+    pub(crate) fn for_job(client: Client, cancellation: CancellationToken, row: &JobRow) -> Self {
+        let state = ResumableState::from_metadata(&row.metadata);
         Self {
+            attempt: AttemptIdentity::of(row),
             cancellation,
             client: Some(client),
-            job_id: Some(job_id),
+            job_id: Some(row.id),
             metadata_updates: Arc::new(Mutex::new(Map::new())),
             peers: None,
             resumable: Arc::new(Mutex::new(state)),

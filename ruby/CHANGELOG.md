@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a job's earlier attempt changing the job when it finished after a later attempt had started. [PR #1666](https://github.com/riverqueue/river/pull/1666).
+
+  This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The earlier attempt's result was stored as long as the job was running, so it could complete, fail, cancel, snooze, or delete the job while the later attempt was still working. If it completed the job, the later attempt's own result, including an error, was lost. A result is now only stored while the job is still on the same attempt, and otherwise it's dropped and no event is sent. `Client#job_complete_tx` already did this, except when the worker had replaced its job's row with a newer one. No migration or configuration change is needed.
+
+  `Client#job_update(id, attempted_at: nil)` now leaves the claim time of a running job in place. Clearing it would keep the job's result from being stored, and the job from being rescued.
+
+  If you maintain your own driver and it overrides `job_delete_if_running` or `job_set_state_if_running`, both must now accept an optional `expected_job:` keyword.
 - Fixed `by_args: true` raising `ArgumentError` for arguments that don't encode to a JSON object, such as an array or string. They're now hashed whole, matching River for Go. Unique keys for object arguments are unchanged. [PR #1664](https://github.com/riverqueue/river/pull/1664).
 - Fixed a duplicate unique job blocking the job scheduler, so that scheduled and retryable jobs stopped running. [PR #1654](https://github.com/riverqueue/river/pull/1654).
 

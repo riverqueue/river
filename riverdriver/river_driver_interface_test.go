@@ -210,6 +210,88 @@ func TestJobSetStateErrorRetryable(t *testing.T) {
 	})
 }
 
+func TestJobSetStateIfRunningParams_ForAttemptOf(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+
+	t.Run("SetsAttemptAndTime", func(t *testing.T) {
+		t.Parallel()
+
+		params := JobSetStateCompleted(1, now, nil).ForAttemptOf(&rivertype.JobRow{Attempt: 2, AttemptedAt: &now})
+		require.Equal(t, new(2), params.ExpectedAttempt)
+		require.Equal(t, &now, params.ExpectedAttemptedAt)
+	})
+
+	t.Run("UnsetPropertiesNotCompared", func(t *testing.T) {
+		t.Parallel()
+
+		params := JobSetStateCompleted(1, now, nil).
+			ForAttemptOf(&rivertype.JobRow{Attempt: 2, AttemptedAt: &now}).
+			ForAttemptOf(&rivertype.JobRow{})
+		require.Nil(t, params.ExpectedAttempt)
+		require.Nil(t, params.ExpectedAttemptedAt)
+		require.False(t, params.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: &now}))
+	})
+}
+
+func TestJobSetStateIfRunningParams_IsForSameAttemptAs(t *testing.T) {
+	t.Parallel()
+
+	var (
+		now     = time.Now()
+		later   = now.Add(time.Second)
+		forFunc = func(attempt int, attemptedAt *time.Time) *JobSetStateIfRunningParams {
+			return JobSetStateCompleted(1, now, nil).ForAttemptOf(&rivertype.JobRow{Attempt: attempt, AttemptedAt: attemptedAt})
+		}
+	)
+
+	require.True(t, forFunc(1, &now).IsForSameAttemptAs(forFunc(1, new(now.UTC()))))
+	require.False(t, forFunc(1, &now).IsForSameAttemptAs(forFunc(1, &later)))
+	require.False(t, forFunc(1, &now).IsForSameAttemptAs(forFunc(2, &now)))
+
+	require.True(t, forFunc(0, nil).IsForSameAttemptAs(forFunc(0, nil)))
+	require.False(t, forFunc(0, nil).IsForSameAttemptAs(forFunc(1, &now)))
+	require.False(t, forFunc(1, &now).IsForSameAttemptAs(forFunc(0, nil)))
+	require.False(t, forFunc(1, nil).IsForSameAttemptAs(forFunc(1, &now)))
+}
+
+func TestJobSetStateIfRunningParams_IsSuperseded(t *testing.T) {
+	t.Parallel()
+
+	var (
+		now = time.Date(2025, 1, 2, 3, 4, 5, 123_456_789, time.UTC)
+		job = &rivertype.JobRow{Attempt: 2, AttemptedAt: &now}
+	)
+
+	completed := JobSetStateCompleted(1, now, nil).ForAttemptOf(job)
+	require.False(t, completed.IsSuperseded(job))
+	require.True(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: new(now.Add(10 * time.Microsecond))}))
+	require.True(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2}))
+	require.True(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: new(now.Add(time.Second))}))
+	require.True(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 3, AttemptedAt: &now}))
+
+	// Databases store times less precisely than Go does.
+	require.False(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: new(now.Truncate(time.Microsecond))}))
+	require.False(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: new(now.Round(time.Microsecond))}))
+	require.False(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: new(now.Round(time.Millisecond))}))
+
+	// Times from a database are compared exactly. In Postgres, two attempts can
+	// be less than a millisecond apart.
+	{
+		stored := now.Truncate(time.Microsecond)
+		completed := JobSetStateCompleted(1, now, nil).ForAttemptOf(&rivertype.JobRow{Attempt: 2, AttemptedAt: &stored})
+		require.False(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: &stored}))
+		require.True(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: new(stored.Add(time.Microsecond))}))
+		require.True(t, completed.IsSuperseded(&rivertype.JobRow{Attempt: 2, AttemptedAt: new(stored.Round(time.Millisecond))}))
+	}
+
+	// A snooze gives its attempt back, which doesn't mean it was superseded.
+	snoozed := JobSetStateSnoozed(1, now, 1, nil).ForAttemptOf(job)
+	require.False(t, snoozed.IsSuperseded(&rivertype.JobRow{Attempt: 1, AttemptedAt: &now}))
+	require.True(t, snoozed.IsSuperseded(&rivertype.JobRow{Attempt: 1, AttemptedAt: new(now.Add(time.Second))}))
+}
+
 func TestJobSetStateInterrupted(t *testing.T) {
 	t.Parallel()
 

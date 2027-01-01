@@ -757,7 +757,7 @@ async fn completion_leaves_rows_moved_out_of_running_and_keeps_working() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn completion_does_not_rewrite_a_newer_attempt_number() {
+async fn completion_leaves_a_newer_attempt_running() {
     let schema = TestSchema::new("attempt").await;
     let gate = Gate::default();
     let client = gated_client(&schema, "postgres-resilience-attempt", &gate);
@@ -774,12 +774,10 @@ async fn completion_does_not_rewrite_a_newer_attempt_number() {
         ))
         .await;
     gate.release();
-    wait_until(Duration::from_secs(10), "stale completion", || async {
-        schema.job_state(job.job.row.id).await == "completed"
-    })
-    .await;
+    // Stopping waits for the attempt to end and its result to be handled.
     run.stop().await.unwrap();
 
+    assert_eq!(schema.job_state(job.job.row.id).await, "running");
     assert_eq!(schema.job_attempt(job.job.row.id).await, 5);
 
     schema.drop().await;

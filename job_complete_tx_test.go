@@ -115,6 +115,122 @@ func TestJobCompleteTx(t *testing.T) {
 		require.ErrorContains(t, err, "unsupported type: chan int")
 	})
 
+	t.Run("ErrorIfAttemptSuperseded", func(t *testing.T) {
+		t.Parallel()
+
+		for _, state := range []rivertype.JobState{rivertype.JobStateCompleted, rivertype.JobStateRunning} {
+			t.Run(string(state), func(t *testing.T) {
+				t.Parallel()
+
+				ctx, bundle := setup(ctx, t)
+				ctx = context.WithValue(ctx, jobexecutor.ContextKeyMetadataUpdates, map[string]any{"foo": "bar"})
+
+				job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+					Attempt: new(1),
+					State:   new(rivertype.JobStateRunning),
+				})
+				attempt2, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+					ID:                  job.ID,
+					AttemptDoUpdate:     true,
+					Attempt:             2,
+					FinalizedAtDoUpdate: state == rivertype.JobStateCompleted,
+					FinalizedAt:         new(time.Now()),
+					StateDoUpdate:       true,
+					State:               state,
+				})
+				require.NoError(t, err)
+
+				_, err = JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: job})
+				require.EqualError(t, err, "job attempt is no longer current")
+
+				updatedJob, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID})
+				require.NoError(t, err)
+				require.Equal(t, attempt2, updatedJob)
+			})
+		}
+	})
+
+	// Something other than the worker, like a hook, can refresh the job's row while
+	// a later attempt is running.
+	t.Run("ErrorIfAttemptSupersededAndRowRefreshed", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, bundle := setup(ctx, t)
+
+		attempt2 := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			Attempt:     new(2),
+			AttemptedAt: new(time.Now()),
+			State:       new(rivertype.JobStateRunning),
+		})
+		ctx = context.WithValue(ctx, jobexecutor.ContextKeyClaimed, &rivertype.JobRow{
+			ID:          attempt2.ID,
+			Attempt:     1,
+			AttemptedAt: new(attempt2.AttemptedAt.Add(-time.Hour)),
+		})
+
+		_, err := JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: attempt2})
+		require.EqualError(t, err, "job attempt is no longer current")
+
+		// Doesn't apply to other jobs.
+		job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{State: new(rivertype.JobStateRunning)})
+		completedJob, err := JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: job})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateCompleted, completedJob.State)
+	})
+
+	t.Run("ErrorIfAttemptSupersededWithoutTime", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, bundle := setup(ctx, t)
+
+		attempt2 := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			Attempt:     new(2),
+			FinalizedAt: new(time.Now()),
+			State:       new(rivertype.JobStateCompleted),
+		})
+		attempt2, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{ID: attempt2.ID, AttemptedAtDoUpdate: true})
+		require.NoError(t, err)
+		require.Nil(t, attempt2.AttemptedAt)
+
+		_, err = JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: &rivertype.JobRow{
+			ID:          attempt2.ID,
+			Attempt:     1,
+			AttemptedAt: new(time.Now()),
+			State:       rivertype.JobStateRunning,
+		}})
+		require.EqualError(t, err, "job attempt is no longer current")
+	})
+
+	// Two attempts can have the same number and be claimed almost at once.
+	t.Run("ErrorIfAttemptSupersededWithSameNumber", func(t *testing.T) {
+		t.Parallel()
+
+		for _, state := range []rivertype.JobState{rivertype.JobStateCompleted, rivertype.JobStateRunning} {
+			t.Run(string(state), func(t *testing.T) {
+				t.Parallel()
+
+				ctx, bundle := setup(ctx, t)
+
+				opts := &testfactory.JobOpts{
+					Attempt:     new(1),
+					AttemptedAt: new(time.Date(2025, 1, 2, 3, 4, 5, 123_456_000, time.UTC)),
+					State:       &state,
+				}
+				if state == rivertype.JobStateCompleted {
+					opts.FinalizedAt = new(time.Now())
+				}
+				attempt2 := testfactory.Job(ctx, t, bundle.exec, opts)
+
+				attempt1 := *attempt2
+				attempt1.AttemptedAt = new(attempt2.AttemptedAt.Add(-10 * time.Microsecond))
+				attempt1.State = rivertype.JobStateRunning
+
+				_, err := JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: &attempt1})
+				require.EqualError(t, err, "job attempt is no longer current")
+			})
+		}
+	})
+
 	t.Run("ErrorIfNotRunning", func(t *testing.T) {
 		t.Parallel()
 
@@ -143,6 +259,43 @@ func TestJobCompleteTx(t *testing.T) {
 		job.State = rivertype.JobStateRunning
 		_, err = JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: job})
 		require.ErrorIs(t, err, rivertype.ErrNotFound)
+	})
+
+	// Tests may build a job by hand and set only what they need.
+	t.Run("HandBuiltJob", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, bundle := setup(ctx, t)
+
+		job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			Attempt: new(1),
+			State:   new(rivertype.JobStateRunning),
+		})
+
+		completedJob, err := JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: &rivertype.JobRow{
+			ID:    job.ID,
+			State: rivertype.JobStateRunning,
+		}})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateCompleted, completedJob.State)
+	})
+
+	// Same as above, but the inserted job was never made running.
+	t.Run("HandBuiltJobNeverClaimed", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, bundle := setup(ctx, t)
+
+		job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{})
+
+		updatedJob, err := JobCompleteTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: &rivertype.JobRow{
+			ID:          job.ID,
+			Attempt:     1,
+			AttemptedAt: new(time.Now()),
+			State:       rivertype.JobStateRunning,
+		}})
+		require.NoError(t, err)
+		require.Equal(t, rivertype.JobStateAvailable, updatedJob.State)
 	})
 
 	t.Run("PanicsIfCalledInTestWorkerWithoutInsertingJob", func(t *testing.T) {

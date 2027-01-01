@@ -1063,6 +1063,9 @@ RSpec.shared_examples "driver job state machine" do
     )
     expect(updated.attempted_by).to be_an_instance_of(Array)
     expect(updated.metadata).to be_an_instance_of(Hash)
+    expect(driver.job_update(job.id, River::JobUpdateParams.new(attempted_at: nil, state: "running"))).to have_attributes(attempted_at: updated.attempted_at, state: "running")
+    expect(driver.job_update(job.id, River::JobUpdateParams.new(attempted_at: nil))).to have_attributes(attempted_at: updated.attempted_at, state: "running")
+    driver.job_update(job.id, River::JobUpdateParams.new(state: "available"))
     expect(driver.job_update(job.id, River::JobUpdateParams.new(attempted_at: nil))).to have_attributes(attempted_at: nil, attempted_by: ["one", "two"])
     expect(driver.job_update(job.id, River::JobUpdateParams.new)).to have_attributes(id: job.id)
     expect(driver.job_update(-1, River::JobUpdateParams.new(attempt: 1))).to be_nil

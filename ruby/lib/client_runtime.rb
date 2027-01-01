@@ -52,10 +52,11 @@ module River
     def finish_claimed(row, error = nil)
       timing = JobTiming.new(row.attempted_at || Time.now.utc, monotonic_now, row.scheduled_at)
       job = Job.new(@client, row)
+      row = job.__claimed_row
       case error
       when nil
         now = Time.now.utc
-        completed = @driver.job_complete(id: row.id, finalized_at: now, now: now)
+        completed = @driver.job_complete(id: row.id, expected_job: row, finalized_at: now, now: now)
         case completed
         when :cancelled
           finish_failed(row, job, JobCancelError.new, timing, cancelled: true)
@@ -312,6 +313,7 @@ module River
     private def execute(row)
       timing = JobTiming.new(Time.now.utc, monotonic_now, row.scheduled_at)
       job = Job.new(@client, row)
+      row = job.__claimed_row
       worker = nil #: untyped
       begin
         begin
@@ -327,21 +329,21 @@ module River
           finish_work(row.id)
         end
 
-        return [:completed, nil] if finish_transactional_completion(job, timing)
+        return [:completed, nil] if finish_transactional_completion(row, job, timing)
 
         finalize_hooks = @config.plugins.any? { |plugin| plugin.respond_to?(:job_finalize) }
         if finalize_hooks
           raise JobCancelError if @driver.job_get_cancelled_ids([row.id]).include?(row.id)
 
           if invoke_plugins(:job_finalize, job, JOB_STATE_COMPLETED).include?(:delete)
-            raise JobCancelError if @driver.job_delete_if_running(row.id) == :cancelled
+            raise JobCancelError if @driver.job_delete_if_running(row.id, expected_job: row) == :cancelled
 
             return [:deleted, nil]
           end
         end
 
         completed_at = Time.now.utc
-        completed = @driver.job_complete(id: row.id, finalized_at: completed_at, metadata: job.metadata_updates, now: completed_at)
+        completed = @driver.job_complete(id: row.id, expected_job: row, finalized_at: completed_at, metadata: job.metadata_updates, now: completed_at)
         case completed
         when :cancelled then raise JobCancelError
         else publish(EVENT_JOB_COMPLETED, completed, timing) if completed
@@ -349,7 +351,7 @@ module River
 
         [:completed, nil]
       rescue => error
-        return [:completed, nil] if finish_transactional_completion(job, timing)
+        return [:completed, nil] if finish_transactional_completion(row, job, timing)
 
         job.__capture_resumable_metadata!
         outcome = case error
@@ -382,7 +384,7 @@ module River
         error: error.message,
         trace: Array(error.backtrace).join("\n")
       )
-      final = cancelled || row.attempt >= row.max_attempts || !retry_allowed?(worker, job, error)
+      final = cancelled || row.attempt >= job.row.max_attempts || !retry_allowed?(worker, job, error)
       state = if cancelled
         JOB_STATE_CANCELLED
       elsif final
@@ -390,12 +392,13 @@ module River
       else
         JOB_STATE_RETRYABLE
       end
-      scheduled_at = final ? nil : next_retry(row, error, now, worker: worker)
+      scheduled_at = final ? nil : next_retry(job.row, error, now, worker: worker)
       state = JOB_STATE_AVAILABLE if scheduled_at && scheduled_at <= now + 5
 
       updated = @driver.job_set_state_if_running(
         id: row.id,
         error: attempt_error,
+        expected_job: row,
         finalized_at: final ? now : nil,
         metadata: job.metadata_updates,
         now: now,
@@ -416,6 +419,7 @@ module River
       interrupted = @driver.job_set_state_if_running(
         id: row.id,
         attempt: [row.attempt - 1, 0].max,
+        expected_job: row,
         metadata: job.metadata_updates,
         scheduled_at: Time.now.utc,
         state: JOB_STATE_AVAILABLE
@@ -432,6 +436,7 @@ module River
       updated = @driver.job_set_state_if_running(
         id: row.id,
         attempt: [row.attempt - 1, 0].max,
+        expected_job: row,
         metadata: metadata,
         scheduled_at: scheduled_at,
         state: state
@@ -440,10 +445,10 @@ module River
       (updated&.state == JOB_STATE_CANCELLED) ? :cancelled : :snoozed
     end
 
-    private def finish_transactional_completion(job, timing)
+    private def finish_transactional_completion(row, job, timing)
       return false unless job.__completion_attempted
 
-      completed = @driver.job_get_by_id(job.row.id)
+      completed = @driver.job_get_by_id(row.id)
       unless completed
         snapshot = job.__completion_snapshot
         return false unless snapshot
@@ -455,7 +460,7 @@ module River
       # A retry can replace a committed attempt before its worker or middleware
       # returns. Only a still-running original attempt may have rolled back and
       # need normal finalization; never finalize or publish a replacement.
-      return true unless completed.attempt == job.row.attempt && completed.attempted_at == job.row.attempted_at
+      return true unless completed.attempt == row.attempt && completed.attempted_at == row.attempted_at
       return false if completed.state == JOB_STATE_RUNNING
       return true unless completed.state == JOB_STATE_COMPLETED
 
@@ -463,7 +468,7 @@ module River
       # worker commits. Save it without changing the committed state or timestamp.
       # Guard the write too: a retry can happen after the read above.
       metadata = job.metadata_updates
-      completed = @driver.job_metadata_merge(job.row.id, metadata, completed) || completed unless metadata.empty?
+      completed = @driver.job_metadata_merge(row.id, metadata, completed) || completed unless metadata.empty?
 
       publish(EVENT_JOB_COMPLETED, completed, timing)
       true

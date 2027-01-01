@@ -62,7 +62,8 @@ module River
   end
 
   # Fields to change with Client#job_update. Omitted fields are left unchanged;
-  # explicitly passing nil clears nullable fields.
+  # explicitly passing nil clears nullable fields, except that a running job
+  # keeps its attempted_at.
   class JobUpdateParams
     UNSET = Object.new.freeze
 

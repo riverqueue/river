@@ -728,6 +728,28 @@ RETURNING
 --
 -- To avoid requiring pgx users to register the OID of the `river_job_state[]`
 -- type, we cast the array to `text[]` and then to `river_job_state`.
+--
+-- `expected_attempt` and `expected_attempted_at` identify the attempt a result
+-- belongs to. The row of a job that's since been claimed again is returned as
+-- is, without even its metadata updated. The attempt number alone isn't enough
+-- because snoozed and interrupted attempts are given back, so a later attempt
+-- can have the same number.
+--
+-- `errors` and `metadata_updates` are only cast to `jsonb` where they're stored.
+-- The cast fails for values that Postgres can't store, like a NUL character, and
+-- a result that won't be stored shouldn't fail the rest of its batch.
+--
+-- Jobs that weren't updated are found with `NOT IN` on `job_input` instead of
+-- `NOT EXISTS` so that the planner looks them up in a hash table that's built
+-- once. `NOT EXISTS` becomes a join, and as `updated` is estimated to have a
+-- single row in a generic plan, it'd be a nested loop that compares every job in
+-- a batch with every other. `id` is never null, so the two are equivalent.
+--
+-- Their rows are locked to read the latest version of each. If `updated` waited
+-- for another transaction that changed a job, such as by claiming it again, the
+-- statement's snapshot still has the row from before that, which would look like
+-- the job was still on the expected attempt. `not_updated` is materialized
+-- because Postgres can't look at `updated` again while it rechecks a locked row.
 ;
 
 -- name: JobSetStateIfRunningMany :many
@@ -737,11 +759,15 @@ WITH job_input AS (
         unnest(@attempt_do_update::boolean[])      AS attempt_do_update,
         unnest(@attempt::int[])                    AS attempt,
         unnest(@errors_do_update::boolean[])       AS errors_do_update,
-        unnest(@errors::text[])::jsonb             AS errors,
+        unnest(@errors::text[])                    AS errors,
+        unnest(@expected_attempt_do_check::boolean[])      AS expected_attempt_do_check,
+        unnest(@expected_attempt::int[])                   AS expected_attempt,
+        unnest(@expected_attempted_at_do_check::boolean[]) AS expected_attempted_at_do_check,
+        unnest(@expected_attempted_at::timestamptz[])      AS expected_attempted_at,
         unnest(@finalized_at_do_update::boolean[]) AS finalized_at_do_update,
         unnest(@finalized_at::timestamptz[])       AS finalized_at,
         unnest(@metadata_do_merge::boolean[])      AS metadata_do_merge,
-        unnest(@metadata_updates::text[])::jsonb   AS metadata_updates,
+        unnest(@metadata_updates::text[])          AS metadata_updates,
         unnest(@scheduled_at_do_update::boolean[]) AS scheduled_at_do_update,
         unnest(@scheduled_at::timestamptz[])       AS scheduled_at,
         unnest(@state::text[])::/* TEMPLATE: schema */river_job_state AS state
@@ -759,7 +785,7 @@ updated AS (
         errors = CASE
             WHEN river_job.state = 'running'
                  AND job_input.errors_do_update
-            THEN array_append(river_job.errors, job_input.errors)
+            THEN array_append(river_job.errors, job_input.errors::jsonb)
             ELSE river_job.errors
         END,
         finalized_at = CASE
@@ -773,7 +799,7 @@ updated AS (
         END,
         metadata = CASE
             WHEN job_input.metadata_do_merge
-            THEN river_job.metadata || job_input.metadata_updates
+            THEN river_job.metadata || job_input.metadata_updates::jsonb
             ELSE river_job.metadata
         END,
         scheduled_at = CASE
@@ -794,16 +820,22 @@ updated AS (
     FROM job_input
     WHERE river_job.id = job_input.id
       AND (river_job.state = 'running' OR job_input.metadata_do_merge)
+      AND (NOT job_input.expected_attempt_do_check OR river_job.attempt = job_input.expected_attempt)
+      AND (NOT job_input.expected_attempted_at_do_check OR river_job.attempted_at = job_input.expected_attempted_at)
     RETURNING river_job.*
+),
+not_updated AS MATERIALIZED (
+    SELECT id
+    FROM job_input
+    WHERE id NOT IN (SELECT id FROM updated)
 )
-SELECT river_job.*
-FROM /* TEMPLATE: schema */river_job
-JOIN job_input ON river_job.id = job_input.id
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM updated
-    WHERE updated.id = river_job.id
-)
+SELECT *
+FROM (
+    SELECT river_job.*
+    FROM /* TEMPLATE: schema */river_job
+    JOIN not_updated ON river_job.id = not_updated.id
+    FOR NO KEY UPDATE OF river_job
+) AS unchanged_job
 UNION ALL
 SELECT *
 FROM updated

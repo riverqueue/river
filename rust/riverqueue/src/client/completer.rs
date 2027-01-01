@@ -18,8 +18,6 @@ use serde_json::{Map, Value};
 use sqlx::AssertSqlSafe;
 #[cfg(feature = "postgres")]
 use sqlx::postgres::PgRow;
-#[cfg(feature = "postgres")]
-use sqlx::types::Json;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -34,6 +32,7 @@ use crate::client::{ClientInner, RuntimeNotification, peers, tolerant_row};
 #[cfg(feature = "postgres")]
 use crate::client::{decode_job_row, job_projection};
 use crate::database::{DatabaseKind, DatabasePool};
+use crate::storage::AttemptIdentity;
 use crate::{AttemptError, Error, Event, JobEventKind, JobRow, JobState, JobStatistics};
 
 /// Most updates written by one statement, matching River Go.
@@ -64,6 +63,9 @@ pub(super) struct CompletionUpdate {
     pub(super) cancellation: CancellationToken,
     pub(super) error: Option<AttemptError>,
     pub(super) event_kind: JobEventKind,
+    /// Attempt this result belongs to. The result is dropped if the job is on
+    /// another attempt by the time it's written.
+    pub(super) expected_attempt: AttemptIdentity,
     pub(super) finalized_at: Option<Timestamp>,
     pub(super) job_id: i64,
     pub(super) metadata: Map<String, Value>,
@@ -72,6 +74,19 @@ pub(super) struct CompletionUpdate {
     pub(super) timing: CompletionTiming,
     /// Set for a peer attempt's outcome, whose ownership ends as it persists.
     pub(super) peer: Option<Arc<peers::PeerCompletion>>,
+}
+
+impl CompletionUpdate {
+    /// Whether a row returned by the completion shows that the job moved on to
+    /// another attempt, in which case none of this update was applied.
+    fn is_superseded(&self, row: &JobRow) -> bool {
+        // A snooze or interrupt changes the attempt number itself.
+        let applied = AttemptIdentity {
+            attempt: self.attempt.or(self.expected_attempt.attempt),
+            ..self.expected_attempt
+        };
+        !self.expected_attempt.matches(row) && !applied.matches(row)
+    }
 }
 
 /// Maps a persisted row to the event it reports.
@@ -121,9 +136,11 @@ pub(super) async fn run_completion_batcher(
 type BatchOutcome = (Vec<CompletionUpdate>, Result<Vec<JobRow>, Error>);
 
 pub(super) struct CompletionBatcher {
-    /// Updates accepted while a batch containing the same job is in flight.
-    /// They replace the in-flight update's successor once it finishes.
-    deferred: HashMap<i64, CompletionUpdate>,
+    /// Updates for jobs that already have one in `ready` or in flight. Each is
+    /// written once the one before it finishes.
+    deferred: HashMap<i64, VecDeque<CompletionUpdate>>,
+    /// How many updates `deferred` holds for all jobs.
+    deferred_len: usize,
     /// Whether ready updates may be written without waiting for a full batch.
     flush_due: bool,
     in_flight: HashSet<i64>,
@@ -156,6 +173,7 @@ impl CompletionBatcher {
         };
         Self {
             deferred: HashMap::new(),
+            deferred_len: 0,
             flush_due: false,
             in_flight: HashSet::new(),
             inner,
@@ -169,7 +187,7 @@ impl CompletionBatcher {
     }
 
     fn backlog(&self) -> usize {
-        self.ready.len() + self.deferred.len()
+        self.ready.len() + self.deferred_len
     }
 
     /// Drops an update that will never be written, releasing its attempt.
@@ -177,23 +195,38 @@ impl CompletionBatcher {
         remove_running_attempt(&self.inner.running, update.job_id, &update.cancellation);
     }
 
+    /// Adds an update to the ready set, or defers it if the job already has one
+    /// there or in flight.
+    ///
+    /// Two attempts of a job can finish around the same time, like when one
+    /// keeps running after it's rescued. Only the database knows which is
+    /// current, and a batch holds one update per job, so they're written one
+    /// after the other. An update for the same attempt as another that isn't in
+    /// flight replaces it.
     fn enqueue(&mut self, update: CompletionUpdate) {
-        if self.in_flight.contains(&update.job_id) {
-            if let Some(superseded) = self.deferred.insert(update.job_id, update) {
-                self.discard(&superseded);
-            }
-            return;
-        }
-        self.enqueue_ready(update);
-    }
-
-    /// Adds an update to the ready set. A newer update for the same job (from a
-    /// later attempt after a rescue) supersedes an older unwritten one.
-    fn enqueue_ready(&mut self, update: CompletionUpdate) {
         let job_id = update.job_id;
-        match self.ready.insert(job_id, update) {
-            Some(superseded) => self.discard(&superseded),
-            None => self.ready_order.push_back(job_id),
+        if !self.in_flight.contains(&job_id) {
+            let Some(pending) = self.ready.get_mut(&job_id) else {
+                self.ready_order.push_back(job_id);
+                self.ready.insert(job_id, update);
+                return;
+            };
+            if pending.expected_attempt == update.expected_attempt {
+                let replaced = std::mem::replace(pending, update);
+                self.discard(&replaced);
+                return;
+            }
+        }
+        let deferred = self.deferred.entry(job_id).or_default();
+        if let Some(pending) = deferred
+            .iter_mut()
+            .find(|pending| pending.expected_attempt == update.expected_attempt)
+        {
+            let replaced = std::mem::replace(pending, update);
+            self.discard(&replaced);
+        } else {
+            deferred.push_back(update);
+            self.deferred_len += 1;
         }
     }
 
@@ -243,22 +276,29 @@ impl CompletionBatcher {
                     "requeued River completion batch after repeated errors"
                 );
                 for update in batch {
-                    self.in_flight.remove(&update.job_id);
-                    match self.deferred.remove(&update.job_id) {
-                        Some(newer) => {
-                            self.discard(&update);
-                            self.enqueue_ready(newer);
-                        }
-                        None => self.enqueue_ready(update),
+                    let replaced = self.deferred.get(&update.job_id).is_some_and(|deferred| {
+                        deferred
+                            .iter()
+                            .any(|other| other.expected_attempt == update.expected_attempt)
+                    });
+                    let job_id = update.job_id;
+                    if replaced {
+                        self.discard(&update);
+                    } else {
+                        // Updates for other attempts go first, because this one
+                        // might never succeed.
+                        self.deferred.entry(job_id).or_default().push_back(update);
+                        self.deferred_len += 1;
                     }
+                    self.release(job_id);
                 }
                 self.flush_due = true;
             }
         }
     }
 
-    /// Discards every update not yet written: ready ones, and any still
-    /// queued in `receiver`, whose senders are all gone once shutdown
+    /// Discards every update not yet written: ready and deferred ones, and any
+    /// still queued in `receiver`, whose senders are all gone once shutdown
     /// abandons the backlog. Returns whether `receiver` is exhausted.
     fn abandon_backlog(&mut self, receiver: &mut mpsc::Receiver<CompletionUpdate>) -> bool {
         let mut abandoned = 0_usize;
@@ -267,6 +307,11 @@ impl CompletionBatcher {
                 self.discard(&update);
                 abandoned += 1;
             }
+        }
+        self.deferred_len = 0;
+        for update in std::mem::take(&mut self.deferred).into_values().flatten() {
+            self.discard(&update);
+            abandoned += 1;
         }
         let exhausted = loop {
             match receiver.try_recv() {
@@ -290,9 +335,16 @@ impl CompletionBatcher {
     /// Marks a job's batch finished and promotes a deferred successor.
     fn release(&mut self, job_id: i64) {
         self.in_flight.remove(&job_id);
-        if let Some(deferred) = self.deferred.remove(&job_id) {
-            self.enqueue_ready(deferred);
+        let Some(mut deferred) = self.deferred.remove(&job_id) else {
+            return;
+        };
+        if let Some(update) = deferred.pop_front() {
+            self.deferred_len -= 1;
+            self.enqueue(update);
             self.flush_due = true;
+        }
+        if !deferred.is_empty() {
+            self.deferred.insert(job_id, deferred);
         }
     }
 
@@ -542,13 +594,16 @@ async fn notify_interrupted_jobs(inner: &ClientInner, batch: &[CompletionUpdate]
 }
 
 /// Applies a batch of state transitions, returning the resulting row for every
-/// job that still exists.
+/// job that still exists and is on the attempt that its update belongs to.
 ///
 /// This is River Go's `JobSetStateIfRunningMany`: a job that is still running
 /// takes the requested state (or `cancelled` when a cancellation was attempted
 /// and the job would otherwise run again). A job that is no longer running
 /// keeps its state, but still receives non-empty metadata updates, and its
 /// current row is returned so its event reflects the state that won.
+///
+/// A job on another attempt than the update's, because it was rescued or
+/// retried and claimed again, isn't changed.
 #[allow(
     clippy::too_many_lines,
     reason = "keeps Postgres batch and transactionally equivalent SQLite completion together"
@@ -569,6 +624,7 @@ pub(super) async fn persist_completion_batch(
                     &crate::database::sqlite::CompleteJob {
                         attempt: update.attempt,
                         error: update.error.as_ref(),
+                        expected_attempt: update.expected_attempt,
                         finalized_at: update.finalized_at,
                         id: update.job_id,
                         metadata_updates: (!update.metadata.is_empty()).then_some(&update.metadata),
@@ -584,6 +640,7 @@ pub(super) async fn persist_completion_batch(
                     None => crate::database::sqlite::merge_metadata_if_not_running(
                         &mut transaction,
                         update.job_id,
+                        update.expected_attempt,
                         &update.metadata,
                     )
                     .await
@@ -591,6 +648,7 @@ pub(super) async fn persist_completion_batch(
                 };
                 rows.extend(row.and_then(tolerant_row));
             }
+            let job_ids = drop_superseded(batch, &mut rows);
             let interrupted_queues = rows
                 .iter()
                 .filter(|row| row.state == JobState::Available)
@@ -613,11 +671,11 @@ pub(super) async fn persist_completion_batch(
                 .await
                 .map_err(sqlite_backend_error)?;
             }
-            if inner.pilot.intercepts_job_set_state() {
+            if inner.pilot.intercepts_job_set_state() && !job_ids.is_empty() {
                 after_jobs_set_state(
                     inner,
                     PilotDatabaseConnection::Sqlite(&mut transaction),
-                    &batch.iter().map(|update| update.job_id).collect::<Vec<_>>(),
+                    &job_ids,
                     &rows,
                 )
                 .await?;
@@ -637,11 +695,40 @@ pub(super) async fn persist_completion_batch(
                 .collect::<Vec<_>>();
             let errors = batch
                 .iter()
-                .map(|update| update.error.as_ref().map(Json))
+                .map(|update| update.error.as_ref().map(serde_json::to_string).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            let errors_do_update = batch
+                .iter()
+                .map(|update| update.error.is_some())
+                .collect::<Vec<_>>();
+            let expected_attempts = batch
+                .iter()
+                .map(|update| update.expected_attempt.attempt)
+                .collect::<Vec<_>>();
+            let expected_attempt_do_check = batch
+                .iter()
+                .map(|update| update.expected_attempt.attempt.is_some())
+                .collect::<Vec<_>>();
+            let expected_attempted_at = batch
+                .iter()
+                .map(|update| {
+                    update
+                        .expected_attempt
+                        .attempted_at
+                        .map(jiff_sqlx::Timestamp::from)
+                })
+                .collect::<Vec<_>>();
+            let expected_attempted_at_do_check = batch
+                .iter()
+                .map(|update| update.expected_attempt.attempted_at.is_some())
                 .collect::<Vec<_>>();
             let finalized_at = batch
                 .iter()
                 .map(|update| update.finalized_at.map(jiff_sqlx::Timestamp::from))
+                .collect::<Vec<_>>();
+            let finalized_at_do_update = batch
+                .iter()
+                .map(|update| update.finalized_at.is_some())
                 .collect::<Vec<_>>();
             let ids = batch.iter().map(|update| update.job_id).collect::<Vec<_>>();
             let metadata_do_merge = batch
@@ -650,11 +737,19 @@ pub(super) async fn persist_completion_batch(
                 .collect::<Vec<_>>();
             let metadata = batch
                 .iter()
-                .map(|update| Json(&update.metadata))
-                .collect::<Vec<_>>();
+                .map(|update| {
+                    (!update.metadata.is_empty())
+                        .then(|| serde_json::to_string(&update.metadata))
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let scheduled_at = batch
                 .iter()
                 .map(|update| update.scheduled_at.map(jiff_sqlx::Timestamp::from))
+                .collect::<Vec<_>>();
+            let scheduled_at_do_update = batch
+                .iter()
+                .map(|update| update.scheduled_at.is_some())
                 .collect::<Vec<_>>();
             let states = batch
                 .iter()
@@ -662,74 +757,189 @@ pub(super) async fn persist_completion_batch(
                 .collect::<Vec<_>>();
             let table = inner.schema.qualify("river_job");
             let state_type = inner.schema.qualify("river_job_state");
-            let should_cancel = "(job_input.state IN ('available', 'retryable', 'scheduled') \
-                                 AND job.metadata ? 'cancel_attempted_at')";
+            // This is River Go's `JobSetStateIfRunningMany`, except for the columns
+            // it returns, which are those that Rust's row decoder expects.
+            //
+            // `errors` and `metadata_updates` are only cast to `jsonb` where they're
+            // stored. The cast fails for values that Postgres can't store, like a
+            // NUL character, and a result that won't be stored shouldn't fail the
+            // rest of its batch.
+            //
+            // Jobs that weren't updated are found with `NOT IN` on `job_input` so
+            // that Postgres looks them up in a hash table that's built once.
+            // `NOT EXISTS` becomes a join, and a generic plan underestimates
+            // `updated` so much that it'd be a nested loop comparing every job in
+            // a batch with every other.
+            //
+            // Their rows are locked to read the latest version of each. If
+            // `updated` waited for another transaction that changed a job, such as
+            // by claiming it again, the statement's snapshot still has the row from
+            // before that, which would look like the job was still on the expected
+            // attempt. `not_updated` is materialized because Postgres can't look at
+            // `updated` again while it rechecks a locked row.
+            let should_cancel = "(job_input.state IN ('available','retryable','scheduled') \
+                                 AND river_job.metadata ? 'cancel_attempted_at')";
             let sql = format!(
-                "WITH job_input AS (\
-                    SELECT * FROM unnest(\
-                        $1::bigint[], $2::boolean[], $3::smallint[], $4::jsonb[], \
-                        $5::timestamptz[], $6::boolean[], $7::jsonb[], $8::timestamptz[], $9::text[]\
-                    ) AS job_input(\
-                        id, attempt_do_update, attempt, errors, finalized_at, \
-                        metadata_do_merge, metadata_updates, scheduled_at, state)\
-                 ), updated AS (\
-                    UPDATE {table} AS job SET \
-                        attempt = CASE WHEN job.state = 'running' AND NOT {should_cancel} \
-                            AND job_input.attempt_do_update \
-                            THEN job_input.attempt ELSE job.attempt END, \
-                        errors = CASE WHEN job.state = 'running' AND job_input.errors IS NOT NULL \
-                            THEN array_append(coalesce(job.errors, '{{}}'), job_input.errors) \
-                            ELSE job.errors END, \
-                        finalized_at = CASE WHEN job.state = 'running' AND {should_cancel} THEN now() \
-                            WHEN job.state = 'running' AND job_input.finalized_at IS NOT NULL \
-                            THEN job_input.finalized_at ELSE job.finalized_at END, \
-                        metadata = CASE WHEN job_input.metadata_do_merge \
-                            THEN job.metadata || job_input.metadata_updates ELSE job.metadata END, \
-                        scheduled_at = CASE WHEN job.state = 'running' AND NOT {should_cancel} \
-                            AND job_input.scheduled_at IS NOT NULL \
-                            THEN job_input.scheduled_at ELSE job.scheduled_at END, \
-                        state = CASE WHEN job.state = 'running' AND {should_cancel} \
-                            THEN 'cancelled'::{state_type} \
-                            WHEN job.state = 'running' THEN job_input.state::{state_type} \
-                            ELSE job.state END \
-                    FROM job_input \
-                    WHERE job.id = job_input.id \
-                        AND (job.state = 'running' OR job_input.metadata_do_merge) \
-                    RETURNING job.*\
-                 ) \
-                 SELECT {projection}, false AS unique_skipped_as_duplicate \
-                 FROM {table} AS job JOIN job_input ON job.id = job_input.id \
-                 WHERE NOT EXISTS (SELECT 1 FROM updated WHERE updated.id = job.id) \
-                 UNION ALL \
-                 SELECT {projection}, false AS unique_skipped_as_duplicate FROM updated AS job",
-                projection = job_projection("job"),
+                r"
+                WITH job_input AS (
+                    SELECT
+                        unnest($1::bigint[])       AS id,
+                        unnest($2::boolean[])      AS attempt_do_update,
+                        unnest($3::int[])          AS attempt,
+                        unnest($4::boolean[])      AS errors_do_update,
+                        unnest($5::text[])         AS errors,
+                        unnest($6::boolean[])      AS expected_attempt_do_check,
+                        unnest($7::int[])          AS expected_attempt,
+                        unnest($8::boolean[])      AS expected_attempted_at_do_check,
+                        unnest($9::timestamptz[])  AS expected_attempted_at,
+                        unnest($10::boolean[])     AS finalized_at_do_update,
+                        unnest($11::timestamptz[]) AS finalized_at,
+                        unnest($12::boolean[])     AS metadata_do_merge,
+                        unnest($13::text[])        AS metadata_updates,
+                        unnest($14::boolean[])     AS scheduled_at_do_update,
+                        unnest($15::timestamptz[]) AS scheduled_at,
+                        unnest($16::text[])::{state_type} AS state
+                ),
+                updated AS (
+                    UPDATE {table}
+                    SET
+                        attempt = CASE
+                            WHEN river_job.state = 'running'
+                                 AND NOT {should_cancel}
+                                 AND job_input.attempt_do_update
+                            THEN job_input.attempt
+                            ELSE river_job.attempt
+                        END,
+                        errors = CASE
+                            WHEN river_job.state = 'running'
+                                 AND job_input.errors_do_update
+                            THEN array_append(river_job.errors, job_input.errors::jsonb)
+                            ELSE river_job.errors
+                        END,
+                        finalized_at = CASE
+                            WHEN river_job.state = 'running'
+                                 AND {should_cancel}
+                            THEN coalesce($17::timestamptz, now())
+                            WHEN river_job.state = 'running'
+                                 AND job_input.finalized_at_do_update
+                            THEN job_input.finalized_at
+                            ELSE river_job.finalized_at
+                        END,
+                        metadata = CASE
+                            WHEN job_input.metadata_do_merge
+                            THEN river_job.metadata || job_input.metadata_updates::jsonb
+                            ELSE river_job.metadata
+                        END,
+                        scheduled_at = CASE
+                            WHEN river_job.state = 'running'
+                                 AND NOT {should_cancel}
+                                 AND job_input.scheduled_at_do_update
+                            THEN job_input.scheduled_at
+                            ELSE river_job.scheduled_at
+                        END,
+                        state = CASE
+                            WHEN river_job.state = 'running'
+                                 AND {should_cancel}
+                            THEN 'cancelled'::{state_type}
+                            WHEN river_job.state = 'running'
+                            THEN job_input.state
+                            ELSE river_job.state
+                        END
+                    FROM job_input
+                    WHERE river_job.id = job_input.id
+                      AND (river_job.state = 'running' OR job_input.metadata_do_merge)
+                      AND (NOT job_input.expected_attempt_do_check OR river_job.attempt = job_input.expected_attempt)
+                      AND (NOT job_input.expected_attempted_at_do_check OR river_job.attempted_at = job_input.expected_attempted_at)
+                    RETURNING river_job.*
+                ),
+                not_updated AS MATERIALIZED (
+                    SELECT id
+                    FROM job_input
+                    WHERE id NOT IN (SELECT id FROM updated)
+                )
+                SELECT {unchanged_columns}, false AS unique_skipped_as_duplicate
+                FROM (
+                    SELECT river_job.*
+                    FROM {table}
+                    JOIN not_updated ON river_job.id = not_updated.id
+                    FOR NO KEY UPDATE OF river_job
+                ) AS unchanged_job
+                UNION ALL
+                SELECT {updated_columns}, false AS unique_skipped_as_duplicate
+                FROM updated
+                ORDER BY id
+                ",
+                unchanged_columns = job_projection("unchanged_job"),
+                updated_columns = job_projection("updated"),
             );
             let query = sqlx::query(AssertSqlSafe(sql))
                 .bind(ids)
                 .bind(attempt_do_update)
                 .bind(attempts)
+                .bind(errors_do_update)
                 .bind(errors)
+                .bind(expected_attempt_do_check)
+                .bind(expected_attempts)
+                .bind(expected_attempted_at_do_check)
+                .bind(expected_attempted_at)
+                .bind(finalized_at_do_update)
                 .bind(finalized_at)
                 .bind(metadata_do_merge)
                 .bind(metadata)
+                .bind(scheduled_at_do_update)
                 .bind(scheduled_at)
-                .bind(states);
+                .bind(states)
+                // Like River Go outside of tests, leaves the time of a
+                // cancellation to the database's clock.
+                .bind(None::<jiff_sqlx::Timestamp>);
             if inner.pilot.intercepts_job_set_state() {
                 let mut transaction = crate::database::begin_postgres(pool).await?;
-                let rows = decode_completion_rows(&query.fetch_all(&mut *transaction).await?);
-                after_jobs_set_state(
-                    inner,
-                    PilotDatabaseConnection::Postgres(&mut transaction),
-                    &batch.iter().map(|update| update.job_id).collect::<Vec<_>>(),
-                    &rows,
-                )
-                .await?;
+                let mut rows = decode_completion_rows(&query.fetch_all(&mut *transaction).await?);
+                let job_ids = drop_superseded(batch, &mut rows);
+                if !job_ids.is_empty() {
+                    after_jobs_set_state(
+                        inner,
+                        PilotDatabaseConnection::Postgres(&mut transaction),
+                        &job_ids,
+                        &rows,
+                    )
+                    .await?;
+                }
                 transaction.commit().await?;
                 return Ok(rows);
             }
-            Ok(decode_completion_rows(&query.fetch_all(pool).await?))
+            let mut rows = decode_completion_rows(&query.fetch_all(pool).await?);
+            drop_superseded(batch, &mut rows);
+            Ok(rows)
         }
     }
+}
+
+/// Removes the rows of jobs that moved on to another attempt, which their
+/// updates weren't applied to, so that extensions and events don't take them
+/// for results. Returns the IDs of the other jobs in the batch.
+fn drop_superseded(batch: &[CompletionUpdate], rows: &mut Vec<JobRow>) -> Vec<i64> {
+    let mut updates = batch
+        .iter()
+        .map(|update| (update.job_id, update))
+        .collect::<HashMap<_, _>>();
+    rows.retain(|row| {
+        let superseded = updates
+            .get(&row.id)
+            .filter(|update| update.is_superseded(row))
+            .copied();
+        if let Some(update) = superseded {
+            debug!(
+                attempt = update.expected_attempt.attempt,
+                current_attempt = row.attempt,
+                job_id = row.id,
+                "job result ignored because the job is on another attempt"
+            );
+            updates.remove(&row.id);
+        }
+        superseded.is_none()
+    });
+    updates.into_keys().collect()
 }
 
 /// Decodes rows returned by a completion. Like River Go's
@@ -800,8 +1010,155 @@ pub(super) fn finish_batched_completion(
     } else {
         debug!(
             job_id = update.job_id,
-            "job result ignored because the job no longer exists"
+            "job result ignored because the job no longer exists or is on another attempt"
         );
     }
     remove_running_attempt(&inner.running, update.job_id, &update.cancellation);
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use crate::Client;
+
+    fn attempt(attempt: i32, attempted_at: &str) -> AttemptIdentity {
+        AttemptIdentity {
+            attempt: Some(attempt),
+            attempted_at: Some(attempted_at.parse().unwrap()),
+        }
+    }
+
+    fn batcher() -> CompletionBatcher {
+        let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        let client = Client::builder(pool).build().unwrap();
+        CompletionBatcher::new(Arc::clone(&client.inner))
+    }
+
+    fn update(expected_attempt: AttemptIdentity, state: JobState) -> CompletionUpdate {
+        CompletionUpdate {
+            attempt: None,
+            cancellation: CancellationToken::new(),
+            error: None,
+            event_kind: JobEventKind::Completed,
+            expected_attempt,
+            finalized_at: None,
+            job_id: 1,
+            metadata: Map::new(),
+            peer: None,
+            scheduled_at: None,
+            state,
+            timing: CompletionTiming {
+                completion_started: std::time::Instant::now(),
+                queue_wait_duration: Duration::ZERO,
+                run_duration: Duration::ZERO,
+            },
+        }
+    }
+
+    /// Finishes a batch of the update that's ready.
+    fn finish_ready(batcher: &mut CompletionBatcher) -> AttemptIdentity {
+        assert_eq!(batcher.ready_order, [1]);
+        batcher.ready_order.clear();
+        let update = batcher.ready.remove(&1).expect("an update is ready");
+        let expected_attempt = update.expected_attempt;
+        batcher.in_flight.insert(1);
+        let handle = batcher.tasks.spawn(async { (Vec::new(), Ok(Vec::new())) });
+        batcher.finish(Ok((handle.id(), (vec![update], Ok(Vec::new())))));
+        expected_attempt
+    }
+
+    /// Two attempts of a job can finish around the same time, and nothing but
+    /// the database reliably shows which one is current. If one's result
+    /// replaced the other's, the current one's could be lost, and the job would
+    /// stay running until it's rescued.
+    #[tokio::test]
+    async fn results_of_different_attempts_are_all_written() {
+        // The attempts have the same number, as after a snooze.
+        let first = attempt(1, "2026-01-02T03:04:05Z");
+        let second = attempt(1, "2026-01-02T03:05:05Z");
+        let third = attempt(2, "2026-01-02T03:05:05Z");
+
+        // Reported before any is written.
+        let mut batcher = batcher();
+        for expected in [first, second, third] {
+            batcher.enqueue(update(expected, JobState::Completed));
+        }
+        assert_eq!(batcher.backlog(), 3);
+        for expected in [first, second, third] {
+            assert_eq!(finish_ready(&mut batcher), expected);
+        }
+        assert_eq!(batcher.backlog(), 0);
+
+        // Reported while the first is being written, which fails.
+        batcher.enqueue(update(first, JobState::Completed));
+        batcher.ready_order.clear();
+        let in_flight = batcher.ready.remove(&1).unwrap();
+        batcher.in_flight.insert(1);
+        batcher.enqueue(update(second, JobState::Completed));
+        assert!(batcher.ready.is_empty());
+        let handle = batcher.tasks.spawn(async { (Vec::new(), Ok(Vec::new())) });
+        batcher.finish(Ok((
+            handle.id(),
+            (
+                vec![in_flight],
+                Err(Error::runtime_context("test", "failed on purpose")),
+            ),
+        )));
+        // The one that failed goes last, in case it never succeeds.
+        for expected in [second, first] {
+            assert_eq!(finish_ready(&mut batcher), expected);
+        }
+        assert_eq!(batcher.backlog(), 0);
+    }
+
+    /// A newer result of the same attempt replaces one that isn't written yet.
+    #[tokio::test]
+    async fn results_of_the_same_attempt_are_replaced() {
+        let first = attempt(1, "2026-01-02T03:04:05Z");
+        let second = attempt(2, "2026-01-02T03:05:05Z");
+        let mut batcher = batcher();
+        for state in [JobState::Discarded, JobState::Completed] {
+            for expected in [first, second] {
+                batcher.enqueue(update(expected, state));
+            }
+        }
+        assert_eq!(batcher.backlog(), 2);
+        assert_eq!(batcher.ready[&1].state, JobState::Completed);
+        assert_eq!(batcher.deferred[&1][0].state, JobState::Completed);
+
+        // Also when the older one's batch fails.
+        assert_eq!(finish_ready(&mut batcher), first);
+        batcher.ready_order.clear();
+        let in_flight = batcher.ready.remove(&1).unwrap();
+        batcher.in_flight.insert(1);
+        batcher.enqueue(update(second, JobState::Cancelled));
+        let handle = batcher.tasks.spawn(async { (Vec::new(), Ok(Vec::new())) });
+        batcher.finish(Ok((
+            handle.id(),
+            (
+                vec![in_flight],
+                Err(Error::runtime_context("test", "failed on purpose")),
+            ),
+        )));
+        assert_eq!(batcher.backlog(), 1);
+        assert_eq!(batcher.ready[&1].state, JobState::Cancelled);
+    }
+
+    /// Nothing waits on a result that's abandoned when stopping.
+    #[tokio::test]
+    async fn abandoning_the_backlog_drops_deferred_results() {
+        let mut batcher = batcher();
+        batcher.enqueue(update(
+            attempt(1, "2026-01-02T03:04:05Z"),
+            JobState::Completed,
+        ));
+        batcher.enqueue(update(
+            attempt(2, "2026-01-02T03:05:05Z"),
+            JobState::Completed,
+        ));
+        let (sender, mut receiver) = mpsc::channel(1);
+        drop(sender);
+        assert!(batcher.abandon_backlog(&mut receiver));
+        assert_eq!(batcher.backlog(), 0);
+    }
 }

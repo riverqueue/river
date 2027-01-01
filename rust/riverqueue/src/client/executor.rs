@@ -15,6 +15,7 @@ use crate::client::completer::{CompletionAttempt, CompletionTiming, CompletionUp
 use crate::client::{ClientInner, PeerLedger, peers};
 use crate::error::{Chain, panic_message};
 use crate::extension::{WorkEndpoint, WorkNext};
+use crate::storage::AttemptIdentity;
 use crate::{
     AttemptError, BoxError, Client, Error, ErrorHandlerDecision, JobCancelError, JobEventKind,
     JobMetadata, JobRow, JobState, PanicError, WorkCancelled, WorkContext, WorkError, WorkOutcome,
@@ -61,8 +62,7 @@ pub(super) async fn execute_job(
                 inner: Arc::clone(&inner),
             },
             cancellation.child_token(),
-            row.id,
-            &row.metadata,
+            &row,
         )
         .with_peers(Arc::clone(&peers));
         let work_started = std::time::Instant::now();
@@ -645,6 +645,7 @@ pub(super) async fn persist_result(
             cancellation: completion.cancellation.clone(),
             error: attempt_error,
             event_kind,
+            expected_attempt: AttemptIdentity::of(row),
             finalized_at,
             job_id: row.id,
             metadata,

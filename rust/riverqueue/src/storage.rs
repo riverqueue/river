@@ -16,6 +16,7 @@ mod postgres;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
+use jiff::Timestamp;
 use serde_json::{Map, Value};
 #[cfg(feature = "postgres")]
 use sqlx::Postgres;
@@ -38,6 +39,36 @@ use crate::{
 /// public API.
 pub(crate) const QUEUE_ALL: &str = "*";
 
+/// Which attempt at a job a result belongs to, so that it isn't stored for
+/// another one. `None` leaves a field out of the comparison.
+///
+/// The number alone doesn't identify an attempt: one that's snoozed or
+/// interrupted is given back, so the next one has the same number. Neither
+/// does the time, which can be equal when it comes from a stubbed clock.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AttemptIdentity {
+    pub(crate) attempt: Option<i32>,
+    pub(crate) attempted_at: Option<Timestamp>,
+}
+
+impl AttemptIdentity {
+    /// Identifies the attempt a claimed job row is on.
+    pub(crate) fn of(row: &JobRow) -> Self {
+        Self {
+            attempt: (row.attempt > 0).then_some(row.attempt),
+            attempted_at: row.attempted_at,
+        }
+    }
+
+    /// Whether a job row is still on this attempt.
+    pub(crate) fn matches(&self, row: &JobRow) -> bool {
+        self.attempt.is_none_or(|attempt| attempt == row.attempt)
+            && self
+                .attempted_at
+                .is_none_or(|attempted_at| Some(attempted_at) == row.attempted_at)
+    }
+}
+
 /// One built-in backend's implementation of River's storage statements,
 /// bound to a connection.
 ///
@@ -55,10 +86,12 @@ pub(crate) trait Backend {
     /// request, in ascending order.
     async fn job_cancel_requested(&mut self, ids: &[i64]) -> Result<Vec<i64>, Error>;
 
-    /// Completes a running job, merging metadata updates.
+    /// Completes a running job that's on the expected attempt, merging
+    /// metadata updates.
     async fn job_complete(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata_updates: &Map<String, Value>,
     ) -> Result<JobRow, Error>;
 
@@ -153,9 +186,12 @@ impl Backend for AnyBackend<'_> {
     async fn job_complete(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata_updates: &Map<String, Value>,
     ) -> Result<JobRow, Error> {
-        dispatch!(self, backend => backend.job_complete(id, metadata_updates).await)
+        dispatch!(self, backend => {
+            backend.job_complete(id, expected_attempt, metadata_updates).await
+        })
     }
 
     async fn job_delete(&mut self, id: i64) -> Result<JobRow, Error> {
@@ -261,14 +297,19 @@ impl<'c> Storage<'c> {
         Ok(row)
     }
 
-    /// Completes a running job, merging metadata updates, and runs the
-    /// extension's set-state hook in the same transaction.
+    /// Completes a running job that's on the expected attempt, merging
+    /// metadata updates, and runs the extension's set-state hook in the same
+    /// transaction.
     pub(crate) async fn job_complete(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata_updates: &Map<String, Value>,
     ) -> Result<JobRow, Error> {
-        let row = self.backend.job_complete(id, metadata_updates).await?;
+        let row = self
+            .backend
+            .job_complete(id, expected_attempt, metadata_updates)
+            .await?;
         if self.inner.pilot.intercepts_job_set_state() {
             after_jobs_set_state(
                 self.inner,
@@ -661,19 +702,28 @@ pub(crate) async fn load_queue(inner: &ClientInner, name: &str) -> Result<Option
 /// Transactional job operations for a [`WorkContext`](crate::WorkContext),
 /// whose generic executor can't be reborrowed into a request builder.
 impl crate::Client {
-    /// Completes a running job in a caller-managed transaction, merging
-    /// metadata recorded on the work context.
+    /// Completes a running job that's on the expected attempt in a
+    /// caller-managed transaction, merging metadata recorded on the work
+    /// context.
     pub(crate) async fn job_complete_tx_with_metadata<'executor, E>(
         &self,
         executor: E,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata_updates: Map<String, Value>,
     ) -> Result<JobRow, Error>
     where
         E: crate::database::DatabaseTransactionExecutor<'executor>,
     {
         let connection = self.inner.transaction_connection(executor)?;
-        complete_in_caller_transaction(&self.inner, connection, id, &metadata_updates).await
+        complete_in_caller_transaction(
+            &self.inner,
+            connection,
+            id,
+            expected_attempt,
+            &metadata_updates,
+        )
+        .await
     }
 
     /// Updates a job in a caller-managed transaction.
@@ -693,15 +743,16 @@ impl crate::Client {
     }
 }
 
-/// Completes a running job in a caller-managed transaction, running directly
-/// in it without a savepoint.
+/// Completes a running job that's on the expected attempt in a caller-managed
+/// transaction, running directly in it without a savepoint.
 pub(crate) async fn complete_in_caller_transaction(
     inner: &ClientInner,
     connection: DatabaseConnection<'_>,
     id: i64,
+    expected_attempt: AttemptIdentity,
     metadata_updates: &Map<String, Value>,
 ) -> Result<JobRow, Error> {
     Storage::new(inner, connection)
-        .job_complete(id, metadata_updates)
+        .job_complete(id, expected_attempt, metadata_updates)
         .await
 }
