@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed jobs inserted on Postgres from a host whose clock is ahead of the database's not being worked until the database's clock caught up. Jobs inserted without a `ScheduledAt` now get the database's time as `created_at` and `scheduled_at`, like with SQLite, and no longer the inserting host's. In a transaction, that's the time at which the transaction started. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Fixed one job whose result the database rejects keeping other finished jobs `running`, and being reworked after the client stopped. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 
   For example, Postgres can't store a null character (`\u0000`) in an error message or in output recorded with `RecordOutput`. Results are stored in batches, so every job that finished around the same time was held up as well, for as long as the client ran. The others' results are now stored, and the rejected one is dropped with an error log, which leaves its job `running` until it's rescued. If a job's row is locked for so long that Postgres' `statement_timeout` or `lock_timeout` ends the statement, only that job's result waits. With Turso, whose errors don't have the SQLite error codes that River goes by, the old behavior remains.

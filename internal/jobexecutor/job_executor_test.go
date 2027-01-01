@@ -150,9 +150,8 @@ func TestJobExecutor_Execute(t *testing.T) {
 					MaxAttempts: rivercommon.MaxAttemptsDefault,
 					Priority:    rivercommon.PriorityDefault,
 					Queue:       rivercommon.QueueDefault,
-					// Needs to be explicitly set to a "now" horizon that's aligned with the
-					// JobGetAvailable call. InsertMany applies a default scheduled_at in Go
-					// so it can't pick up the Postgres-level `now()` default.
+					// Aligned with the "now" given to JobGetAvailable below, which
+					// could otherwise be before the database's default.
 					ScheduledAt: new(now),
 					State:       rivertype.JobStateAvailable,
 				},

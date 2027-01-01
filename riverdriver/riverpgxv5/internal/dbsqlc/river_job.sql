@@ -315,6 +315,9 @@ LIMIT @max;
 
 -- Notes on JobInsertFastMany:
 --
+-- Missing times are sent as Go's zero time, which `lib/pq` encodes as `-infinity`
+-- if it's been configured with `EnableInfinityTs`.
+--
 -- `nullif` on `unique_key` is required for `lib/pq`, which doesn't do a good job
 -- of reading `nil` into `bytea`. We use `text` because otherwise `lib/pq` will
 -- encode to Postgres binary like `\xAAAA`.
@@ -362,13 +365,13 @@ INSERT INTO /* TEMPLATE: schema */river_job(
 ) SELECT
     coalesce(nullif(id, 0), nextval('/* TEMPLATE: schema */river_job_id_seq'::regclass)),
     args,
-    coalesce(nullif(created_at, '0001-01-01 00:00:00 +0000'), now()) AS created_at,
+    CASE WHEN created_at > '0001-01-01 00:00:00 +0000' THEN created_at ELSE now() END AS created_at,
     kind,
     max_attempts,
     coalesce(metadata, '{}'::jsonb) AS metadata,
     priority,
     queue,
-    coalesce(nullif(scheduled_at, '0001-01-01 00:00:00 +0000'), now()) AS scheduled_at,
+    CASE WHEN scheduled_at > '0001-01-01 00:00:00 +0000' THEN scheduled_at ELSE now() END AS scheduled_at,
     state::/* TEMPLATE: schema */river_job_state,
     string_to_array(tags, ',')::varchar(255)[],
     nullif(unique_key, '')::bytea,
@@ -385,6 +388,9 @@ RETURNING
 
 -- Notes on JobInsertFastManyNoReturning:
 --
+-- Missing times are sent as Go's zero time, which `lib/pq` encodes as `-infinity`
+-- if it's been configured with `EnableInfinityTs`.
+--
 -- lib/pq really, REALLY does not play nicely with multi-dimensional arrays, so
 -- instead we pack each set of tags into a string, send them through, then unpack
 -- them here into an array to put in each row. This isn't necessary in the Pgx
@@ -392,6 +398,21 @@ RETURNING
 ;
 
 -- name: JobInsertFastManyNoReturning :execrows
+WITH raw_job_data AS (
+    SELECT
+        unnest(@args::text[])::jsonb AS args,
+        unnest(@created_at::timestamptz[]) AS created_at,
+        unnest(@kind::text[]) AS kind,
+        unnest(@max_attempts::smallint[]) AS max_attempts,
+        unnest(@metadata::text[])::jsonb AS metadata,
+        unnest(@priority::smallint[]) AS priority,
+        unnest(@queue::text[]) AS queue,
+        unnest(@scheduled_at::timestamptz[]) AS scheduled_at,
+        unnest(@state::/* TEMPLATE: schema */river_job_state[]) AS state,
+        unnest(@tags::text[]) AS tags,
+        unnest(@unique_key::bytea[]) AS unique_key,
+        unnest(@unique_states::integer[]) AS unique_states
+)
 INSERT INTO /* TEMPLATE: schema */river_job(
     args,
     created_at,
@@ -406,20 +427,19 @@ INSERT INTO /* TEMPLATE: schema */river_job(
     unique_key,
     unique_states
 ) SELECT
-    unnest(@args::text[])::jsonb,
-    unnest(@created_at::timestamptz[]),
-    unnest(@kind::text[]),
-    unnest(@max_attempts::smallint[]),
-    unnest(@metadata::text[])::jsonb,
-    unnest(@priority::smallint[]),
-    unnest(@queue::text[]),
-    unnest(@scheduled_at::timestamptz[]),
-    unnest(@state::/* TEMPLATE: schema */river_job_state[]),
-
-    string_to_array(unnest(@tags::text[]), ','),
-
-    nullif(unnest(@unique_key::bytea[]), ''),
-    nullif(unnest(@unique_states::integer[]), 0)::bit(8)
+    args,
+    CASE WHEN created_at > '0001-01-01 00:00:00 +0000' THEN created_at ELSE now() END AS created_at,
+    kind,
+    max_attempts,
+    metadata,
+    priority,
+    queue,
+    CASE WHEN scheduled_at > '0001-01-01 00:00:00 +0000' THEN scheduled_at ELSE now() END AS scheduled_at,
+    state,
+    string_to_array(tags, ','),
+    nullif(unique_key, ''),
+    nullif(unique_states, 0)::bit(8)
+FROM raw_job_data
 ON CONFLICT (unique_key)
     WHERE unique_key IS NOT NULL
         AND unique_states IS NOT NULL
