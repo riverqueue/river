@@ -22,6 +22,7 @@ import (
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivershared/riverpilot"
+	"github.com/riverqueue/river/rivershared/riversharedmaintenance"
 	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivershared/startstop"
 	"github.com/riverqueue/river/rivershared/startstoptest"
@@ -908,20 +909,158 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 		}
 
 		now := time.Now().UTC()
-		svc.insertBatch(ctx, []*rivertype.JobInsertParams{{
-			Kind:  "periodic_insert_error",
-			Queue: rivercommon.QueueDefault,
-			State: rivertype.JobStateAvailable,
-		}}, &riverpilot.PeriodicJobUpsertManyParams{
-			Jobs: []*riverpilot.PeriodicJobUpsertParams{{
+		svc.insertRuns(ctx, []*periodicJobRun{{
+			insertParams: &rivertype.JobInsertParams{
+				Kind:  "periodic_insert_error",
+				Queue: rivercommon.QueueDefault,
+				State: rivertype.JobStateAvailable,
+			},
+			periodicJob: &PeriodicJob{ID: "periodic_insert_error"},
+			upsertParams: &riverpilot.PeriodicJobUpsertParams{
 				ID:        "periodic_insert_error",
 				NextRunAt: now.Add(time.Minute),
 				UpdatedAt: now,
-			}},
-			Schema: bundle.schema,
-		}, nil)
+			},
+		}})
 
 		require.False(t, periodicJobUpsertManyMockCalled)
+	})
+
+	// A periodic job whose args the database rejects is skipped on every run,
+	// but other periodic jobs that are always due at the same time still run
+	// and save their next run times.
+	t.Run("InsertErrorSkipsOnlyFailingJob", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+
+		var (
+			mu              sync.Mutex
+			numUpsertsByID  = make(map[string]int)
+			scheduleFunc    = periodicIntervalSchedule(500 * time.Millisecond)
+			rejectedJobFunc = func() (*rivertype.JobInsertParams, error) {
+				params, err := jobConstructorFunc("periodic_rejected", false)()
+				if err != nil {
+					return nil, err
+				}
+				params.EncodedArgs = []byte("{")
+				return params, nil
+			}
+		)
+		bundle.pilotMock.PeriodicJobUpsertManyMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobUpsertManyParams) ([]*riverpilot.PeriodicJob, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, job := range params.Jobs {
+				numUpsertsByID[job.ID]++
+			}
+			return nil, nil
+		}
+
+		_, err := svc.AddManySafely([]*PeriodicJob{
+			{ID: "healthy_first", ConstructorFunc: jobConstructorFunc("periodic_healthy_first", false), RunOnStart: true, ScheduleFunc: scheduleFunc},
+			{ID: "rejected", ConstructorFunc: rejectedJobFunc, RunOnStart: true, ScheduleFunc: scheduleFunc},
+			{ID: "healthy_last", ConstructorFunc: jobConstructorFunc("periodic_healthy_last", false), RunOnStart: true, ScheduleFunc: scheduleFunc},
+		})
+		require.NoError(t, err)
+
+		startService(t, svc)
+
+		// Each pass commits once per healthy job.
+		for range 2 {
+			svc.TestSignals.InsertedJobs.WaitOrTimeout()
+		}
+		requireNJobs(t, bundle, "periodic_healthy_first", 1)
+		requireNJobs(t, bundle, "periodic_healthy_last", 1)
+
+		for range 2 {
+			svc.TestSignals.InsertedJobs.WaitOrTimeout()
+		}
+		svc.Stop()
+		requireNJobs(t, bundle, "periodic_healthy_first", 2)
+		requireNJobs(t, bundle, "periodic_healthy_last", 2)
+		requireNJobs(t, bundle, "periodic_rejected", 0)
+
+		require.Equal(t, map[string]int{"healthy_first": 2, "healthy_last": 2}, numUpsertsByID)
+	})
+
+	// Jobs aren't tried again separately when the whole transaction failed. In
+	// particular, a failed commit may have taken effect, so trying again could
+	// insert jobs twice. Separate inserts share one time limit.
+	t.Run("InsertErrorLimits", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tt := range []struct {
+			name       string
+			commitErr  error
+			insertErr  error
+			insertTime time.Duration
+			numInserts int
+		}{
+			{name: "CommitError", commitErr: errors.New("commit failed"), numInserts: 1},
+			{name: "InsertTimeout", insertTime: riversharedmaintenance.TimeoutDefault * 2, numInserts: 1},
+			{name: "SlowInsertErrors", insertErr: errors.New("database is locked"), insertTime: riversharedmaintenance.TimeoutDefault * 2 / 5, numInserts: 4},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				synctest.Test(t, func(t *testing.T) {
+					var numInserts int
+					svc, err := NewPeriodicJobEnqueuer(riversharedtest.BaseServiceArchetype(t), &PeriodicJobEnqueuerConfig{
+						Insert: func(ctx context.Context, tx riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error) {
+							numInserts++
+							select {
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							case <-time.After(tt.insertTime):
+								return nil, tt.insertErr
+							}
+						},
+						Pilot: NewPilotPeriodicJobMock(),
+					}, &periodicShutdownExecutor{
+						beginFunc: func(ctx context.Context) error { return nil },
+						tx: &periodicShutdownTx{
+							commitFunc:   func(ctx context.Context) error { return tt.commitErr },
+							rollbackFunc: func(ctx context.Context) error { return nil },
+						},
+					})
+					require.NoError(t, err)
+
+					runs := make([]*periodicJobRun, 5)
+					for i := range runs {
+						runs[i] = &periodicJobRun{insertParams: &rivertype.JobInsertParams{}, periodicJob: &PeriodicJob{}}
+					}
+					require.Zero(t, svc.insertRuns(t.Context(), runs))
+					require.Equal(t, tt.numInserts, numInserts)
+				})
+			})
+		}
+	})
+
+	// Insert hooks and middleware may change params, for example to encrypt
+	// args. That mustn't happen twice to a job that's inserted again.
+	t.Run("InsertErrorTriesAgainWithOriginalParams", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+
+		insertFunc := svc.Config.Insert
+		svc.Config.Insert = func(ctx context.Context, tx riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error) {
+			for _, params := range insertParams {
+				params.EncodedArgs = fmt.Appendf(nil, `{"wrapped": %s}`, params.EncodedArgs)
+			}
+			if len(insertParams) > 1 {
+				return nil, errors.New("batch rejected")
+			}
+			return insertFunc(ctx, tx, insertParams)
+		}
+
+		runs := sliceutil.Map([]string{"periodic_a", "periodic_b"}, func(kind string) *periodicJobRun {
+			insertParams, err := jobConstructorFunc(kind, false)()
+			require.NoError(t, err)
+			return &periodicJobRun{insertParams: insertParams, periodicJob: &PeriodicJob{}}
+		})
+		require.Equal(t, 2, svc.insertRuns(ctx, runs))
+		require.JSONEq(t, `{"wrapped": {}}`, string(requireNJobs(t, bundle, "periodic_b", 1)[0].EncodedArgs))
 	})
 
 	// Runs a durable batch through a real database transaction. A job becomes
@@ -955,14 +1094,16 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 				require.NoError(t, err)
 
 				now := time.Now().UTC()
-				svc.insertBatch(ctx, []*rivertype.JobInsertParams{insertParams}, &riverpilot.PeriodicJobUpsertManyParams{
-					Jobs: []*riverpilot.PeriodicJobUpsertParams{{
+				svc.insertRuns(ctx, []*periodicJobRun{{
+					handle:       handle,
+					insertParams: insertParams,
+					periodicJob:  periodicJob,
+					upsertParams: &riverpilot.PeriodicJobUpsertParams{
 						ID:        periodicJob.ID,
 						NextRunAt: now.Add(time.Hour),
 						UpdatedAt: now,
-					}},
-					Schema: bundle.schema,
-				}, map[rivertype.PeriodicJobHandle]*PeriodicJob{handle: periodicJob})
+					},
+				}})
 
 				expectedNumJobs := 0
 				if committed {

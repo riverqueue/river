@@ -86,6 +86,14 @@ func (j *PeriodicJob) validate() error {
 	return nil
 }
 
+// periodicJobRun is a periodic job whose job and next run time should be written.
+type periodicJobRun struct {
+	handle       rivertype.PeriodicJobHandle
+	insertParams *rivertype.JobInsertParams // nil if there's no job to insert
+	periodicJob  *PeriodicJob
+	upsertParams *riverpilot.PeriodicJobUpsertParams // nil if the periodic job has no ID
+}
+
 type InsertFunc func(ctx context.Context, tx riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error)
 
 type PeriodicJobEnqueuerConfig struct {
@@ -399,10 +407,8 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 			}
 
 			var (
-				insertParamsMany        []*rivertype.JobInsertParams
-				now                     = s.Time.Now()
-				periodicJobUpsertParams = &riverpilot.PeriodicJobUpsertManyParams{Schema: s.Config.Schema}
-				periodicJobsToKeepAlive = make(map[rivertype.PeriodicJobHandle]*PeriodicJob)
+				now  = s.Time.Now()
+				runs []*periodicJobRun
 			)
 
 			func() {
@@ -430,29 +436,18 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 						periodicJob.nextRunAt = periodicJob.ScheduleFunc(now)
 					}
 
-					if periodicJob.ID != "" {
-						periodicJobsToKeepAlive[handle] = periodicJob
-						periodicJobUpsertParams.Jobs = append(periodicJobUpsertParams.Jobs, &riverpilot.PeriodicJobUpsertParams{
-							ID:        periodicJob.ID,
-							NextRunAt: periodicJob.nextRunAt,
-							UpdatedAt: s.Time.Now(),
-						})
+					run := &periodicJobRun{handle: handle, periodicJob: periodicJob, upsertParams: s.upsertParams(periodicJob)}
+					if periodicJob.RunOnStart {
+						run.insertParams = s.insertParamsFromConstructor(ctx, periodicJob.ID, periodicJob.ConstructorFunc, now)
 					}
-
-					if !periodicJob.RunOnStart {
-						continue
-					}
-
-					if insertParams, ok := s.insertParamsFromConstructor(ctx, periodicJob.ID, periodicJob.ConstructorFunc, now); ok {
-						insertParamsMany = append(insertParamsMany, insertParams)
-					}
+					runs = append(runs, run)
 				}
 			}()
 
-			s.insertBatch(ctx, insertParamsMany, periodicJobUpsertParams, periodicJobsToKeepAlive)
+			numInserted := s.insertRuns(ctx, runs)
 
-			if len(insertParamsMany) > 0 {
-				s.Logger.DebugContext(ctx, s.Name+": Inserted RunOnStart jobs", "num_jobs", len(insertParamsMany))
+			if numInserted > 0 {
+				s.Logger.DebugContext(ctx, s.Name+": Inserted RunOnStart jobs", "num_jobs", numInserted)
 			}
 		}
 
@@ -467,12 +462,9 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 			select {
 			case <-timerUntilNextRun.C:
 				var (
-					insertParamsMany        []*rivertype.JobInsertParams
-					periodicJobUpsertParams = &riverpilot.PeriodicJobUpsertManyParams{Schema: s.Config.Schema}
-					periodicJobsToKeepAlive = make(map[rivertype.PeriodicJobHandle]*PeriodicJob)
+					now  = s.Time.Now()
+					runs []*periodicJobRun
 				)
-
-				now := s.Time.Now()
 
 				// Add a small margin to the current time so we're not only
 				// running jobs that are already ready, but also ones ready at
@@ -488,9 +480,8 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 							continue
 						}
 
-						if insertParams, ok := s.insertParamsFromConstructor(ctx, periodicJob.ID, periodicJob.ConstructorFunc, periodicJob.nextRunAt); ok {
-							insertParamsMany = append(insertParamsMany, insertParams)
-						}
+						run := &periodicJobRun{handle: handle, periodicJob: periodicJob}
+						run.insertParams = s.insertParamsFromConstructor(ctx, periodicJob.ID, periodicJob.ConstructorFunc, periodicJob.nextRunAt)
 
 						// Although we may have inserted a new job a little
 						// preemptively due to the margin applied above, try to stay
@@ -498,18 +489,12 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 						// original run time when calculating the next one.
 						periodicJob.nextRunAt = periodicJob.ScheduleFunc(periodicJob.nextRunAt)
 
-						if periodicJob.ID != "" {
-							periodicJobsToKeepAlive[handle] = periodicJob
-							periodicJobUpsertParams.Jobs = append(periodicJobUpsertParams.Jobs, &riverpilot.PeriodicJobUpsertParams{
-								ID:        periodicJob.ID,
-								NextRunAt: periodicJob.nextRunAt,
-								UpdatedAt: s.Time.Now(),
-							})
-						}
+						run.upsertParams = s.upsertParams(periodicJob)
+						runs = append(runs, run)
 					}
 				}()
 
-				s.insertBatch(ctx, insertParamsMany, periodicJobUpsertParams, periodicJobsToKeepAlive)
+				s.insertRuns(ctx, runs)
 
 			case <-s.recalculateNextRun:
 				if !timerUntilNextRun.Stop() {
@@ -539,58 +524,111 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 	return nil
 }
 
-func (s *PeriodicJobEnqueuer) insertBatch(ctx context.Context, insertParamsMany []*rivertype.JobInsertParams, periodicJobUpsertParams *riverpilot.PeriodicJobUpsertManyParams, periodicJobsToKeepAlive map[rivertype.PeriodicJobHandle]*PeriodicJob) {
-	if ctx.Err() != nil || (len(insertParamsMany) < 1 && len(periodicJobUpsertParams.Jobs) < 1) {
-		return
+// insertRuns inserts the jobs and next run times of the given runs, and returns
+// the number of jobs inserted.
+//
+// All runs normally share one transaction. If inserting or upserting them
+// fails, each is tried again in a transaction of its own, because otherwise a
+// periodic job that can never be inserted would also lose the runs of every job
+// that's due at the same time as it. Runs that still fail are logged and
+// skipped until their next scheduled time.
+//
+// The failure may also come from the database, such as a lock timeout. That
+// isn't told apart from a job that can't be inserted, so all separate inserts
+// share one time limit to not hold up other periodic jobs for long.
+func (s *PeriodicJobEnqueuer) insertRuns(ctx context.Context, runs []*periodicJobRun) int {
+	numInserted, rejected, err := s.insertRunsTx(ctx, runs)
+	if err == nil || ctx.Err() != nil {
+		return numInserted
+	}
+	if !rejected || len(runs) < 2 {
+		s.logInsertRunsError(ctx, runs, err)
+		return 0
 	}
 
-	// Check the service context when logging, so query timeouts still surface
-	// while shutdown errors (including driver-specific errors) stay quiet.
-	serviceCtx := ctx
+	s.Logger.WarnContext(ctx, s.Name+": Error inserting periodic jobs together; inserting each one separately",
+		"error", err.Error(), "num_periodic_jobs", len(runs))
+
+	separateCtx, cancel := context.WithTimeout(ctx, riversharedmaintenance.TimeoutDefault)
+	defer cancel()
+
+	for i, run := range runs {
+		numInsertedRun, rejected, err := s.insertRunsTx(separateCtx, []*periodicJobRun{run})
+		numInserted += numInsertedRun
+		switch {
+		case ctx.Err() != nil:
+			return numInserted
+		case err != nil && !rejected:
+			s.logInsertRunsError(ctx, runs[i:], err)
+			return numInserted
+		case err != nil:
+			s.logInsertRunsError(ctx, []*periodicJobRun{run}, err)
+		}
+	}
+
+	return numInserted
+}
+
+// insertRunsTx inserts the jobs and next run times of the given runs in one
+// transaction. It returns the number of jobs inserted and, along with an error,
+// whether one of the runs may have caused it. They didn't if time ran out, or if
+// the transaction couldn't be started or committed. A failed commit may have
+// taken effect, so trying again could insert its jobs twice.
+func (s *PeriodicJobEnqueuer) insertRunsTx(ctx context.Context, runs []*periodicJobRun) (int, bool, error) {
+	var (
+		insertParamsMany = make([]*rivertype.JobInsertParams, 0, len(runs))
+		upsertParams     = &riverpilot.PeriodicJobUpsertManyParams{Schema: s.Config.Schema}
+	)
+	for _, run := range runs {
+		if run.insertParams != nil {
+			// Insert hooks and middleware may change the params they're given,
+			// so pass a copy in case the run has to be inserted again.
+			insertParams := *run.insertParams
+			insertParamsMany = append(insertParamsMany, &insertParams)
+		}
+		if run.upsertParams != nil {
+			upsertParams.Jobs = append(upsertParams.Jobs, run.upsertParams)
+		}
+	}
+
+	if len(insertParamsMany) < 1 && len(upsertParams.Jobs) < 1 {
+		return 0, false, nil
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, riversharedmaintenance.TimeoutDefault)
 	defer cancel()
 
+	if ctx.Err() != nil {
+		return 0, false, ctx.Err()
+	}
+
 	tx, err := s.exec.Begin(ctx)
 	if err != nil {
-		if serviceCtx.Err() == nil {
-			s.Logger.ErrorContext(ctx, s.Name+": Error starting transaction", "error", err.Error())
-		}
-		return
+		return 0, false, fmt.Errorf("error starting transaction: %w", err)
 	}
 	defer dbutil.RollbackWithoutCancel(ctx, tx)
 
 	if len(insertParamsMany) > 0 {
 		if _, err := s.Config.Insert(ctx, tx, insertParamsMany); err != nil {
-			if serviceCtx.Err() == nil {
-				s.Logger.ErrorContext(ctx, s.Name+": Error inserting periodic jobs",
-					"error", err.Error(), "num_jobs", len(insertParamsMany))
-			}
-			return
+			return 0, ctx.Err() == nil, fmt.Errorf("error inserting jobs: %w", err)
 		}
 	}
 
-	if len(periodicJobUpsertParams.Jobs) > 0 {
-		if _, err = s.Config.Pilot.PeriodicJobUpsertMany(ctx, tx, periodicJobUpsertParams); err != nil {
-			if serviceCtx.Err() == nil {
-				s.Logger.ErrorContext(ctx, s.Name+": Error upserting periodic job next run times",
-					"error", err.Error(), "num_jobs", len(insertParamsMany), "num_next_run_at_upserts", len(periodicJobUpsertParams.Jobs))
-			}
-			return
+	if len(upsertParams.Jobs) > 0 {
+		if _, err := s.Config.Pilot.PeriodicJobUpsertMany(ctx, tx, upsertParams); err != nil {
+			return 0, ctx.Err() == nil, fmt.Errorf("error upserting next run times: %w", err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		if serviceCtx.Err() == nil {
-			s.Logger.ErrorContext(ctx, s.Name+": Error committing transaction", "error", err.Error())
-		}
-		return
+		return 0, false, fmt.Errorf("error committing transaction: %w", err)
 	}
 
-	if len(periodicJobsToKeepAlive) > 0 {
+	if len(upsertParams.Jobs) > 0 {
 		s.mu.Lock()
-		for handle, periodicJob := range periodicJobsToKeepAlive {
-			if s.periodicJobs[handle] == periodicJob {
-				periodicJob.keepAlive = true
+		for _, run := range runs {
+			if run.upsertParams != nil && s.periodicJobs[run.handle] == run.periodicJob {
+				run.periodicJob.keepAlive = true
 			}
 		}
 		s.mu.Unlock()
@@ -599,21 +637,25 @@ func (s *PeriodicJobEnqueuer) insertBatch(ctx context.Context, insertParamsMany 
 	if len(insertParamsMany) > 0 {
 		s.TestSignals.InsertedJobs.Signal(struct{}{})
 	}
-	if len(periodicJobUpsertParams.Jobs) > 0 {
+	if len(upsertParams.Jobs) > 0 {
 		s.TestSignals.PeriodicJobUpserted.Signal(struct{}{})
 	}
+
+	return len(insertParamsMany), false, nil
 }
 
-func (s *PeriodicJobEnqueuer) insertParamsFromConstructor(ctx context.Context, periodicJobID string, constructorFunc func() (*rivertype.JobInsertParams, error), scheduledAt time.Time) (*rivertype.JobInsertParams, bool) {
+// insertParamsFromConstructor returns params for the periodic job's next job, or
+// nil if there's nothing to insert.
+func (s *PeriodicJobEnqueuer) insertParamsFromConstructor(ctx context.Context, periodicJobID string, constructorFunc func() (*rivertype.JobInsertParams, error), scheduledAt time.Time) *rivertype.JobInsertParams {
 	insertParams, err := constructorFunc()
 	if err != nil {
 		if errors.Is(err, ErrNoJobToInsert) {
 			s.Logger.InfoContext(ctx, s.Name+": nil returned from periodic job constructor, skipping")
 			s.TestSignals.SkippedJob.Signal(struct{}{})
-			return nil, false
+			return nil
 		}
 		s.Logger.ErrorContext(ctx, s.Name+": Internal error generating periodic job", "error", err.Error())
-		return nil, false
+		return nil
 	}
 
 	if insertParams.ScheduledAt == nil {
@@ -629,10 +671,23 @@ func (s *PeriodicJobEnqueuer) insertParamsFromConstructor(ctx context.Context, p
 
 	if insertParams.Metadata, err = sjson.SetBytes(insertParams.Metadata, "periodic", true); err != nil {
 		s.Logger.ErrorContext(ctx, s.Name+": Error setting periodic metadata", "error", err.Error())
-		return nil, false
+		return nil
 	}
 
-	return insertParams, true
+	return insertParams
+}
+
+func (s *PeriodicJobEnqueuer) logInsertRunsError(ctx context.Context, runs []*periodicJobRun, err error) {
+	attrs := []any{"error", err.Error(), "num_periodic_jobs", len(runs)}
+	if len(runs) == 1 {
+		if runs[0].periodicJob.ID != "" {
+			attrs = append(attrs, "periodic_job_id", runs[0].periodicJob.ID)
+		}
+		if runs[0].insertParams != nil {
+			attrs = append(attrs, "kind", runs[0].insertParams.Kind)
+		}
+	}
+	s.Logger.ErrorContext(ctx, s.Name+": Error inserting periodic jobs", attrs...)
 }
 
 func (s *PeriodicJobEnqueuer) periodicJobKeepAliveAndReapPeriodically(ctx context.Context, shouldStart bool, started, stopped func()) error {
@@ -729,6 +784,20 @@ func (s *PeriodicJobEnqueuer) timeUntilNextRun() time.Duration {
 	}
 
 	return firstNextRunAt.Sub(now)
+}
+
+// upsertParams returns params to save a periodic job's next run time, or nil if
+// it has no ID to save the time under.
+func (s *PeriodicJobEnqueuer) upsertParams(periodicJob *PeriodicJob) *riverpilot.PeriodicJobUpsertParams {
+	if periodicJob.ID == "" {
+		return nil
+	}
+
+	return &riverpilot.PeriodicJobUpsertParams{
+		ID:        periodicJob.ID,
+		NextRunAt: periodicJob.nextRunAt,
+		UpdatedAt: s.Time.Now(),
+	}
 }
 
 // Adds a unique ID to known periodic job IDs, erroring in case of a duplicate.

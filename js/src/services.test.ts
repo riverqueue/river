@@ -88,7 +88,7 @@ describe("RuntimeServices", () => {
     const events: string[] = [];
     const inserted: unknown[] = [];
     const transactions: string[] = [];
-    let failNextInsert = false;
+    let failNextTransaction = true;
     const driver: RuntimeDriver = {
       ...serviceDriver(shared),
       operationScope: async <T>(
@@ -98,6 +98,10 @@ describe("RuntimeServices", () => {
         expect(tx).toBeUndefined();
         transactions.push("begin");
         try {
+          if (failNextTransaction) {
+            failNextTransaction = false;
+            throw new Error("connection lost");
+          }
           const result = await callback("tx");
           transactions.push("commit");
           return result;
@@ -109,10 +113,6 @@ describe("RuntimeServices", () => {
     };
     const client = {
       insertMany: (items: readonly unknown[], options?: { tx?: unknown }) => {
-        if (failNextInsert) {
-          failNextInsert = false;
-          return Promise.reject(new Error("insert failed"));
-        }
         inserted.push(...items.map((item) => [item, options?.tx]));
         return Promise.resolve([]);
       },
@@ -177,7 +177,6 @@ describe("RuntimeServices", () => {
       periodicJobs,
       rescue: () => Promise.resolve(null),
     });
-    failNextInsert = true;
     const controller = new AbortController();
     const running = services.run(controller.signal);
 
@@ -205,6 +204,164 @@ describe("RuntimeServices", () => {
       "tx",
       [["durable", now.subtract({ seconds: 1 }).add({ minutes: 1 })]],
     ]);
+  });
+
+  describe("when periodic jobs fail to insert together", () => {
+    interface Transaction {
+      readonly inserted: string[];
+      readonly upserted: string[];
+    }
+
+    /** Runs the periodic jobs once, and returns what the pass did. */
+    const runPass = async (options: {
+      readonly commit?: () => void;
+      readonly ids: readonly string[];
+      readonly insert?: (ids: readonly string[]) => Promise<void>;
+      readonly timer?: ManualTimer;
+      readonly upsert?: (ids: readonly string[]) => void;
+    }) => {
+      const definition = defineJob<{ id: string }>()({ kind: "periodic" });
+      const committed: Transaction = { inserted: [], upserted: [] };
+      const errors: string[] = [];
+      let transactions = 0;
+      const services = new RuntimeServices({
+        client: {
+          insertMany: async (
+            items: readonly { args: { id: string } }[],
+            { tx }: { tx: Transaction }
+          ) => {
+            const ids = items.map(({ args }) => args.id);
+            await options.insert?.(ids);
+            tx.inserted.push(...ids);
+          },
+        } as unknown as Client,
+        clientId: "leader",
+        driver: {
+          ...serviceDriver(new SharedLeadership()),
+          operationScope: async <T>(
+            _tx: unknown,
+            callback: (tx: unknown) => Promise<T>
+          ) => {
+            transactions++;
+            const tx: Transaction = { inserted: [], upserted: [] };
+            const result = await callback(tx);
+            options.commit?.();
+            committed.inserted.push(...tx.inserted);
+            committed.upserted.push(...tx.upserted);
+            return result;
+          },
+        },
+        emit: () => Promise.resolve(),
+        logger: {
+          error: (_message, fields) => errors.push(String(fields?.["error"])),
+          warn: () => {},
+        },
+        maintenance: {
+          electionIntervalMs: 120_000,
+          jobCleanerIntervalMs: 120_000,
+          queueCleanerIntervalMs: 120_000,
+          rescuerIntervalMs: 120_000,
+          schedulerIntervalMs: 120_000,
+        },
+        now: () => Temporal.Now.instant(),
+        periodicJobStore: {
+          getAll: () => Promise.resolve([]),
+          keepAliveAndReap: () => Promise.resolve(),
+          upsertMany: async (tx, jobs) => {
+            const ids = jobs.map(({ id }) => id);
+            options.upsert?.(ids);
+            (tx as Transaction).upserted.push(...ids);
+            return Promise.resolve();
+          },
+        },
+        periodicJobs: new PeriodicJobs(
+          options.ids.map((id) =>
+            periodicJob({
+              args: { id },
+              every: { hours: 1 },
+              id,
+              job: definition,
+              runOnStart: true,
+            })
+          )
+        ),
+        rescue: () => Promise.resolve(null),
+        ...(options.timer === undefined ? {} : { timer: options.timer }),
+      });
+      const controller = new AbortController();
+      const running = services.run(controller.signal);
+      await waitUntil(() => errors.length > 0);
+      controller.abort();
+      await running;
+      return { committed, errors, transactions };
+    };
+
+    const ids = ["first", "broken", "last"];
+    const rejectBroken = (batch: readonly string[]) => {
+      if (batch.includes("broken")) throw new Error("rejected");
+    };
+
+    it.each([
+      {
+        operation: "insert",
+        options: {
+          insert: async (batch: readonly string[]) => {
+            await Promise.resolve();
+            rejectBroken(batch);
+          },
+        },
+      },
+      { operation: "upsert", options: { upsert: rejectBroken } },
+    ])("drops only the job whose $operation fails", async ({ options }) => {
+      const pass = await runPass({ ids, ...options });
+
+      expect(pass.committed).toEqual({
+        inserted: ["first", "last"],
+        upserted: ["first", "last"],
+      });
+      expect(pass.errors).toEqual([
+        "periodic job broken failed to insert: rejected",
+      ]);
+      expect(pass.transactions).toBe(4);
+    });
+
+    it("names the job when it's the only one that's due", async () => {
+      const pass = await runPass({ ids: ["broken"], upsert: rejectBroken });
+
+      expect(pass.errors).toEqual([
+        "periodic job broken failed to insert: rejected",
+      ]);
+      expect(pass.transactions).toBe(1);
+    });
+
+    it("doesn't insert jobs again after a commit that may have taken effect", async () => {
+      const pass = await runPass({
+        commit: () => {
+          throw new Error("commit failed");
+        },
+        ids,
+      });
+
+      expect(pass.errors).toEqual(["commit failed"]);
+      expect(pass.transactions).toBe(1);
+    });
+
+    it("stops starting inserts once the pass has taken too long", async () => {
+      const timer = new ManualTimer();
+      const pass = await runPass({
+        ids,
+        insert: async () => {
+          await timer.advance(16_000);
+          throw new Error("database is locked");
+        },
+        timer,
+      });
+
+      expect(pass.errors).toEqual([
+        "periodic job first failed to insert: database is locked; no time left for 2 periodic jobs",
+      ]);
+      expect(pass.transactions).toBe(2);
+    });
   });
 
   it.each([

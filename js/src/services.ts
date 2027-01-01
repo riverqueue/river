@@ -9,7 +9,13 @@ import type {
 import { ConfigurationError } from "./errors.js";
 import type { RiverEvent } from "./events.js";
 import type { JobRow } from "./job.js";
-import type { PeriodicJobs, PeriodicJobsStartParams } from "./periodic.js";
+import type {
+  DuePeriodicBatch,
+  DuePeriodicOccurrence,
+  PeriodicJob,
+  PeriodicJobs,
+  PeriodicJobsStartParams,
+} from "./periodic.js";
 import {
   advancePeriodicJobs,
   buildPeriodicInsert,
@@ -47,6 +53,8 @@ import {
 import { PilotOperations } from "./runtime/pilot-operations.js";
 
 const PERIODIC_KEEP_ALIVE_INTERVAL_MS = 10 * 60_000;
+/** How long one pass may go on starting inserts of periodic jobs that are due. */
+const PERIODIC_INSERT_LIMIT_MS = 30_000;
 const LEADER_LOCAL_DEADLINE_SAFETY_MS = 2_000;
 const LEADER_TTL_PADDING_MS = 10_000;
 const LEADER_RESIGN_ATTEMPTS = 3;
@@ -803,11 +811,11 @@ export class RuntimeServices {
         );
       }
     );
-    const items: InsertManyItem[] = [];
+    const items = new Map<DuePeriodicOccurrence, InsertManyItem>();
     for (const occurrence of batch.occurrences) {
       try {
         const item = await abortable(buildPeriodicInsert(occurrence), signal);
-        if (item !== null) items.push(item);
+        if (item !== null) items.set(occurrence, item);
       } catch (error: unknown) {
         if (signal.aborted) throw signal.reason;
         this.#logger.error("River periodic job constructor failed", {
@@ -817,42 +825,128 @@ export class RuntimeServices {
         });
       }
     }
-    if (items.length === 0 && batch.durableUpdates.length === 0) return 0;
-    if (!this.#ownsLeadership(term)) return 0;
+    const deadline = this.#timer.now() + PERIODIC_INSERT_LIMIT_MS;
+    const together = await this.#insertPeriodicBatch(
+      batch,
+      items,
+      term,
+      signal
+    );
+    if (together.error === undefined) return together.inserted;
+    const runs = batch.split();
+    // A failed batch's occurrences are dropped: their next runs have already
+    // advanced, and the schedule continues. The service runner logs the
+    // failure and emits `maintenance_failed`.
+    if (!together.rejected) throw together.error;
+    const rejection = (job: PeriodicJob, cause: Error) =>
+      new Error(
+        `periodic job ${job.id ?? job.job.kind} failed to insert: ${errorMessage(cause)}`,
+        { cause }
+      );
+    const [only] = runs;
+    if (only !== undefined && runs.length === 1) {
+      throw rejection(only.job, together.error);
+    }
+
+    // One of the jobs may be impossible to insert, which would also drop every
+    // other job that's due at the same time as it, so insert each separately.
+    this.#logger.warn(
+      "River periodic jobs failed to insert together; inserting each one separately",
+      { error: errorMessage(together.error), jobs: runs.length }
+    );
+    const errors: Error[] = [];
+    let inserted = 0;
+    for (const [index, run] of runs.entries()) {
+      signal.throwIfAborted();
+      // The failure may also come from the database, such as a lock timeout.
+      // Don't hold up other schedules for long in that case.
+      if (this.#timer.now() >= deadline) {
+        errors.push(
+          new Error(`no time left for ${runs.length - index} periodic jobs`)
+        );
+        break;
+      }
+      const result = await this.#insertPeriodicBatch(
+        run.batch,
+        items,
+        term,
+        signal
+      );
+      inserted += result.inserted;
+      if (result.error === undefined) continue;
+      errors.push(rejection(run.job, result.error));
+      if (!result.rejected) break;
+    }
+    if (errors.length > 0) {
+      throw new AggregateError(
+        errors,
+        errors.map(({ message }) => message).join("; ")
+      );
+    }
+    return inserted;
+  }
+
+  /**
+   * Insert a batch's jobs, with their insert middleware and hooks, and save
+   * its next-run times in one transaction. An error is `rejected` when one of
+   * the jobs may have caused it. Otherwise the transaction couldn't be opened
+   * or committed, and a failed commit may have taken effect, so inserting its
+   * jobs again could duplicate them. SQLite opens the transaction at the first
+   * insert, so waiting too long for its write lock also counts as `rejected`.
+   */
+  async #insertPeriodicBatch(
+    batch: DuePeriodicBatch,
+    itemsByOccurrence: ReadonlyMap<DuePeriodicOccurrence, InsertManyItem>,
+    term: RuntimeLeader,
+    signal: AbortSignal
+  ): Promise<{ error?: Error; inserted: number; rejected: boolean }> {
+    const items = batch.occurrences.flatMap(
+      (occurrence) => itemsByOccurrence.get(occurrence) ?? []
+    );
+    const store = this.#periodicJobStore;
+    const updatedAt = this.#now();
+    const upserts =
+      store === undefined
+        ? []
+        : batch.durableUpdates.map((update) => ({ ...update, updatedAt }));
+    if (
+      (items.length === 0 && upserts.length === 0) ||
+      !this.#ownsLeadership(term)
+    ) {
+      return { inserted: 0, rejected: false };
+    }
+    let rejected = false;
     try {
-      const store = this.#periodicJobStore;
-      const updatedAt = this.#now();
-      const upserts = batch.durableUpdates.map((update) => ({
-        ...update,
-        updatedAt,
-      }));
-      if (store !== undefined && upserts.length > 0) {
-        const scope = this.#driver.operationScope?.bind(this.#driver);
-        if (scope === undefined) {
-          throw new ConfigurationError(
-            "a periodic job store requires a driver with operation scopes"
-          );
-        }
-        // Like River for Go, the batch's jobs (with their insert middleware
-        // and hooks) and their next-run times commit together or not at all.
+      const scope = this.#driver.operationScope?.bind(this.#driver);
+      if (scope !== undefined) {
         await scope(undefined, async (tx) => {
-          if (items.length > 0) await this.#client.insertMany(items, { tx });
-          await store.upsertMany(tx, upserts);
+          try {
+            if (items.length > 0) await this.#client.insertMany(items, { tx });
+            if (upserts.length > 0) await store?.upsertMany(tx, upserts);
+          } catch (error: unknown) {
+            rejected = true;
+            throw error;
+          }
         });
-        if (!signal.aborted && this.#ownsLeadership(term)) {
-          batch.markPersisted();
-        }
-      } else if (items.length > 0) {
+      } else if (upserts.length > 0) {
+        throw new ConfigurationError(
+          "a periodic job store requires a driver with operation scopes"
+        );
+      } else {
         await this.#client.insertMany(items);
       }
-    } catch (error: unknown) {
+    } catch (cause: unknown) {
       if (signal.aborted) throw signal.reason;
-      // Like Go River, drop the batch's occurrences: their next runs have
-      // already advanced, and the schedule continues. The service runner
-      // logs the failure and emits `maintenance_failed`.
-      throw error;
+      const error =
+        cause instanceof Error
+          ? cause
+          : new Error(errorMessage(cause), { cause });
+      return { error, inserted: 0, rejected };
     }
-    return items.length;
+    if (upserts.length > 0 && !signal.aborted && this.#ownsLeadership(term)) {
+      batch.markPersisted();
+    }
+    return { inserted: items.length, rejected: false };
   }
 
   async #keepPeriodicJobsAlive(signal: AbortSignal): Promise<void> {

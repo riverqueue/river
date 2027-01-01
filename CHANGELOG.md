@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a periodic job that can't be inserted, such as one that an insert hook rejects, also stopping other periodic jobs that are due at the same time. Only the failing job now misses its run, and River logs which one it was. [PR #1680](https://github.com/riverqueue/river/pull/1680).
 - Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The job could then resume from the wrong step or cursor. `ResumableSetStepTx` and `ResumableSetStepCursorTx` now return an error when a later attempt has started.

@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a periodic job that can't be inserted, such as one with an invalid queue name, also stopping other periodic jobs that are due at the same time. Only the failing job now misses its run, and River logs which one it was. [PR #1680](https://github.com/riverqueue/river/pull/1680).
+- Fixed a durable periodic job running its last occurrence again after a leadership change, even though its schedule had ended by returning `null`. [PR #1680](https://github.com/riverqueue/river/pull/1680).
 - Fixed large batches of completed jobs being slow to save on Postgres. The time grew with the square of the batch size, so it mostly affected clients that set `completionBatchSize` far above its default of 100. Saving 5,000 jobs now takes about 50 ms instead of 670 ms in our benchmark. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 - Fixed a job's output and metadata being lost on Postgres when the job was rescued at the same moment as its result was being saved. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 - Fixed a job's earlier attempt changing the job when it finished after the same client had started a later attempt with the same number. [PR #1671](https://github.com/riverqueue/river/pull/1671).

@@ -227,6 +227,47 @@ describe("Postgres runtime resilience", () => {
     expect(sorted(worked)).toEqual(sorted([...everyJob, ...everyJob]));
   }, 30_000);
 
+  it("keeps inserting periodic jobs due with one that can't be inserted", async () => {
+    // A schema of its own, so no other test's client contends for leadership.
+    const schema = `${filePrefix}_periodic_rejected`;
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    onTestFinished(async () => {
+      await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    });
+    await migrate(schema);
+    const healthy = defineJob({ kind: "periodic_healthy" });
+    const rejected = defineJob({ kind: "periodic_rejected" });
+    const schedule = {
+      every: { milliseconds: 200 },
+      runOnStart: true,
+    } as const;
+    const client = new Client(new PgDriver(admin, { schema }), {
+      logger: false,
+      periodicJobs: [
+        periodicJob({
+          ...schedule,
+          args: {},
+          job: rejected,
+          options: { queue: "not a valid queue" },
+        }),
+        periodicJob({ ...schedule, args: {}, job: healthy }),
+      ],
+      queues: { default: { maxWorkers: 1 } },
+      workers: new Workers()
+        .add(healthy, () => undefined)
+        .add(rejected, () => undefined),
+    });
+    const count = async (kind: string) =>
+      (await client.jobs.list({ kinds: [kind] })).jobs.length;
+    const running = await client.start();
+    try {
+      await waitFor(async () => (await count("periodic_healthy")) >= 3, 6_000);
+    } finally {
+      await running.stop();
+    }
+    expect(await count("periodic_rejected")).toBe(0);
+  }, 30_000);
+
   it("rejects a non-ISO DateStyle with a configuration error", async () => {
     const url = new URL(TEST_DATABASE_URL);
     url.searchParams.set("options", "-c DateStyle=SQL,DMY");

@@ -199,6 +199,22 @@ export interface DuePeriodicBatch {
   /** Call after this batch's transaction commits, so keep-alive can refresh its registrations. */
   markPersisted(): void;
   readonly occurrences: readonly DuePeriodicOccurrence[];
+  /**
+   * The same occurrences and next-run times as one batch for each periodic
+   * job, so that a job that can't be inserted doesn't hold back the others.
+   */
+  split(): readonly {
+    readonly batch: DuePeriodicBatch;
+    readonly job: PeriodicJob;
+  }[];
+}
+
+/** One job's part of a {@link DuePeriodicBatch}. */
+interface DuePeriodicRun {
+  readonly entry: PeriodicEntry;
+  readonly generation: number;
+  readonly nextRunAt: Temporal.Instant | null;
+  readonly occurrence: DuePeriodicOccurrence | null;
 }
 
 interface RegistryInternals {
@@ -209,6 +225,12 @@ interface RegistryInternals {
 
 /** Go River's margin for inserting occurrences due in the very near future. */
 const DUE_MARGIN = { milliseconds: 100 } as const;
+
+/**
+ * The next run time saved for a job whose schedule has ended: Go's zero time.
+ * It tells the next leader not to run the job again.
+ */
+const SCHEDULE_ENDED = Temporal.Instant.from("0001-01-01T00:00:00Z");
 
 /**
  * @internal Insert options whose `scheduledAt` is a periodic occurrence time
@@ -429,9 +451,7 @@ export function advancePeriodicJobs(
   durableNextRuns: Map<string, Temporal.Instant>,
   onScheduleError: (job: PeriodicJob, error: unknown) => void
 ): DuePeriodicBatch {
-  const occurrences: DuePeriodicOccurrence[] = [];
-  const durableUpdates: { id: string; nextRunAt: Temporal.Instant }[] = [];
-  const entriesToPersist = new Map<PeriodicEntry, number>();
+  const runs: DuePeriodicRun[] = [];
   const dueBefore = now.add(DUE_MARGIN);
   const entries = [...registryInternals(registry).entries.values()].sort(
     (left, right) => left.handle - right.handle
@@ -442,15 +462,17 @@ export function advancePeriodicJobs(
       entry.initialized = true;
       const seeded = id === null ? undefined : durableNextRuns.get(id);
       if (id !== null) durableNextRuns.delete(id);
-      entry.nextRun =
+      const nextRunAt =
         seeded ?? safeNextOccurrence(entry.job, now, onScheduleError);
-      if (id !== null && entry.nextRun !== null) {
-        durableUpdates.push({ id, nextRunAt: entry.nextRun });
-        entriesToPersist.set(entry, entry.generation);
-      }
-      if (entry.job.runOnStart) {
-        occurrences.push({ job: entry.job, scheduledAt: now });
-      }
+      entry.nextRun = unlessEnded(nextRunAt);
+      runs.push({
+        entry,
+        generation: entry.generation,
+        nextRunAt,
+        occurrence: entry.job.runOnStart
+          ? { job: entry.job, scheduledAt: now }
+          : null,
+      });
       continue;
     }
     if (
@@ -459,27 +481,51 @@ export function advancePeriodicJobs(
     ) {
       continue;
     }
-    occurrences.push({ job: entry.job, scheduledAt: entry.nextRun });
-    entry.nextRun = safeNextOccurrence(
+    const occurrence = { job: entry.job, scheduledAt: entry.nextRun };
+    const nextRunAt = safeNextOccurrence(
       entry.job,
       entry.nextRun,
       onScheduleError
     );
-    if (id !== null && entry.nextRun !== null) {
-      durableUpdates.push({ id, nextRunAt: entry.nextRun });
-      entriesToPersist.set(entry, entry.generation);
-    }
+    entry.nextRun = unlessEnded(nextRunAt);
+    runs.push({
+      entry,
+      generation: entry.generation,
+      nextRunAt,
+      occurrence,
+    });
   }
+  return duePeriodicBatch(runs);
+}
+
+function duePeriodicBatch(runs: readonly DuePeriodicRun[]): DuePeriodicBatch {
   return {
-    durableUpdates,
+    durableUpdates: runs.flatMap(({ entry, nextRunAt }) =>
+      entry.job.id === null || nextRunAt === null
+        ? []
+        : [{ id: entry.job.id, nextRunAt }]
+    ),
     markPersisted: () => {
-      for (const [entry, generation] of entriesToPersist) {
+      for (const { entry, generation, nextRunAt } of runs) {
         // Marking a removed entry is harmless because `add` never reuses one.
         // The generation check rejects commits from an earlier leadership term.
-        if (entry.generation === generation) entry.keepAlive = true;
+        if (
+          entry.job.id !== null &&
+          nextRunAt !== null &&
+          entry.generation === generation
+        ) {
+          entry.keepAlive = true;
+        }
       }
     },
-    occurrences,
+    occurrences: runs.flatMap(({ occurrence }) =>
+      occurrence === null ? [] : [occurrence]
+    ),
+    split: () =>
+      runs.map((run) => ({
+        batch: duePeriodicBatch([run]),
+        job: run.entry.job,
+      })),
   };
 }
 
@@ -572,14 +618,27 @@ function everySchedule(interval: DurationInput): PeriodicSchedule {
   });
 }
 
-/** A schedule that throws stops scheduling its job instead of spinning. */
+function unlessEnded(
+  nextRunAt: Temporal.Instant | null
+): Temporal.Instant | null {
+  return nextRunAt === null ||
+    Temporal.Instant.compare(nextRunAt, SCHEDULE_ENDED) === 0
+    ? null
+    : nextRunAt;
+}
+
+/**
+ * Returns {@link SCHEDULE_ENDED} when the schedule has no more runs. A schedule
+ * that throws stops scheduling its job instead of spinning, and returns null so
+ * that nothing is saved and the next leader tries it again.
+ */
 function safeNextOccurrence(
   job: PeriodicJob,
   after: Temporal.Instant,
   onScheduleError: (job: PeriodicJob, error: unknown) => void
 ): Temporal.Instant | null {
   try {
-    return nextOccurrence(job.schedule, after);
+    return nextOccurrence(job.schedule, after) ?? SCHEDULE_ENDED;
   } catch (error: unknown) {
     onScheduleError(job, error);
     return null;
