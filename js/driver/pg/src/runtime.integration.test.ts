@@ -148,6 +148,39 @@ describe("Postgres runtime resilience", () => {
     }
   });
 
+  it("lets another client cancel a job that a graceful stop waits for, like Go", async () => {
+    const name = `${filePrefix}_cancel_while_stopping`;
+    const driver = new PgDriver(admin);
+    const job = defineJob({ kind: name });
+    const client = new Client(driver, {
+      leaderElectionDisabled: true,
+      queues: { [name]: { maxWorkers: 1 } },
+      workers: new Workers().add(
+        job,
+        ({ signal }) =>
+          new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+          })
+      ),
+    });
+    const inserted = await client.insert(job, {}, { queue: name });
+    const run = await client.start();
+    await waitFor(() => run.diagnostics.activeAttempts === 1);
+    const stopped = run.stop();
+
+    // Request cancellation without a notification, which the client could
+    // still receive if it has only begun to stop.
+    await admin.query(
+      `UPDATE river_job SET metadata = metadata || '{"cancel_attempted_at":"2026-01-02T03:04:05Z"}' WHERE id = $1`,
+      [inserted.job.id]
+    );
+
+    await stopped;
+    expect((await client.jobs.get(inserted.job.id))?.state).toBe("cancelled");
+  });
+
   it("keeps args that are any JSON value through every operation", async () => {
     // A schema of its own, so no other test's client contends for leadership.
     const schema = `${filePrefix}_any_json`;
