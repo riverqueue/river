@@ -180,6 +180,22 @@ macro_rules! scenarios {
         }
 
         #[tokio::test(flavor = "multi_thread")]
+        async fn unreadable_running_jobs_are_reported_as_running() {
+            let fixture = Fixture::new().await;
+            let client = fixture.builder().build().unwrap();
+            let id = client.insert(DeletionArgs {}).await.unwrap().id();
+            // A job's metadata must be an object.
+            fixture
+                .update_job("metadata = '[1]', state = 'running'")
+                .await;
+
+            assert!(client.jobs().get(id).await.is_err());
+            let error = client.jobs().delete(id).await.unwrap_err();
+            assert!(matches!(error, Error::JobRunning), "{error}");
+            fixture.cleanup().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
         async fn failed_hooks_roll_back_the_deletion() {
             let fixture = Fixture::new().await;
             let client = fixture.pilot_client(true);
@@ -271,6 +287,16 @@ mod postgres {
             self.schema.pool.begin().await.unwrap()
         }
 
+        async fn update_job(&self, set: &str) {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {} SET {set}",
+                self.schema.table("river_job")
+            )))
+            .execute(&self.schema.pool)
+            .await
+            .unwrap();
+        }
+
         async fn ids(&self, table: &str, column: &str) -> Vec<i64> {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT {column} FROM {} ORDER BY {column}",
@@ -338,6 +364,13 @@ mod sqlite {
 
         async fn begin(&self) -> Transaction<'static, Sqlite> {
             self.pool.begin_with("BEGIN IMMEDIATE").await.unwrap()
+        }
+
+        async fn update_job(&self, set: &str) {
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE river_job SET {set}")))
+                .execute(&self.pool)
+                .await
+                .unwrap();
         }
 
         async fn ids(&self, sql: &'static str) -> Vec<i64> {

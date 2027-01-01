@@ -5,7 +5,11 @@
 
 mod support;
 
-use std::{convert::Infallible, time::Duration};
+use std::{
+    convert::Infallible,
+    future::{Future, IntoFuture},
+    time::Duration,
+};
 
 use riverqueue::{
     Client, Error, Job, JobArgs, JobState, QueueConfig, WorkContext, WorkOutcome, Workers,
@@ -213,6 +217,127 @@ async fn concurrent_retry_loser_returns_the_committed_row() {
         .unwrap();
     assert_eq!(loser.state, JobState::Available);
     assert_eq!(loser.finalized_at, None);
+
+    database.cleanup().await;
+}
+
+/// Runs `request` while another transaction holds the jobs that `change`
+/// changes, and commits that transaction once the request waits for it. The
+/// request's snapshot is then from before the change.
+async fn change_while_waiting<T>(
+    database: &PostgresSchema,
+    change: String,
+    request: impl Future<Output = T>,
+) -> T {
+    let mut changing = database.pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *changing)
+        .await
+        .unwrap();
+    let changed = sqlx::query(sqlx::AssertSqlSafe(change))
+        .execute(&mut *changing)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    let commit = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        changing.commit().await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(request, commit).0
+    })
+    .await
+    .expect("the request waits for the change and then finishes")
+}
+
+/// What another client does to a job in the tests below.
+fn claim(database: &PostgresSchema, id: i64) -> String {
+    format!(
+        "UPDATE {} SET state = 'running', attempt = attempt + 1, attempted_at = now() \
+         WHERE id = {id}",
+        database.table("river_job")
+    )
+}
+
+fn complete(database: &PostgresSchema, id: i64) -> String {
+    format!(
+        "UPDATE {} SET state = 'completed', finalized_at = now() WHERE id = {id}",
+        database.table("river_job")
+    )
+}
+
+fn delete(database: &PostgresSchema, id: i64) -> String {
+    format!(
+        "DELETE FROM {} WHERE id = {id}",
+        database.table("river_job")
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_sees_a_concurrent_change() {
+    let database = PostgresSchema::new("rpp_delete_change").await;
+    let client = insert_only_client(&database);
+    let request = |id| client.jobs().delete(id).into_future();
+
+    let id = insert_raw_job(&database, "available", None).await;
+    let error = change_while_waiting(&database, claim(&database, id), request(id))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::JobRunning), "{error}");
+
+    // The same job finishes.
+    let deleted = change_while_waiting(&database, complete(&database, id), request(id))
+        .await
+        .unwrap();
+    assert_eq!(deleted.state, JobState::Completed);
+    let error = client.jobs().get(id).await.unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error}");
+
+    let id = insert_raw_job(&database, "available", None).await;
+    let error = change_while_waiting(&database, delete(&database, id), request(id))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error}");
+
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_sees_a_concurrent_change() {
+    let database = PostgresSchema::new("rpp_retry_change").await;
+    let client = insert_only_client(&database);
+    let request = |id| client.jobs().retry(id).into_future();
+
+    let id = insert_raw_job(&database, "retryable", None).await;
+    let job = change_while_waiting(&database, claim(&database, id), request(id))
+        .await
+        .unwrap();
+    assert_eq!((job.state, job.attempt), (JobState::Running, 1));
+
+    // The same job finishes, so it's worked again.
+    let job = change_while_waiting(&database, complete(&database, id), request(id))
+        .await
+        .unwrap();
+    assert_eq!(job.state, JobState::Available);
+    assert_eq!(job.finalized_at, None);
+
+    let error = change_while_waiting(&database, delete(&database, id), request(id))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error}");
 
     database.cleanup().await;
 }

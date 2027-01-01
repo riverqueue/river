@@ -23,6 +23,9 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ### Fixed
 
+- Fixed retrying a job on Postgres doing nothing if the job finished while the retry waited for it. The job is now retried. [PR #1658](https://github.com/riverqueue/river/pull/1658).
+- Fixed listing and bulk deleting jobs on Postgres reading much of `river_job` even when filtering by a few IDs, which got slower as the table grew. Queries now contain only the filters in use, so that Postgres can use an index once it reuses a query's plan. SQLite can now use an index to list finalized jobs of one state in order of `finalized_at`. [PR #1658](https://github.com/riverqueue/river/pull/1658).
+- Fixed listing or bulk deleting more than about 32,000 jobs by ID on SQLite failing with "too many SQL variables". Bulk deletes now use one statement instead of one for each job. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Fixed invalid tags that middleware or an `insert_begin` hook added to a job being inserted. They're now rejected like any others. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Fixed one job's result that the database can't store, such as output containing a NUL character on Postgres, keeping other jobs that finished at about the same time `running`. The other results are now stored, and the rejected one is logged and left for the job to be rescued. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - Fixed stuck jobs not being rescued while any one of them had a retry delay or timestamp too large to represent, or a `river:rescue_count` in its metadata that isn't a small integer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
