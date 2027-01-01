@@ -9,7 +9,15 @@
 mod support;
 
 use jiff::{SignedDuration as Duration, Timestamp};
-use riverqueue::{Client, JobListCursor, JobListOrderBy, JobListParams, JobState, SortDirection};
+use riverqueue::{
+    Client, InsertOpts, JobArgs, JobDeleteManyParams, JobListCursor, JobListOrderBy, JobListParams,
+    JobState, SortDirection,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, JobArgs, Serialize)]
+#[river(kind = "job_list_tags")]
+struct TagArgs {}
 
 /// A job to seed, with the time fields job lists order by.
 #[derive(Clone, Copy)]
@@ -236,6 +244,103 @@ macro_rules! scenarios {
             )
             .await;
 
+            fixture.cleanup().await;
+        }
+
+        /// A bulk delete picks and returns jobs in the list's order, and isn't
+        /// limited by how many parameters a statement can have.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn deletes_in_list_order() {
+            for (direction, want) in [
+                (SortDirection::Ascending, [2, 1, 4]),
+                (SortDirection::Descending, [5, 0, 4]),
+            ] {
+                let fixture = Fixture::new().await;
+                let ids = fixture
+                    .insert(&[
+                        Seed::new(JobState::Available),
+                        Seed::new(JobState::Completed).finalized(at(Duration::from_secs(1))),
+                        Seed::new(JobState::Completed).finalized(now()),
+                        Seed::new(JobState::Running),
+                        Seed::new(JobState::Completed).finalized(at(Duration::from_secs(1))),
+                        Seed::new(JobState::Available),
+                    ])
+                    .await;
+                let params = JobListParams::default()
+                    .ids(1..=40_000)
+                    .states([JobState::Completed, JobState::Running, JobState::Available])
+                    .order_by(JobListOrderBy::Time)
+                    .direction(direction)
+                    .limit(3);
+
+                let deleted = fixture
+                    .client
+                    .jobs()
+                    .delete_many(JobDeleteManyParams::matching(params))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    deleted.iter().map(|job| job.id).collect::<Vec<_>>(),
+                    want.map(|index: usize| ids[index])
+                );
+                let left = fixture
+                    .client
+                    .jobs()
+                    .list(JobListParams::default())
+                    .await
+                    .unwrap();
+                assert_eq!(left.jobs.len(), 3);
+
+                fixture.cleanup().await;
+            }
+        }
+
+        /// Lists jobs with each filter on its own and together with others.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn filters_by_tags() {
+            let fixture = Fixture::new().await;
+            let mut ids = Vec::new();
+            for tags in [&["one", "two"][..], &["two", "three"], &[]] {
+                let inserted = fixture
+                    .client
+                    .insert(TagArgs {})
+                    .opts(InsertOpts::default().with_tags(tags.iter().copied()))
+                    .await
+                    .unwrap();
+                ids.push(inserted.id());
+            }
+            let list = async |params: JobListParams| {
+                let listed = fixture.client.jobs().list(params).await.unwrap();
+                listed
+                    .jobs
+                    .iter()
+                    .map(|job| ids.iter().position(|id| *id == job.id).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let params = JobListParams::default;
+            assert_eq!(list(params()).await, [0, 1, 2]);
+            assert_eq!(list(params().tags_all(["two"])).await, [0, 1]);
+            assert_eq!(list(params().tags_all(["two", "one"])).await, [0]);
+            assert_eq!(list(params().tags_any(["one", "three"])).await, [0, 1]);
+            assert_eq!(list(params().tags_any(["three", "four"])).await, [1]);
+            assert_eq!(
+                list(
+                    params()
+                        .kinds(["job_list_tags"])
+                        .queues(["default"])
+                        .priorities([1])
+                        .states([JobState::Available])
+                        .tags_all(["two"])
+                        .tags_any(["one"])
+                )
+                .await,
+                [0]
+            );
+            assert!(
+                list(params().kinds(["other"]).tags_all(["two"]))
+                    .await
+                    .is_empty()
+            );
             fixture.cleanup().await;
         }
     };

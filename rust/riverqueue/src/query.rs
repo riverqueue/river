@@ -660,6 +660,19 @@ impl JobListKeyset {
         };
         format!("{} {direction}{nulls}, id {direction}", field.column())
     }
+
+    /// Sorts jobs like [`order_sql`](Self::order_sql), for SQLite, which
+    /// can't order the rows that a `DELETE` returns.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sort(&self, jobs: &mut [JobRow]) {
+        jobs.sort_by_key(|job| {
+            let time = self.time_field.and_then(|field| field.value(job));
+            (time.is_none(), time, job.id)
+        });
+        if self.direction == SortDirection::Descending {
+            jobs.reverse();
+        }
+    }
 }
 
 /// A piece of a job list cursor condition.
