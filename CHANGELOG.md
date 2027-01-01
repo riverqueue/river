@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `Client.JobDelete` and `Client.JobRetry` on Postgres going by an outdated row when another transaction was changing the job at the same time. [PR #1658](https://github.com/riverqueue/river/pull/1658).
+
+  `JobDelete` could report a job as deleted although a client had just started working it, or return a job that another client had already deleted. If a running job finished just then, `JobDelete` still returned `ErrJobRunning`, and `JobRetry` returned the finished job without retrying it. Both now go by the job as the other transaction left it. `JobDeleteMany` also returned a job as it was before such a change, and now returns it as it was deleted.
 - Fixed jobs inserted on Postgres from a host whose clock is ahead of the database's not being worked until the database's clock caught up. Jobs inserted without a `ScheduledAt` now get the database's time as `created_at` and `scheduled_at`, like with SQLite, and no longer the inserting host's. In a transaction, that's the time at which the transaction started. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Fixed one job whose result the database rejects keeping other finished jobs `running`, and being reworked after the client stopped. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 
