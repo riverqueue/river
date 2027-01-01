@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Otherwise, change tests that match or read the stored form to use the producer's arguments. For example, if a plugin stores `{ id: 42 }` as `{ value: 42 }`, match `{ args: { id: 42 } }`. Check `requireNotInserted` and `requireNotInsertedInDatabase` by hand: if they look for the stored form, they now pass even when the job was inserted. Pass the database assertions the River client itself, because a wrapper such as `{ jobs: client.jobs }` hides its plugins.
 - Large batches of completed jobs are now saved faster on Postgres. The time grew with the square of the batch size, so it mostly affected clients that set `completionBatchSize` far above its default of 100. Saving 5,000 jobs now takes about 50 ms instead of 670 ms in our benchmark. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+- Inserting many jobs at once on Postgres no longer takes disproportionately longer with more jobs, including through the Prisma and Knex drivers. 10,000 jobs took six seconds, and now take half a second. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 
 ### Fixed
 

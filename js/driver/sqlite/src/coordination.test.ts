@@ -550,7 +550,7 @@ describe("SqliteDriver connection coordination", () => {
     ).toEqual({ count: 0 });
   });
 
-  test("leaves a failed operation's writes for the caller transaction to roll back", async () => {
+  test("leaves the caller's transaction open after a failed operation", async () => {
     const { database, driver } = await fileSetup();
     database.exec(
       `CREATE TRIGGER fail_insert BEFORE INSERT ON river_job
@@ -559,8 +559,8 @@ describe("SqliteDriver connection coordination", () => {
     );
 
     // Like River for Go, River opens no savepoint in the caller's
-    // transaction: the batch's first row stays in it next to the caller's
-    // earlier work until the caller rolls back.
+    // transaction. The failed statement inserts none of its jobs, and the
+    // caller's earlier work stays until the caller rolls back.
     const rollback = new Error("roll back");
     await expect(
       transaction(database, async (tx) => {
@@ -578,13 +578,12 @@ describe("SqliteDriver connection coordination", () => {
           message: expect.stringContaining("insert failed"),
         });
         expect((await driver.jobGet(1n, { tx }))?.kind).toBe("before");
-        expect((await driver.jobGet(2n, { tx }))?.kind).toBe("partial");
+        expect(await driver.jobGet(2n, { tx })).toBeNull();
         throw rollback;
       })
     ).rejects.toBe(rollback);
 
     expect(await driver.jobGet(1n)).toBeNull();
-    expect(await driver.jobGet(2n)).toBeNull();
   });
 
   test("shares an in-memory database between River and connect() handles", async () => {

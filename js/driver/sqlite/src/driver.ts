@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync, type DatabaseSyncOptions } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -153,16 +154,43 @@ const UNIQUE_STATE_MATCH_SQL = `
     WHEN 'scheduled' THEN unique_states & (1 << 7)
     ELSE 0
   END >= 1`;
-const INSERT_COLUMNS_SQL = `
-  id, args, attempt, attempted_at, attempted_by, created_at, errors,
-  finalized_at, kind, max_attempts, metadata, priority, queue,
-  scheduled_at, state, tags, unique_key, unique_states`;
-// Like River for Go, a row without a creation or scheduled time takes the
-// database's current time, the same for both within one statement.
-const INSERT_VALUES_SQL = `
-  ?, jsonb(?), ?, ?, jsonb(?), coalesce(?, datetime('now', 'subsec')),
-  jsonb(?), ?, ?, ?, jsonb(?), ?, ?, coalesce(?, datetime('now', 'subsec')),
-  ?, jsonb(?), ?, ?`;
+// Like Go's JobInsertFastMany, plus the columns that only a test or a pilot sets.
+// Arguments can be any JSON value, so they're read with `->`, which keeps its
+// type. A row without a creation or scheduled time takes the database's current
+// time, the same for all rows of the statement.
+const INSERT_SQL = `
+  INSERT INTO river_job (
+    id, args, attempt, attempted_at, attempted_by, created_at, errors,
+    finalized_at, kind, max_attempts, metadata, priority, queue,
+    scheduled_at, state, tags, unique_key, unique_states
+  )
+  SELECT
+    cast(json_extract(value, '$.id') AS integer),
+    jsonb(value -> '$.args'),
+    cast(json_extract(value, '$.attempt') AS integer),
+    cast(json_extract(value, '$.attempted_at') AS text),
+    jsonb(json_extract(value, '$.attempted_by')),
+    coalesce(cast(json_extract(value, '$.created_at') AS text), datetime('now', 'subsec')),
+    jsonb(json_extract(value, '$.errors')),
+    cast(json_extract(value, '$.finalized_at') AS text),
+    cast(json_extract(value, '$.kind') AS text),
+    cast(json_extract(value, '$.max_attempts') AS integer),
+    jsonb(json_extract(value, '$.metadata')),
+    cast(json_extract(value, '$.priority') AS integer),
+    cast(json_extract(value, '$.queue') AS text),
+    coalesce(cast(json_extract(value, '$.scheduled_at') AS text), datetime('now', 'subsec')),
+    cast(json_extract(value, '$.state') AS text),
+    jsonb(json_extract(value, '$.tags')),
+    unhex(json_extract(value, '$.unique_key')),
+    cast(json_extract(value, '$.unique_states') AS integer)
+  FROM json_each(?)
+  WHERE true
+  ON CONFLICT (unique_key)
+    WHERE unique_key IS NOT NULL
+      AND unique_states IS NOT NULL
+      AND ${UNIQUE_STATE_MATCH_SQL}
+    DO UPDATE SET kind = river_job.kind
+  RETURNING ${JOB_COLUMNS}`;
 
 /**
  * Deterministic clock and sleep used by tests. Not part of the public API.
@@ -927,9 +955,13 @@ export class SqliteRuntime implements RuntimeDriver<
     // Validate before writing, so invalid input writes nothing even in a
     // caller's transaction.
     const values = this.#normalizeInsert(params);
-    return this.#write("insert", options, (database) =>
-      this.#insertRow<TArgs>(database, values)
-    );
+    return this.#write("insert", options, (database) => {
+      const [result] = insertRows<TArgs>(database, [values]);
+      if (result === undefined) {
+        throw databaseError("insert", "SQLite insert returned no River job");
+      }
+      return result;
+    });
   }
 
   /**
@@ -958,7 +990,7 @@ export class SqliteRuntime implements RuntimeDriver<
     // writes nothing even in a caller's transaction.
     const values = params.map((item) => this.#normalizeInsert(item));
     return this.#write("insert_many", options, (database) =>
-      values.map((item) => this.#insertRow(database, item))
+      insertRows(database, values)
     );
   }
 
@@ -1826,35 +1858,6 @@ export class SqliteRuntime implements RuntimeDriver<
     return this.#databaseOperation(operation, () => callback(this.#connection));
   }
 
-  #insertRow<TArgs extends SqliteJsonValue>(
-    database: DatabaseSync,
-    values: InsertValues
-  ): SqliteInsertResult<TArgs> {
-    const raw = resultStatement(
-      database,
-      `
-      INSERT INTO river_job (${INSERT_COLUMNS_SQL})
-      VALUES (${INSERT_VALUES_SQL})
-      ON CONFLICT (unique_key)
-        WHERE unique_key IS NOT NULL
-          AND unique_states IS NOT NULL
-          AND ${UNIQUE_STATE_MATCH_SQL}
-        DO UPDATE SET kind = river_job.kind
-      RETURNING ${JOB_COLUMNS}
-      `
-    ).get(...insertBindings(values));
-    if (raw === undefined) {
-      throw databaseError("insert", "SQLite insert returned no River job");
-    }
-
-    // Go's returning SQLite insert tags every row with a nonce, including
-    // non-unique rows, and keeps it in stored and returned metadata. A
-    // different nonce means the upsert returned an existing unique job.
-    const job = decodeJobRowPartial(raw).job as SqliteJobRow<TArgs>;
-    const duplicate = job.metadata[UNIQUE_NONCE_KEY] !== values.uniqueNonce;
-    return { job, status: duplicate ? "duplicate" : "inserted" };
-  }
-
   /**
    * Whether an application handle is on this driver's database: one River
    * knows (the handle it was created with, or one from `connect()`), or one
@@ -2562,29 +2565,70 @@ function getJob(
     : decodeJobRow(raw);
 }
 
-function insertBindings(
-  values: InsertValues
-): (bigint | number | string | Uint8Array | null)[] {
-  return [
-    values.id,
-    values.args,
-    values.attempt,
-    values.attemptedAt,
-    values.attemptedBy,
-    values.createdAt,
-    values.errors,
-    values.finalizedAt,
-    values.kind,
-    values.maxAttempts,
-    values.metadata,
-    values.priority,
-    values.queue,
-    values.scheduledAt,
-    values.state,
-    values.tags,
-    values.uniqueKey,
-    values.uniqueStates,
-  ];
+/**
+ * Insert jobs with one statement, which returns a row for each. SQLite doesn't
+ * promise their order, so each job's row is found by its nonce, or by its
+ * unique key if that returned an existing job.
+ */
+function insertRows<TArgs extends SqliteJsonValue>(
+  database: DatabaseSync,
+  values: readonly InsertValues[]
+): SqliteInsertResult<TArgs>[] {
+  const rows = resultStatement(database, INSERT_SQL).all(
+    `[${values.map(encodeInsertValues).join(",")}]`
+  );
+  const byNonce = new Map<unknown, SqliteJobRow<TArgs>>();
+  const byUniqueKey = new Map<string, SqliteJobRow<TArgs>>();
+  for (const raw of rows) {
+    const job = decodeJobRowPartial(raw).job as SqliteJobRow<TArgs>;
+    byNonce.set(job.metadata[UNIQUE_NONCE_KEY], job);
+    if (job.uniqueKey !== null) byUniqueKey.set(hex(job.uniqueKey), job);
+  }
+  return values.map(({ uniqueKey, uniqueNonce }) => {
+    // Go's returning SQLite insert tags every row with a nonce, including
+    // non-unique rows, and keeps it in stored and returned metadata.
+    const inserted = byNonce.get(uniqueNonce);
+    if (inserted !== undefined) return { job: inserted, status: "inserted" };
+    const existing =
+      uniqueKey === null ? undefined : byUniqueKey.get(hex(uniqueKey));
+    if (existing === undefined) {
+      throw databaseError(
+        "insert",
+        `SQLite returned ${rows.length} rows for ${values.length} inserts`
+      );
+    }
+    return { job: existing, status: "duplicate" };
+  });
+}
+
+function hex(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("hex");
+}
+
+/** One job of the JSON array that {@link INSERT_SQL} reads. */
+function encodeInsertValues(values: InsertValues): string {
+  const rest = JSON.stringify({
+    attempt: values.attempt,
+    attempted_at: values.attemptedAt,
+    attempted_by: values.attemptedBy,
+    created_at: values.createdAt,
+    errors: values.errors,
+    finalized_at: values.finalizedAt,
+    id: values.id?.toString(10),
+    kind: values.kind,
+    max_attempts: values.maxAttempts,
+    metadata: values.metadata,
+    priority: values.priority,
+    queue: values.queue,
+    scheduled_at: values.scheduledAt,
+    state: values.state,
+    tags: values.tags,
+    unique_key: values.uniqueKey === null ? null : hex(values.uniqueKey),
+    unique_states:
+      values.uniqueStates === null ? null : Number(values.uniqueStates),
+  });
+  // The arguments are already JSON, whose numbers parsing could round.
+  return `{"args":${values.args},${rest.slice(1)}`;
 }
 
 function insertNotification(
