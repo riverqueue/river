@@ -53,24 +53,62 @@ module River::Driver
       runtime_execute("SELECT pg_notify(current_schema() || '.river_insert', payload) FROM (VALUES #{payloads}) AS notifications(payload)")
     end
 
+    # A cancellation that arrives while another transaction changes the job applies
+    # to what that transaction leaves behind. On Postgres, that takes locking the
+    # row before looking at its state.
     def job_cancel(id, now: nil)
-      original_id = Integer(id)
+      id = Integer(id)
+      assignments = <<~SQL
+        state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
+        finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE #{runtime_now(now)} END,
+        metadata = #{runtime_merge_metadata("cancel_attempted_at" => (now || Time.now.utc).iso8601(6))}
+      SQL
+      cancellable = "state NOT IN ('cancelled', 'completed', 'discarded') AND finalized_at IS NULL"
+
+      # Other engines interrupt running workers through the notification; the
+      # durable marker remains Ruby's polling fallback.
+      if runtime_postgres?
+        payload = "json_build_object('action', 'cancel', 'job_id', id, 'queue', queue)::text"
+        notify = "pg_notify(concat(current_schema(), '.river_control'), #{payload})" if postgres_capabilities.supports_listen_notify
+        # In a transaction, an error about a job that can't be read undoes the change.
+        return transaction do
+          runtime_query_jobs(<<~SQL).first
+            WITH locked_job AS (
+              SELECT id, queue, state, finalized_at
+              FROM river_job
+              WHERE river_job.id = #{id}
+              FOR UPDATE
+            ),
+            notification AS (
+              SELECT id, #{notify || "NULL"}
+              FROM locked_job
+              WHERE #{cancellable}
+            ),
+            updated_job AS (
+              UPDATE river_job
+              SET #{assignments}
+              FROM notification
+              WHERE river_job.id = notification.id
+              RETURNING river_job.*
+            )
+            SELECT * FROM (
+              SELECT *
+              FROM river_job
+              WHERE id = #{id}
+              FOR UPDATE
+            ) AS fallback_job
+            WHERE fallback_job.id NOT IN (SELECT id FROM updated_job)
+            UNION
+            SELECT *
+            FROM updated_job
+          SQL
+        end
+      end
+
       transaction do
-        updated = runtime_query_jobs(<<~SQL).first
-          UPDATE river_job
-          SET state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
-              finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE #{runtime_now(now)} END,
-              metadata = #{runtime_merge_metadata("cancel_attempted_at" => (now || Time.now.utc).iso8601(6))}
-          WHERE id = #{original_id}
-            AND state NOT IN ('cancelled', 'completed', 'discarded')
-            AND finalized_at IS NULL
-          RETURNING #{runtime_job_columns}
-        SQL
-        row = updated || job_get_by_id(original_id)
-        # Other engines interrupt running workers through this notification;
-        # the durable marker remains Ruby's polling fallback.
-        runtime_notify("river_control", action: "cancel", job_id: row.id, queue: row.queue) if updated
-        row
+        updated = runtime_query_jobs("UPDATE river_job SET #{assignments} WHERE id = #{id} AND #{cancellable} RETURNING #{runtime_job_columns}").first
+        runtime_notify("river_control", action: "cancel", job_id: id, queue: updated.queue) if updated
+        updated || job_get_by_id(id)
       end
     end
 
@@ -95,9 +133,37 @@ module River::Driver
       SQL
     end
 
+    # Deletes a job, or returns it if it's running. What decides is the state that
+    # other transactions leave it in, as with job_cancel.
     def job_delete(id)
-      deleted = runtime_query_jobs("DELETE FROM river_job WHERE id = #{Integer(id)} AND state != 'running' RETURNING #{runtime_job_columns}").first
-      deleted || job_get_by_id(id)
+      id = Integer(id)
+      # In a transaction, an error about a job that can't be read undoes the deletion,
+      # and the job can't finish between SQLite's two statements.
+      transaction do
+        next runtime_query_jobs(<<~SQL).first if runtime_postgres?
+          WITH job_to_delete AS (
+            SELECT *
+            FROM river_job
+            WHERE river_job.id = #{id}
+            FOR UPDATE
+          ),
+          deleted_job AS (
+            DELETE FROM river_job
+            USING job_to_delete
+            WHERE river_job.id = job_to_delete.id
+              AND job_to_delete.state != 'running'
+            RETURNING river_job.*
+          )
+          SELECT *
+          FROM job_to_delete
+          WHERE id NOT IN (SELECT id FROM deleted_job)
+          UNION
+          SELECT *
+          FROM deleted_job
+        SQL
+
+        runtime_query_jobs("DELETE FROM river_job WHERE id = #{id} AND state != 'running' RETURNING #{runtime_job_columns}").first || job_get_by_id(id)
+      end
     end
 
     # Skips jobs that another transaction has locked, such as to retry them.
@@ -144,17 +210,31 @@ module River::Driver
     end
 
     def job_delete_many(params)
+      where, order_by = runtime_job_list_clauses(params, for_delete: true)
+      jobs_to_delete = "FROM river_job #{where} ORDER BY #{order_by} LIMIT #{params.limit}"
       transaction do
-        jobs = runtime_job_list(params, for_delete: true)
-        next [] if jobs.empty?
-
-        ids = jobs.map(&:id)
-        deleted = runtime_returning_ids(<<~SQL)
-          DELETE FROM river_job
-          WHERE id IN (#{ids.join(",")}) AND state != 'running'
-          RETURNING id
+        next runtime_query_jobs(<<~SQL) if runtime_postgres?
+          WITH jobs_to_delete AS (
+            SELECT *
+            #{jobs_to_delete}
+            FOR UPDATE SKIP LOCKED
+          ),
+          deleted_jobs AS (
+            DELETE FROM river_job
+            WHERE id IN (SELECT id FROM jobs_to_delete)
+            RETURNING *
+          )
+          SELECT *
+          FROM deleted_jobs
+          ORDER BY #{order_by}
         SQL
-        jobs.select { |job| deleted.include?(job.id) }
+
+        # SQLite doesn't return deleted rows in a given order.
+        jobs = runtime_query_jobs("DELETE FROM river_job WHERE id IN (SELECT id #{jobs_to_delete}) RETURNING #{runtime_job_columns}")
+        with_value, without_value = jobs.sort_by(&:id).partition(&params.sort_by)
+        [with_value.sort_by { |job| [job.public_send(params.sort_by), job.id] }, without_value].flat_map do |sorted|
+          (params.sort_order == :asc) ? sorted : sorted.reverse
+        end
       end
     end
 
@@ -248,42 +328,21 @@ module River::Driver
       nil
     end
 
+    # Makes a job available, unless it's running or already due. What decides is
+    # the state that other transactions leave it in, as with job_cancel.
     def job_retry(id, now: nil)
-      retryable = "state != 'running' AND (state != 'available' OR scheduled_at > #{runtime_now(now)})"
-      job, at_limit = transaction do
-        # Check the counter in the write itself so a concurrent claim cannot
-        # advance it between validation and the update.
-        updated = runtime_query_jobs(<<~SQL).first
-          UPDATE river_job
-          SET state = 'available',
-              max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END,
-              metadata = #{runtime_postgres? ? "metadata - 'cancel_attempted_at'" : "jsonb_remove(metadata, '$.cancel_attempted_at')"},
-              finalized_at = NULL,
-              scheduled_at = #{runtime_now(now)}
-          WHERE id = #{Integer(id)}
-            AND #{retryable}
-            AND attempt < #{River::MAX_ATTEMPTS_LIMIT}
-          RETURNING #{runtime_job_columns}
-        SQL
-        if updated
-          runtime_notify("river_insert", queue: updated.queue)
-          next [updated, false]
-        end
+      id = Integer(id)
+      retryable = "state != 'running' AND NOT (state = 'available' AND scheduled_at < #{runtime_now(now)})"
+      # An error rolls the change back, including one about a job that can't be read.
+      transaction do
+        row = runtime_postgres? ? runtime_retry_postgres(id, now, retryable) : runtime_retry_sqlite(id, now, retryable)
+        next unless row
+        raise ArgumentError, "cannot retry a job with #{River::MAX_ATTEMPTS_LIMIT} or more attempts" if runtime_value(row, :outcome) == "at_limit"
 
-        # The database decides whether the counter is all that prevented the
-        # retry, since only it knows whether the job was already due. Read that
-        # with the job, so that both describe the same version of the row.
-        row = runtime_query_rows(<<~SQL).first
-          SELECT #{runtime_job_columns},
-            CASE WHEN #{retryable} AND attempt >= #{River::MAX_ATTEMPTS_LIMIT} THEN 1 ELSE 0 END AS at_limit
-          FROM river_job
-          WHERE id = #{Integer(id)}
-        SQL
-        row ? [runtime_decode_job(row), runtime_value(row, :at_limit).to_i == 1] : [nil, false]
+        job = runtime_decode_job(row)
+        runtime_notify("river_insert", queue: job.queue) if runtime_value(row, :outcome) == "retried"
+        job
       end
-      raise ArgumentError, "cannot retry a job with #{River::MAX_ATTEMPTS_LIMIT} or more attempts" if at_limit
-
-      job
     end
 
     # Makes due scheduled and retryable jobs available. A job is discarded
@@ -795,7 +854,12 @@ module River::Driver
       "attempt = #{Integer(job.attempt)} AND attempted_at IS NOT DISTINCT FROM #{runtime_nullable_time(job.attempted_at)}"
     end
 
-    private def runtime_job_list(params, for_delete: false)
+    private def runtime_job_list(params)
+      where, order_by = runtime_job_list_clauses(params)
+      runtime_job_rows("#{where} ORDER BY #{order_by} LIMIT #{params.limit}")
+    end
+
+    private def runtime_job_list_clauses(params, for_delete: false)
       clauses = [] #: Array[String]
       clauses << "state != 'running'" if for_delete
       clauses << runtime_cursor_clause(params) if params.after
@@ -822,12 +886,8 @@ module River::Driver
       end
 
       where = clauses.empty? ? "" : "WHERE #{clauses.join(" AND ")}"
-      runtime_job_rows(<<~SQL)
-        #{where}
-        ORDER BY #{params.sort_by} #{params.sort_order.to_s.upcase}#{null_order}, id #{params.sort_order.to_s.upcase}
-        LIMIT #{params.limit}
-        #{"FOR UPDATE SKIP LOCKED" if for_delete && runtime_postgres?}
-      SQL
+      order = params.sort_order.to_s.upcase
+      [where, "#{params.sort_by} #{order}#{null_order}, id #{order}"]
     end
 
     # Use this only for state checks on mutations already targeted by ID.
@@ -1190,6 +1250,66 @@ module River::Driver
       runtime_execute("UPDATE river_job SET state = 'available' WHERE id IN (#{available.join(",")})") unless available.empty?
 
       rows.map { |row| runtime_value(row, :queue) }
+    end
+
+    private def runtime_retry_assignments(now)
+      <<~SQL
+        state = 'available',
+        max_attempts = CASE WHEN river_job.attempt = river_job.max_attempts THEN river_job.max_attempts + 1 ELSE river_job.max_attempts END,
+        finalized_at = NULL,
+        metadata = #{runtime_postgres? ? "river_job.metadata - 'cancel_attempted_at'" : "jsonb_remove(metadata, '$.cancel_attempted_at')"},
+        scheduled_at = #{runtime_now(now)}
+      SQL
+    end
+
+    # The attempt limit is checked along with the rest so that it only matters for
+    # a job that could be retried otherwise. Only the database knows whether a job
+    # is already due.
+    private def runtime_retry_postgres(id, now, retryable)
+      runtime_query_rows(<<~SQL).first
+        WITH job_to_update AS (
+          SELECT *
+          FROM river_job
+          WHERE river_job.id = #{id}
+          FOR UPDATE
+        ),
+        retryable_job AS (
+          SELECT id
+          FROM job_to_update
+          WHERE #{retryable}
+        ),
+        updated_job AS (
+          UPDATE river_job
+          SET #{runtime_retry_assignments(now)}
+          FROM job_to_update
+          WHERE river_job.id = job_to_update.id
+            AND job_to_update.id IN (SELECT id FROM retryable_job)
+            AND job_to_update.attempt < #{River::MAX_ATTEMPTS_LIMIT}
+          RETURNING river_job.*
+        )
+        SELECT *, CASE WHEN id IN (SELECT id FROM retryable_job) THEN 'at_limit' ELSE 'unchanged' END AS outcome
+        FROM job_to_update
+        WHERE id NOT IN (SELECT id FROM updated_job)
+        UNION
+        SELECT *, 'retried' AS outcome
+        FROM updated_job
+      SQL
+    end
+
+    private def runtime_retry_sqlite(id, now, retryable)
+      retried = runtime_query_rows(<<~SQL).first
+        UPDATE river_job
+        SET #{runtime_retry_assignments(now)}
+        WHERE id = #{id}
+          AND #{retryable}
+          AND attempt < #{River::MAX_ATTEMPTS_LIMIT}
+        RETURNING #{runtime_job_columns}, 'retried' AS outcome
+      SQL
+      retried || runtime_query_rows(<<~SQL).first
+        SELECT #{runtime_job_columns}, CASE WHEN #{retryable} THEN 'at_limit' ELSE 'unchanged' END AS outcome
+        FROM river_job
+        WHERE id = #{id}
+      SQL
     end
 
     # Postgres's code for an error, which the adapter may have wrapped.

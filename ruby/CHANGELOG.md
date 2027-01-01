@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed jobs staying `running` until they were rescued when their error message wasn't valid UTF-8, or when their worker raised an error that isn't a `StandardError`, like `NotImplementedError`. Both now count as a failed attempt. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - Fixed a job whose saved progress of resumable steps is malformed taking up a place in its queue for good, and keeping the client from stopping. It now starts over from the first step, as in River for Go. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - Fixed changes that a worker made in place to the cursor of a resumable step being saved without `resumable_set_cursor` or `resumable_checkpoint`. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+- Fixed cancelling, deleting, or retrying a job while another transaction changes it. A cancellation could be lost when the job was being retried, a retry could do nothing when the job was just finishing, and `job_delete` could return a job that had just finished as if it had been deleted. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Clients now notice within about 15 seconds when the Postgres connection that receives notifications was lost silently, and reconnect. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 - Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
