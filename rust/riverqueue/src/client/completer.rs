@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
+use futures_util::future::OptionFuture;
 use jiff::Timestamp;
 use serde_json::{Map, Value};
 #[cfg(feature = "postgres")]
@@ -21,7 +22,7 @@ use sqlx::postgres::PgRow;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use crate::__private::{DatabaseConnection as PilotDatabaseConnection, JobSetStateParams};
 use crate::client::attempts::remove_running_attempt;
@@ -31,7 +32,7 @@ use crate::client::sqlite_backend_error;
 use crate::client::{ClientInner, RuntimeNotification, peers, tolerant_row};
 #[cfg(feature = "postgres")]
 use crate::client::{decode_job_row, job_projection};
-use crate::database::{DatabaseKind, DatabasePool};
+use crate::database::{DatabaseKind, DatabasePool, FailureKind};
 use crate::storage::AttemptIdentity;
 use crate::{AttemptError, Error, Event, JobEventKind, JobRow, JobState, JobStatistics};
 
@@ -48,6 +49,9 @@ pub(super) const COMPLETION_BACKLOG_LIMIT: usize = COMPLETION_BATCH_SIZE * 2;
 const COMPLETION_POSTGRES_CONCURRENCY: usize = 2;
 /// Attempts in one retry cycle, matching River Go's `numRetries`.
 const COMPLETION_RETRY_ATTEMPTS: u32 = 3;
+/// How long after the first timeout results that timed out are tried again,
+/// matching how often River Go writes results.
+const COMPLETION_TIMED_OUT_DELAY: Duration = Duration::from_millis(250);
 /// Per-attempt timeout, matching River Go's `HotOperationTimeout`.
 pub(super) const HOT_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -71,6 +75,8 @@ pub(super) struct CompletionUpdate {
     pub(super) metadata: Map<String, Value>,
     pub(super) scheduled_at: Option<Timestamp>,
     pub(super) state: JobState,
+    /// How often writing this result on its own timed out.
+    pub(super) timeouts: u32,
     pub(super) timing: CompletionTiming,
     /// Set for a peer attempt's outcome, whose ownership ends as it persists.
     pub(super) peer: Option<Arc<peers::PeerCompletion>>,
@@ -124,18 +130,25 @@ pub(super) struct CompletionTiming {
 }
 
 /// Persists completions until every sender is dropped and all accepted
-/// updates were written or abandoned.
+/// updates were written or abandoned. `client_stop` is cancelled when the
+/// client is asked to stop, which is before its last senders are dropped.
 pub(super) async fn run_completion_batcher(
     inner: Arc<ClientInner>,
     receiver: mpsc::Receiver<CompletionUpdate>,
+    client_stop: CancellationToken,
 ) -> Result<(), Error> {
-    CompletionBatcher::new(inner).run(receiver).await;
+    CompletionBatcher::new(inner, client_stop)
+        .run(receiver)
+        .await;
     Ok(())
 }
 
 type BatchOutcome = (Vec<CompletionUpdate>, Result<Vec<JobRow>, Error>);
 
 pub(super) struct CompletionBatcher {
+    /// Cancelled when the client is asked to stop, which must not wait for a
+    /// locked row. Running jobs can still report results afterwards.
+    client_stop: CancellationToken,
     /// Updates for jobs that already have one in `ready` or in flight. Each is
     /// written once the one before it finishes.
     deferred: HashMap<i64, VecDeque<CompletionUpdate>>,
@@ -146,18 +159,27 @@ pub(super) struct CompletionBatcher {
     in_flight: HashSet<i64>,
     inner: Arc<ClientInner>,
     max_concurrency: usize,
+    /// Batches to write before what's in `ready`: halves of ones that failed,
+    /// and `timed_out` once it's due. Their jobs are still in flight.
+    next_batches: VecDeque<Vec<CompletionUpdate>>,
     ready: HashMap<i64, CompletionUpdate>,
     ready_order: VecDeque<i64>,
+    /// When to try `timed_out` again.
+    retry_at: Option<tokio::time::Instant>,
     /// Set once a batch fails during shutdown; remaining updates are then
     /// abandoned without being attempted, like River Go's stop path, which
     /// stops flushing at the first error.
     stop_retrying: bool,
     tasks: JoinSet<BatchOutcome>,
     task_ids: HashMap<tokio::task::Id, Vec<i64>>,
+    /// Results that timed out on their own, probably because their job's row is
+    /// locked. They're kept out of other batches, which they'd only slow down.
+    /// Their jobs are still in flight.
+    timed_out: Vec<CompletionUpdate>,
 }
 
 impl CompletionBatcher {
-    pub(super) fn new(inner: Arc<ClientInner>) -> Self {
+    pub(super) fn new(inner: Arc<ClientInner>, client_stop: CancellationToken) -> Self {
         let backend_concurrency = match inner.database.kind() {
             #[cfg(feature = "postgres")]
             DatabaseKind::Postgres => COMPLETION_POSTGRES_CONCURRENCY,
@@ -172,22 +194,26 @@ impl CompletionBatcher {
             backend_concurrency
         };
         Self {
+            client_stop,
             deferred: HashMap::new(),
             deferred_len: 0,
             flush_due: false,
             in_flight: HashSet::new(),
             inner,
             max_concurrency,
+            next_batches: VecDeque::new(),
             ready: HashMap::new(),
             ready_order: VecDeque::new(),
+            retry_at: None,
             stop_retrying: false,
             tasks: JoinSet::new(),
             task_ids: HashMap::new(),
+            timed_out: Vec::new(),
         }
     }
 
     fn backlog(&self) -> usize {
-        self.ready.len() + self.deferred_len
+        self.ready.len() + self.deferred_len + self.timed_out.len()
     }
 
     /// Drops an update that will never be written, releasing its attempt.
@@ -230,7 +256,13 @@ impl CompletionBatcher {
         }
     }
 
-    fn finish(&mut self, joined: Result<(tokio::task::Id, BatchOutcome), tokio::task::JoinError>) {
+    /// Handles the outcome of a batch. `draining` says that no more updates are
+    /// coming, because every running job has finished.
+    fn finish(
+        &mut self,
+        joined: Result<(tokio::task::Id, BatchOutcome), tokio::task::JoinError>,
+        draining: bool,
+    ) {
         let (task_id, (batch, result)) = match joined {
             Ok(joined) => joined,
             Err(join_error) => {
@@ -258,43 +290,114 @@ impl CompletionBatcher {
                     self.release(update.job_id);
                 }
             }
-            Err(error) if self.stop_retrying || is_non_retryable_completion_error(&error) => {
-                error!(
-                    error = %crate::error::Chain(&error),
-                    num_jobs = batch.len(),
-                    "River could not persist job completions; the rescuer will retry them"
-                );
-                for update in batch {
-                    self.discard(&update);
-                    self.release(update.job_id);
-                }
-            }
-            Err(error) => {
-                debug!(
-                    error = %crate::error::Chain(&error),
-                    num_jobs = batch.len(),
-                    "requeued River completion batch after repeated errors"
-                );
-                for update in batch {
-                    let replaced = self.deferred.get(&update.job_id).is_some_and(|deferred| {
-                        deferred
-                            .iter()
-                            .any(|other| other.expected_attempt == update.expected_attempt)
-                    });
-                    let job_id = update.job_id;
-                    if replaced {
-                        self.discard(&update);
-                    } else {
-                        // Updates for other attempts go first, because this one
-                        // might never succeed.
-                        self.deferred.entry(job_id).or_default().push_back(update);
-                        self.deferred_len += 1;
-                    }
-                    self.release(job_id);
-                }
-                self.flush_due = true;
-            }
+            Err(error) => self.finish_failed(batch, FailureKind::of(&error), &error, draining),
         }
+    }
+
+    /// Decides what becomes of a batch that wasn't written.
+    fn finish_failed(
+        &mut self,
+        batch: Vec<CompletionUpdate>,
+        kind: FailureKind,
+        error: &Error,
+        draining: bool,
+    ) {
+        // The other kinds may be the fault of one result, and say nothing about
+        // the rest of the backlog.
+        if draining && matches!(kind, FailureKind::PoolClosed | FailureKind::Other) {
+            self.stop_retrying = true;
+        }
+        if self.stop_retrying {
+            return self.give_up(batch, error);
+        }
+        match kind {
+            FailureKind::RejectedValue | FailureKind::StatementTimeout if batch.len() > 1 => {
+                self.split_batch(batch, error);
+            }
+            FailureKind::StatementTimeout => {
+                for update in batch {
+                    self.retry_later(update, error);
+                }
+            }
+            FailureKind::PoolClosed | FailureKind::RejectedValue => self.give_up(batch, error),
+            FailureKind::Other => self.requeue(batch, error),
+        }
+    }
+
+    /// Drops a batch, which leaves its jobs `running` until they're rescued.
+    fn give_up(&mut self, batch: Vec<CompletionUpdate>, error: &Error) {
+        error!(
+            error = %crate::error::Chain(error),
+            job_ids = ?batch.iter().map(|update| update.job_id).take(10).collect::<Vec<_>>(),
+            num_jobs = batch.len(),
+            "River could not persist job completions; the rescuer will retry them"
+        );
+        for update in batch {
+            self.discard(&update);
+            self.release(update.job_id);
+        }
+    }
+
+    /// Puts a batch back to be written along with other results.
+    fn requeue(&mut self, batch: Vec<CompletionUpdate>, error: &Error) {
+        debug!(
+            error = %crate::error::Chain(error),
+            num_jobs = batch.len(),
+            "requeued River completion batch after repeated errors"
+        );
+        for update in batch {
+            let replaced = self.deferred.get(&update.job_id).is_some_and(|deferred| {
+                deferred
+                    .iter()
+                    .any(|other| other.expected_attempt == update.expected_attempt)
+            });
+            let job_id = update.job_id;
+            if replaced {
+                self.discard(&update);
+            } else {
+                // Updates for other attempts go first, because this one
+                // might never succeed.
+                self.deferred.entry(job_id).or_default().push_back(update);
+                self.deferred_len += 1;
+            }
+            self.release(job_id);
+        }
+        self.flush_due = true;
+    }
+
+    /// Tries a result again after a pause, until it's stored. Its row may be
+    /// locked for long, so a stopping client only tries a few times.
+    fn retry_later(&mut self, mut update: CompletionUpdate, error: &Error) {
+        update.timeouts += 1;
+        if self.client_stop.is_cancelled() && update.timeouts >= COMPLETION_RETRY_ATTEMPTS {
+            return self.give_up(vec![update], error);
+        }
+        if update.timeouts == 1 {
+            warn!(
+                error = %crate::error::Chain(error),
+                job_id = update.job_id,
+                "River job's result can't be stored because of a timeout; trying again until it can"
+            );
+        }
+        self.timed_out.push(update);
+        self.retry_at
+            .get_or_insert_with(|| tokio::time::Instant::now() + COMPLETION_TIMED_OUT_DELAY);
+    }
+
+    /// Writes the halves of a batch separately, so that one bad result doesn't
+    /// keep the others from being stored. Halving finds it without a statement
+    /// for each job.
+    fn split_batch(&mut self, mut batch: Vec<CompletionUpdate>, error: &Error) {
+        debug!(
+            error = %crate::error::Chain(error),
+            num_jobs = batch.len(),
+            "a River completion batch failed, maybe because of one result; splitting it"
+        );
+        let second = batch.split_off(batch.len() / 2);
+        // These go before other halves, so that it only takes a few statements
+        // to get to a single result.
+        self.next_batches.push_front(second);
+        self.next_batches.push_front(batch);
     }
 
     /// Discards every update not yet written: ready and deferred ones, and any
@@ -309,7 +412,11 @@ impl CompletionBatcher {
             }
         }
         self.deferred_len = 0;
-        for update in std::mem::take(&mut self.deferred).into_values().flatten() {
+        let deferred = std::mem::take(&mut self.deferred).into_values().flatten();
+        let next_batches = std::mem::take(&mut self.next_batches).into_iter().flatten();
+        let timed_out = std::mem::take(&mut self.timed_out);
+        self.retry_at = None;
+        for update in deferred.chain(next_batches).chain(timed_out) {
             self.discard(&update);
             abandoned += 1;
         }
@@ -361,10 +468,12 @@ impl CompletionBatcher {
             if self.ready.is_empty() {
                 self.flush_due = false;
             }
-            if !accepting && self.tasks.is_empty() && self.ready.is_empty() {
+            if !accepting && self.tasks.is_empty() && self.backlog() == 0 {
                 break;
             }
             let receiving = accepting && self.backlog() < COMPLETION_BACKLOG_LIMIT;
+            // While something is being written, its end is waited for instead.
+            let retry_at = self.retry_at.filter(|_| self.tasks.is_empty());
             tokio::select! {
                 update = receiver.recv(), if receiving => match update {
                     Some(update) => {
@@ -385,17 +494,15 @@ impl CompletionBatcher {
                         // receiving the channel's end, which an outage
                         // would otherwise postpone until the database
                         // returns.
-                        let stopping = !accepting || receiver.is_closed();
-                        if stopping && joined.as_ref().is_ok_and(|(_, (_, result))| result.is_err()) {
-                            self.stop_retrying = true;
-                        }
-                        self.finish(joined);
+                        let draining = !accepting || receiver.is_closed();
+                        self.finish(joined, draining);
                     }
                 }
                 () = &mut coalesce, if coalescing => {
                     coalescing = false;
                     self.flush_due = true;
                 }
+                Some(()) = OptionFuture::from(retry_at.map(tokio::time::sleep_until)) => {}
             }
         }
     }
@@ -414,6 +521,12 @@ impl CompletionBatcher {
         if batch.is_empty() {
             return false;
         }
+        self.spawn_persist(batch);
+        true
+    }
+
+    /// Writes a batch on its own task.
+    fn spawn_persist(&mut self, batch: Vec<CompletionUpdate>) {
         let job_ids = batch.iter().map(|update| update.job_id).collect();
         let inner = Arc::clone(&self.inner);
         let handle = self.tasks.spawn(async move {
@@ -437,7 +550,20 @@ impl CompletionBatcher {
             (batch, result)
         });
         self.task_ids.insert(handle.id(), job_ids);
-        true
+    }
+
+    /// Queues `timed_out` to be written next if it's due.
+    fn queue_timed_out(&mut self) {
+        let now = tokio::time::Instant::now();
+        if self.retry_at.is_none_or(|retry_at| retry_at > now) {
+            return;
+        }
+        self.retry_at = None;
+        while !self.timed_out.is_empty() {
+            let size = self.timed_out.len().min(COMPLETION_BATCH_SIZE);
+            self.next_batches
+                .push_back(self.timed_out.drain(..size).collect());
+        }
     }
 
     /// Starts as many batches as policy allows.
@@ -445,7 +571,12 @@ impl CompletionBatcher {
     /// A single writer takes whatever is ready once the coalescing delay has
     /// passed. A second concurrent writer is worthwhile only for a full batch,
     /// which keeps sparse workloads at one query at a time like River Go.
+    ///
+    /// `timed_out` is only queued after a batch of other results or when idle.
+    /// Results that keep timing out could otherwise take every writer without
+    /// end, and ones that no longer would could wait forever under steady load.
     fn start_ready_batches(&mut self, draining: bool) {
+        self.start_next_batches();
         while self.tasks.len() < self.concurrency() && !self.ready.is_empty() {
             let full = self.ready.len() >= COMPLETION_BATCH_SIZE;
             let may_start = if self.tasks.is_empty() {
@@ -454,8 +585,22 @@ impl CompletionBatcher {
                 full
             };
             if !may_start || !self.spawn_batch() {
-                return;
+                break;
             }
+            self.queue_timed_out();
+        }
+        if self.tasks.is_empty() {
+            self.queue_timed_out();
+        }
+        self.start_next_batches();
+    }
+
+    /// Starts as many of `next_batches` as there are free writers.
+    fn start_next_batches(&mut self) {
+        while self.tasks.len() < self.concurrency()
+            && let Some(batch) = self.next_batches.pop_front()
+        {
+            self.spawn_persist(batch);
         }
     }
 
@@ -464,30 +609,10 @@ impl CompletionBatcher {
     }
 }
 
-/// Whether a completion error can never succeed on retry, matching River Go's
-/// `isNonRetryableCompleterError` for a closed pool.
-fn is_non_retryable_completion_error(error: &Error) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(mut current) = source {
-        // A database error is transparent, so its driver error appears in
-        // the chain only through the variant.
-        if let Some(Error::Database(inner)) = current.downcast_ref::<Error>() {
-            current = inner;
-        }
-        if matches!(
-            current.downcast_ref::<sqlx::Error>(),
-            Some(sqlx::Error::PoolClosed)
-        ) {
-            return true;
-        }
-        source = current.source();
-    }
-    false
-}
-
 /// Runs a completion write up to three times with River's service backoff and
 /// a per-attempt timeout, independent of client shutdown, like River Go's
-/// `withRetries`. A closed pool is not retried.
+/// `withRetries`. Only failures that may be temporary and have nothing to do with
+/// what's written are retried. The caller handles the others.
 pub(super) async fn with_completion_retries<T, F, Fut>(
     operation: &'static str,
     mut attempt: F,
@@ -500,7 +625,7 @@ where
     loop {
         let error = match tokio::time::timeout(HOT_OPERATION_TIMEOUT, attempt()).await {
             Ok(Ok(value)) => return Ok(value),
-            Ok(Err(error)) if is_non_retryable_completion_error(&error) => return Err(error),
+            Ok(Err(error)) if FailureKind::of(&error) != FailureKind::Other => return Err(error),
             Ok(Err(error)) => error,
             Err(_) => Error::runtime_context(
                 operation,
@@ -1031,7 +1156,7 @@ mod tests {
     fn batcher() -> CompletionBatcher {
         let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap();
         let client = Client::builder(pool).build().unwrap();
-        CompletionBatcher::new(Arc::clone(&client.inner))
+        CompletionBatcher::new(Arc::clone(&client.inner), CancellationToken::new())
     }
 
     fn update(expected_attempt: AttemptIdentity, state: JobState) -> CompletionUpdate {
@@ -1047,12 +1172,17 @@ mod tests {
             peer: None,
             scheduled_at: None,
             state,
+            timeouts: 0,
             timing: CompletionTiming {
                 completion_started: std::time::Instant::now(),
                 queue_wait_duration: Duration::ZERO,
                 run_duration: Duration::ZERO,
             },
         }
+    }
+
+    fn failure() -> Error {
+        Error::runtime_context("test", "failed on purpose")
     }
 
     /// Finishes a batch of the update that's ready.
@@ -1063,7 +1193,7 @@ mod tests {
         let expected_attempt = update.expected_attempt;
         batcher.in_flight.insert(1);
         let handle = batcher.tasks.spawn(async { (Vec::new(), Ok(Vec::new())) });
-        batcher.finish(Ok((handle.id(), (vec![update], Ok(Vec::new())))));
+        batcher.finish(Ok((handle.id(), (vec![update], Ok(Vec::new())))), false);
         expected_attempt
     }
 
@@ -1097,13 +1227,8 @@ mod tests {
         batcher.enqueue(update(second, JobState::Completed));
         assert!(batcher.ready.is_empty());
         let handle = batcher.tasks.spawn(async { (Vec::new(), Ok(Vec::new())) });
-        batcher.finish(Ok((
-            handle.id(),
-            (
-                vec![in_flight],
-                Err(Error::runtime_context("test", "failed on purpose")),
-            ),
-        )));
+        let outcome = (vec![in_flight], Err(failure()));
+        batcher.finish(Ok((handle.id(), outcome)), false);
         // The one that failed goes last, in case it never succeeds.
         for expected in [second, first] {
             assert_eq!(finish_ready(&mut batcher), expected);
@@ -1133,20 +1258,141 @@ mod tests {
         batcher.in_flight.insert(1);
         batcher.enqueue(update(second, JobState::Cancelled));
         let handle = batcher.tasks.spawn(async { (Vec::new(), Ok(Vec::new())) });
-        batcher.finish(Ok((
-            handle.id(),
-            (
-                vec![in_flight],
-                Err(Error::runtime_context("test", "failed on purpose")),
-            ),
-        )));
+        let outcome = (vec![in_flight], Err(failure()));
+        batcher.finish(Ok((handle.id(), outcome)), false);
         assert_eq!(batcher.backlog(), 1);
         assert_eq!(batcher.ready[&1].state, JobState::Cancelled);
     }
 
+    /// Finishes a batch of results for `job_ids` that failed.
+    fn fail(batcher: &mut CompletionBatcher, job_ids: &[i64], kind: FailureKind) {
+        let batch = job_ids
+            .iter()
+            .map(|&job_id| CompletionUpdate {
+                job_id,
+                ..update(AttemptIdentity::default(), JobState::Completed)
+            })
+            .collect();
+        batcher.in_flight.extend(job_ids);
+        batcher.finish_failed(batch, kind, &failure(), false);
+    }
+
+    fn next_job_ids(batcher: &CompletionBatcher) -> Vec<Vec<i64>> {
+        let job_ids = |batch: &Vec<_>| batch.iter().map(|u: &CompletionUpdate| u.job_id).collect();
+        batcher.next_batches.iter().map(job_ids).collect()
+    }
+
+    #[tokio::test]
+    async fn rejected_batches_are_halved_down_to_one_result() {
+        let mut batcher = batcher();
+        fail(&mut batcher, &[1, 2, 3, 4], FailureKind::RejectedValue);
+        assert_eq!(next_job_ids(&batcher), [[1, 2], [3, 4]]);
+
+        batcher.next_batches.pop_front();
+        fail(&mut batcher, &[1, 2], FailureKind::RejectedValue);
+        assert_eq!(next_job_ids(&batcher), [vec![1], vec![2], vec![3, 4]]);
+    }
+
+    #[tokio::test]
+    async fn timed_out_batches_are_halved() {
+        let mut batcher = batcher();
+        fail(&mut batcher, &[1, 2, 3], FailureKind::StatementTimeout);
+        assert_eq!(next_job_ids(&batcher), [vec![1], vec![2, 3]]);
+    }
+
+    #[tokio::test]
+    async fn batches_stay_together_after_other_errors() {
+        let mut batcher = batcher();
+        fail(&mut batcher, &[1, 2, 3], FailureKind::Other);
+        assert!(batcher.next_batches.is_empty());
+        assert_eq!(batcher.ready_order, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn rejected_results_are_dropped() {
+        let mut batcher = batcher();
+        fail(&mut batcher, &[1], FailureKind::RejectedValue);
+        assert!(batcher.in_flight.is_empty());
+        assert_eq!(batcher.backlog(), 0);
+    }
+
+    /// Only an error that would fail other results too ends a client's last
+    /// writes.
+    #[tokio::test]
+    async fn rejected_results_do_not_abandon_the_backlog() {
+        let mut batcher = batcher();
+        let rejected = update(AttemptIdentity::default(), JobState::Completed);
+        batcher.finish_failed(vec![rejected], FailureKind::RejectedValue, &failure(), true);
+        assert!(!batcher.stop_retrying);
+    }
+
+    #[tokio::test]
+    async fn timed_out_results_are_not_queued_before_they_are_due() {
+        let mut batcher = batcher();
+        fail(&mut batcher, &[1], FailureKind::StatementTimeout);
+        batcher.queue_timed_out();
+        assert!(batcher.next_batches.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_results_are_queued_together_once_the_first_is_due() {
+        let mut batcher = batcher();
+        fail(&mut batcher, &[1], FailureKind::StatementTimeout);
+        tokio::time::advance(COMPLETION_TIMED_OUT_DELAY).await;
+        fail(&mut batcher, &[2], FailureKind::StatementTimeout);
+        batcher.queue_timed_out();
+        assert_eq!(next_job_ids(&batcher), [[1, 2]]);
+    }
+
+    /// The running write can be for results that timed out as well, and
+    /// starting more of them could keep other results waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_results_wait_for_running_writes() {
+        let mut batcher = batcher();
+        batcher.max_concurrency = 2;
+        batcher.tasks.spawn(std::future::pending());
+        fail(&mut batcher, &[1], FailureKind::StatementTimeout);
+        tokio::time::advance(COMPLETION_TIMED_OUT_DELAY).await;
+        batcher.start_ready_batches(false);
+        assert_eq!(batcher.timed_out.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_results_are_next_after_a_ready_batch() {
+        let mut batcher = batcher();
+        fail(&mut batcher, &[2], FailureKind::StatementTimeout);
+        batcher.enqueue(update(AttemptIdentity::default(), JobState::Completed));
+        tokio::time::advance(COMPLETION_TIMED_OUT_DELAY).await;
+        batcher.start_ready_batches(true);
+        assert!(batcher.ready.is_empty());
+        assert_eq!(next_job_ids(&batcher), [[2]]);
+    }
+
+    fn timed_out_often() -> CompletionUpdate {
+        CompletionUpdate {
+            timeouts: COMPLETION_RETRY_ATTEMPTS,
+            ..update(AttemptIdentity::default(), JobState::Completed)
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_results_are_kept_until_they_are_stored() {
+        let mut batcher = batcher();
+        batcher.retry_later(timed_out_often(), &failure());
+        assert_eq!(batcher.backlog(), 1);
+    }
+
+    #[tokio::test]
+    async fn stopping_clients_give_up_results_that_keep_timing_out() {
+        let mut batcher = batcher();
+        batcher.client_stop.cancel();
+        batcher.retry_later(timed_out_often(), &failure());
+        assert_eq!(batcher.backlog(), 0);
+    }
+
     /// Nothing waits on a result that's abandoned when stopping.
     #[tokio::test]
-    async fn abandoning_the_backlog_drops_deferred_results() {
+    async fn abandoning_the_backlog_drops_every_result() {
         let mut batcher = batcher();
         batcher.enqueue(update(
             attempt(1, "2026-01-02T03:04:05Z"),
@@ -1156,9 +1402,12 @@ mod tests {
             attempt(2, "2026-01-02T03:05:05Z"),
             JobState::Completed,
         ));
+        fail(&mut batcher, &[2, 3], FailureKind::RejectedValue);
+        fail(&mut batcher, &[4], FailureKind::StatementTimeout);
         let (sender, mut receiver) = mpsc::channel(1);
         drop(sender);
         assert!(batcher.abandon_backlog(&mut receiver));
         assert_eq!(batcher.backlog(), 0);
+        assert!(batcher.next_batches.is_empty());
     }
 }

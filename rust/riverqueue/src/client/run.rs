@@ -317,7 +317,11 @@ impl Supervisor {
         );
         self.spawn_task(
             Service::Completer,
-            run_completion_batcher(Arc::clone(&inner), completion_receiver),
+            run_completion_batcher(
+                Arc::clone(&inner),
+                completion_receiver,
+                self.fetch_cancel.clone(),
+            ),
         );
         let (notifier_ready_sender, notifier_ready) = oneshot::channel();
         if inner.poll_only {

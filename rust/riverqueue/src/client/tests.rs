@@ -563,7 +563,7 @@ async fn intercepting_extensions_can_only_lower_completion_concurrency() {
         }
         .build()
         .unwrap();
-        CompletionBatcher::new(Arc::clone(&client.inner)).concurrency()
+        CompletionBatcher::new(Arc::clone(&client.inner), CancellationToken::new()).concurrency()
     };
     assert_eq!(concurrency(None), 2);
     assert_eq!(concurrency(Some(ConcurrencyPilot(0))), 1);
@@ -652,6 +652,7 @@ async fn completer_abandons_its_backlog_when_a_batch_fails_during_shutdown() {
                 peer: None,
                 scheduled_at: None,
                 state: JobState::Completed,
+                timeouts: 0,
                 timing: CompletionTiming {
                     completion_started: now,
                     queue_wait_duration: Duration::ZERO,
@@ -666,7 +667,7 @@ async fn completer_abandons_its_backlog_when_a_batch_fails_during_shutdown() {
     // One batch's retry cycle sleeps about three seconds.
     tokio::time::timeout(
         Duration::from_secs(30),
-        run_completion_batcher(Arc::clone(&inner), receiver),
+        run_completion_batcher(Arc::clone(&inner), receiver, CancellationToken::new()),
     )
     .await
     .expect("the completer stops after the first failed batch")
