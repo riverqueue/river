@@ -215,7 +215,7 @@ func (q *Queries) JobCountByState(ctx context.Context, db DBTX, state RiverJobSt
 
 const jobDelete = `-- name: JobDelete :one
 WITH job_to_delete AS (
-    SELECT id
+    SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
     FROM /* TEMPLATE: schema */river_job
     WHERE river_job.id = $1
     FOR UPDATE
@@ -225,21 +225,41 @@ deleted_job AS (
     FROM /* TEMPLATE: schema */river_job
     USING job_to_delete
     WHERE river_job.id = job_to_delete.id
-        AND river_job.state != 'running'
+        AND job_to_delete.state != 'running'
     RETURNING river_job.id, river_job.args, river_job.attempt, river_job.attempted_at, river_job.attempted_by, river_job.created_at, river_job.errors, river_job.finalized_at, river_job.kind, river_job.max_attempts, river_job.metadata, river_job.priority, river_job.queue, river_job.state, river_job.scheduled_at, river_job.tags, river_job.unique_key, river_job.unique_states
 )
 SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
-FROM /* TEMPLATE: schema */river_job
-WHERE id = $1::bigint
-    AND id NOT IN (SELECT id FROM deleted_job)
+FROM job_to_delete
+WHERE id NOT IN (SELECT id FROM deleted_job)
 UNION
 SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
 FROM deleted_job
 `
 
-func (q *Queries) JobDelete(ctx context.Context, db DBTX, id int64) (*RiverJob, error) {
+type JobDeleteRow struct {
+	ID           int64
+	Args         string
+	Attempt      int16
+	AttemptedAt  *time.Time
+	AttemptedBy  []string
+	CreatedAt    time.Time
+	Errors       []string
+	FinalizedAt  *time.Time
+	Kind         string
+	MaxAttempts  int16
+	Metadata     string
+	Priority     int16
+	Queue        string
+	State        RiverJobState
+	ScheduledAt  time.Time
+	Tags         []string
+	UniqueKey    []byte
+	UniqueStates *int
+}
+
+func (q *Queries) JobDelete(ctx context.Context, db DBTX, id int64) (*JobDeleteRow, error) {
 	row := db.QueryRowContext(ctx, jobDelete, id)
-	var i RiverJob
+	var i JobDeleteRow
 	err := row.Scan(
 		&i.ID,
 		&i.Args,
@@ -331,20 +351,40 @@ deleted_jobs AS (
     RETURNING id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
 )
 SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
-FROM /* TEMPLATE: schema */river_job
-WHERE id IN (SELECT id FROM deleted_jobs)
+FROM deleted_jobs
 ORDER BY /* TEMPLATE_BEGIN: order_by_clause */ id /* TEMPLATE_END */
 `
 
-func (q *Queries) JobDeleteMany(ctx context.Context, db DBTX, max int32) ([]*RiverJob, error) {
+type JobDeleteManyRow struct {
+	ID           int64
+	Args         string
+	Attempt      int16
+	AttemptedAt  *time.Time
+	AttemptedBy  []string
+	CreatedAt    time.Time
+	Errors       []string
+	FinalizedAt  *time.Time
+	Kind         string
+	MaxAttempts  int16
+	Metadata     string
+	Priority     int16
+	Queue        string
+	State        RiverJobState
+	ScheduledAt  time.Time
+	Tags         []string
+	UniqueKey    []byte
+	UniqueStates *int
+}
+
+func (q *Queries) JobDeleteMany(ctx context.Context, db DBTX, max int32) ([]*JobDeleteManyRow, error) {
 	rows, err := db.QueryContext(ctx, jobDeleteMany, max)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []*RiverJob
+	var items []*JobDeleteManyRow
 	for rows.Next() {
-		var i RiverJob
+		var i JobDeleteManyRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.Args,
@@ -1303,7 +1343,7 @@ func (q *Queries) JobRescueMany(ctx context.Context, db DBTX, arg *JobRescueMany
 
 const jobRetry = `-- name: JobRetry :one
 WITH job_to_update AS (
-    SELECT id
+    SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
     FROM /* TEMPLATE: schema */river_job
     WHERE river_job.id = $1
     FOR UPDATE
@@ -1312,26 +1352,22 @@ updated_job AS (
     UPDATE /* TEMPLATE: schema */river_job
     SET
         state = 'available',
-        max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END,
+        max_attempts = CASE WHEN river_job.attempt = river_job.max_attempts THEN river_job.max_attempts + 1 ELSE river_job.max_attempts END,
         finalized_at = NULL,
-        metadata = metadata - 'cancel_attempted_at',
+        metadata = river_job.metadata - 'cancel_attempted_at',
         scheduled_at = coalesce($2::timestamptz, now())
     FROM job_to_update
     WHERE river_job.id = job_to_update.id
-        AND river_job.state != 'running'
+        AND job_to_update.state != 'running'
         AND NOT (
-            river_job.state = 'available'
-            AND river_job.scheduled_at < coalesce($2::timestamptz, now())
+            job_to_update.state = 'available'
+            AND job_to_update.scheduled_at < coalesce($2::timestamptz, now())
         )
     RETURNING river_job.id, river_job.args, river_job.attempt, river_job.attempted_at, river_job.attempted_by, river_job.created_at, river_job.errors, river_job.finalized_at, river_job.kind, river_job.max_attempts, river_job.metadata, river_job.priority, river_job.queue, river_job.state, river_job.scheduled_at, river_job.tags, river_job.unique_key, river_job.unique_states
 )
-SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states FROM (
-    SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
-    FROM /* TEMPLATE: schema */river_job
-    WHERE id = $1::bigint
-    FOR UPDATE
-) AS fallback_job
-WHERE fallback_job.id NOT IN (SELECT id FROM updated_job)
+SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
+FROM job_to_update
+WHERE id NOT IN (SELECT id FROM updated_job)
 UNION
 SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
 FROM updated_job
@@ -1342,9 +1378,30 @@ type JobRetryParams struct {
 	Now *time.Time
 }
 
-func (q *Queries) JobRetry(ctx context.Context, db DBTX, arg *JobRetryParams) (*RiverJob, error) {
+type JobRetryRow struct {
+	ID           int64
+	Args         string
+	Attempt      int16
+	AttemptedAt  *time.Time
+	AttemptedBy  []string
+	CreatedAt    time.Time
+	Errors       []string
+	FinalizedAt  *time.Time
+	Kind         string
+	MaxAttempts  int16
+	Metadata     string
+	Priority     int16
+	Queue        string
+	State        RiverJobState
+	ScheduledAt  time.Time
+	Tags         []string
+	UniqueKey    []byte
+	UniqueStates *int
+}
+
+func (q *Queries) JobRetry(ctx context.Context, db DBTX, arg *JobRetryParams) (*JobRetryRow, error) {
 	row := db.QueryRowContext(ctx, jobRetry, arg.ID, arg.Now)
-	var i RiverJob
+	var i JobRetryRow
 	err := row.Scan(
 		&i.ID,
 		&i.Args,
