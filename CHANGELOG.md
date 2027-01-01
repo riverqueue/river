@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed one job whose result the database rejects keeping other finished jobs `running` until they were rescued and worked again. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+
+  For example, Postgres can't store a null character (`\u0000`) in an error message or in output recorded with `RecordOutput`. Results are stored in batches, so every job that finished around the same time was held up as well. The others' results are now stored, and the rejected one is dropped with an error log, which leaves its job `running` until it's rescued. If a job's row is locked for so long that Postgres' `statement_timeout` or `lock_timeout` ends the statement, only that job's result waits. With Turso, whose errors don't have the SQLite error codes that River goes by, the old behavior remains.
 - Fixed a stuck job with unusual values preventing every stuck job from being rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 
   This affected jobs whose metadata isn't a JSON object, or contains a `cancel_attempted_at` that isn't a time. On Postgres, it also affected jobs whose `river:rescue_count` was changed to a number that isn't an integer or is too large, and on SQLite, jobs with a timestamp that isn't valid. The rescuer now treats a job whose metadata it can't read as not cancelled, and skips one whose timestamps it can't read. An invalid timestamp on SQLite no longer prevents other jobs from being fetched or scheduled either.

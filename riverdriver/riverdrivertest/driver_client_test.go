@@ -1722,6 +1722,13 @@ func ExerciseClient[TTx any](ctx context.Context, t *testing.T,
 		}
 	})
 
+	t.Run("JobCompleteRejectedResult", func(t *testing.T) {
+		t.Parallel()
+
+		driver, schema := driverWithSchema(ctx, t)
+		exerciseBatchCompleterRejectedResult(ctx, t, driver, schema)
+	})
+
 	t.Run("JobRescuerInvalidJobs", func(t *testing.T) {
 		t.Parallel()
 
