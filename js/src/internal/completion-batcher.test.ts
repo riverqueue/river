@@ -300,7 +300,7 @@ describe("CompletionBatcher", () => {
       batchSize: 1,
       flushIntervalMs: 0,
       maxPendingItems: 1,
-      onDrop: (error, count) => drops.push([error, count]),
+      onDrop: (error, items) => drops.push([error, items.length]),
       onPersistFailure: () => "drop",
       persist: async (items) => {
         if (fail) {
@@ -332,7 +332,7 @@ describe("CompletionBatcher", () => {
       batchSize: 1,
       flushIntervalMs: 0,
       maxPendingItems: 1,
-      onDrop: (error, count) => drops.push([error, count]),
+      onDrop: (error, items) => drops.push([error, items.length]),
       onPersistFailure: () => "requeue",
       persist: () =>
         new Promise((_resolve, reject) => {

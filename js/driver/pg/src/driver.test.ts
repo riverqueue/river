@@ -775,13 +775,53 @@ describe("PgDriver", () => {
     await vi.waitFor(() => expect(releaseQuery).toBeTypeOf("function"));
     leased.emit("error", failure);
 
-    await expect(operation).rejects.toBe(failure);
+    await expect(operation).rejects.toMatchObject({
+      cause: failure,
+      retryable: true,
+    });
     expect(leased.release).toHaveBeenCalledWith(true);
     expect(leased.listenerCount("error")).toBe(1);
     leased.emit("end");
     expect(leased.listenerCount("error")).toBe(0);
     releaseQuery();
   });
+
+  it.each([
+    { expected: { name: "DatabaseOperationError", retryable: true } },
+    { ending: true, expected: { name: "LifecycleError", retryable: false } },
+  ])(
+    "reports that it can't connect to save a result (pool closed: $ending)",
+    async ({ ending = false, expected }) => {
+      const failure = new Error("no connection");
+      const pool = {
+        ...mockPgClient(),
+        connect: () => Promise.reject(failure),
+        ending,
+        idleCount: 0,
+        options: { max: 4 },
+        totalCount: 0,
+      } as unknown as Pool;
+      await expect(
+        testPgDriver(pool).jobCompleteMany(
+          [
+            {
+              attempt: 1,
+              attemptedBy: "worker",
+              error: null,
+              finalizedAt: CREATED_AT,
+              id: 1n,
+              kind: "complete",
+              metadata: {},
+              output: null,
+              outputSet: false,
+              scheduledAt: null,
+            },
+          ],
+          { signal: new AbortController().signal }
+        )
+      ).rejects.toMatchObject({ ...expected, cause: failure });
+    }
+  );
 
   it("cancels an aborted completion statement on another connection", async () => {
     const leased = Object.assign(mockLeasedPgClient(), { processID: 4242 });
