@@ -163,6 +163,34 @@ describe("PgDriver integration", () => {
     expect(fetched!.scheduledAt.toString()).toBe("2026-08-30T12:00:00.123456Z");
   });
 
+  it("reports a value that Postgres can't store as rejected", async () => {
+    const error = await driver
+      .jobInsert(insertParams(`${filePrefix}_nul`, { metadata: { nul: "\0" } }))
+      .catch((thrown: unknown) => thrown);
+    expect(driver.databaseFailure(error)).toBe("rejected_value");
+  });
+
+  it("reports a wait for a lock that takes too long as timed out", async () => {
+    const { job } = await driver.jobInsert(insertParams(`${filePrefix}_lock`));
+    const [holder, waiter] = await Promise.all([
+      pool.connect(),
+      pool.connect(),
+    ]);
+    try {
+      await holder.query("BEGIN");
+      await driver.jobUpdate(job.id, { metadata: {} }, { tx: holder });
+      await waiter.query("BEGIN; SET LOCAL lock_timeout = '10ms'");
+      const error = await driver
+        .jobUpdate(job.id, { metadata: {} }, { tx: waiter })
+        .catch((thrown: unknown) => thrown);
+      expect(driver.databaseFailure(error)).toBe("timed_out");
+    } finally {
+      await Promise.all([holder.query("ROLLBACK"), waiter.query("ROLLBACK")]);
+      holder.release();
+      waiter.release();
+    }
+  });
+
   it("leaves an unscheduled job's times to the database like Go", async () => {
     const { scheduledAt: _unused, ...unscheduled } = insertParams(
       `${filePrefix}_db_time`

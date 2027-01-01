@@ -495,6 +495,19 @@ export interface InsertDriver<
   ): Promise<T>;
 }
 
+/** What a failed database operation says about its own values and rows. */
+export type DatabaseFailure =
+  /**
+   * The database can't store one of the values, so trying the same values
+   * again fails too.
+   */
+  | "rejected_value"
+  /**
+   * The database gave up on the statement because it, or its wait for a lock,
+   * took too long. Another transaction may have locked one of its rows.
+   */
+  | "timed_out";
+
 /**
  * Unstable semantic contract implemented by first-party full-engine backends.
  *
@@ -512,6 +525,13 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
     readonly notifications: boolean;
     readonly reindex: boolean;
   }): void;
+
+  /**
+   * Classify an error by the database's own error, which may be a few levels
+   * down its `cause` chain. Undefined for any other failure, such as an
+   * unavailable database, and for all of them without this method.
+   */
+  databaseFailure?(error: unknown): DatabaseFailure | undefined;
 
   jobCancel(
     id: bigint,

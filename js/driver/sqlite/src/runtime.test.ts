@@ -957,6 +957,52 @@ describe("SqliteDriver runtime", () => {
     expect(run.state).toBe("stopped");
   });
 
+  test("saves the results batched with one that SQLite rejects", async () => {
+    const { database, driver } = await setup();
+    const job = defineJob({ kind: "sqlite_runtime_rejected" });
+    const dropped: unknown[] = [];
+    const client = new Client(driver, {
+      completionBatchSize: 10,
+      completionFlushInterval: { milliseconds: 60_000 },
+      leaderElectionDisabled: true,
+      logger: {
+        debug: () => undefined,
+        error: (attributes) => dropped.push(attributes),
+        info: () => undefined,
+        warn: () => undefined,
+      },
+      queues: { default: { maxWorkers: 10 } },
+      workers: new Workers().add(job, () => undefined),
+    });
+    const inserted = await client.insertMany(
+      Array.from({ length: 10 }, () => ({ args: {}, job }))
+    );
+    const rejected = inserted[6]!.job.id;
+    database.exec(`
+      CREATE TRIGGER reject_job BEFORE UPDATE ON river_job
+      WHEN NEW.id = ${rejected} AND NEW.state = 'completed'
+      BEGIN SELECT RAISE(ABORT, 'rejected'); END
+    `);
+    const run = await client.start();
+    try {
+      await waitUntil(() => dropped.length > 0);
+    } finally {
+      await run.stop();
+    }
+
+    expect(dropped).toEqual([
+      {
+        error: expect.stringContaining("rejected"),
+        jobId: rejected.toString(10),
+        jobs: 1,
+      },
+    ]);
+    const { jobs } = await client.jobs.list({ orderBy: "id" });
+    expect(jobs.map(({ state }) => state)).toEqual(
+      jobs.map(({ id }) => (id === rejected ? "running" : "completed"))
+    );
+  });
+
   test("a poll-only client polls for its running jobs' cancellations, like Go", async () => {
     const { driver } = await setup();
     const job = defineJob({ kind: "sqlite_runtime_poll_only_cancel" });

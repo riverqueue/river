@@ -2395,6 +2395,32 @@ describe("pilot peer attempts", () => {
     await run.stop();
   });
 
+  it("tells the pilot why a peer's outcome was dropped, and keeps running", async () => {
+    const rejected = new ValidationError("rejected");
+    let thrown: unknown;
+    const { client, command, driver } = setupPeers(
+      async (context, attempts) => {
+        const [peer] = await attempts.claim(context, claimOf([peerRow(2n)]));
+        driver.completionGate = Promise.reject(rejected);
+        void driver.completionGate.catch(() => undefined);
+        thrown = await attempts
+          .complete(context, [
+            { job: peer as JobRow, result: { status: "succeeded" } },
+          ])
+          .catch((error: unknown) => error);
+        driver.completionGate = undefined;
+      }
+    );
+    driver.available.push(jobRow(1n));
+
+    const run = await client.start();
+    await waitUntil(() => command(1n) !== undefined);
+    expect(run.state).toBe("running");
+    await run.stop();
+
+    expect(thrown).toBe(rejected);
+  });
+
   it("retries a failed peer on its worker's retry policy, like Go", async () => {
     const retryAt = Temporal.Now.instant().add({ hours: 1 });
     const { client, command, driver } = setupPeers(

@@ -9,8 +9,10 @@ import {
   DatabaseOperationError,
   defineJob,
   exactJsonNumber,
+  ExtensionError,
   isExactJsonNumber,
   type JobRow,
+  type JsonValue,
   ValidationError,
   toJsonObject,
 } from "riverqueue";
@@ -697,6 +699,48 @@ describe("SqliteDriver", () => {
     expect(
       resultRow(database, "SELECT count(*) AS count FROM river_job")?.count
     ).toBe(0n);
+  });
+
+  test("reports a value that SQLite can't store as rejected", async () => {
+    const { driver } = await setup();
+    // SQLite doesn't parse JSON that's nested this deep.
+    let args: JsonValue = {};
+    for (let depth = 0; depth < 1_001; depth++) args = { args };
+
+    const error = await driver
+      .jobInsert({ args, kind: "deep" })
+      .catch((thrown: unknown) => thrown);
+    expect(driver.databaseFailure(error)).toBe("rejected_value");
+  });
+
+  test.each([
+    [1, "malformed JSON", "rejected_value"],
+    [1, "no such table: river_job", undefined],
+    [5, "database is locked", undefined],
+    [8, "attempt to write a readonly database", undefined],
+    [13, "database or disk is full", undefined],
+    [18, "string or blob too big", "rejected_value"],
+    [20, "datatype mismatch", "rejected_value"],
+    [275, "CHECK constraint failed: river_job", "rejected_value"],
+    [1811, "no such customer", "rejected_value"], // raised by a trigger
+  ])(
+    "classifies result code %i (%s) as %s",
+    async (errcode, message, expected) => {
+      const { driver } = await setup();
+      const error = Object.assign(new Error(message), {
+        code: "ERR_SQLITE_ERROR",
+        errcode,
+      });
+      expect(driver.databaseFailure(error)).toBe(expected);
+    }
+  );
+
+  test("classifies an error that a pilot wrapped", async () => {
+    const { database, driver } = await setup();
+    const error = await Promise.resolve()
+      .then(() => database.exec("SELECT jsonb('{')"))
+      .catch((cause: unknown) => new ExtensionError("pilot failed", { cause }));
+    expect(driver.databaseFailure(error)).toBe("rejected_value");
   });
 
   test("surfaces unknown persisted states as structured row errors", async () => {

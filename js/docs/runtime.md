@@ -134,14 +134,23 @@ failures as errors.
 
 Completions are persisted in batches. Each attempt is bounded to 10 seconds
 and a batch gets three attempts with 1, 2, and 4 second backoff, matching
-River's other runtimes. After that, a transient failure (a
-`DatabaseOperationError` whose `retryable` is true) requeues the batch, and
-workers wait for completion capacity until the database recovers. Any other
-failure drops the batch: its jobs stay `running` and the rescuer retries them
-after `maintenance.rescueAfter`. Both outcomes are logged and reported as the
-`job_completion_requeued` and `job_completion_dropped` metrics. During
-shutdown the first persistent failure abandons the remaining completions to
-the rescuer, so `stop()` finishes even while the database is unavailable.
+River's other runtimes. After that, a batch that failed because the database is
+unavailable is requeued, and workers wait for completion capacity until the
+database recovers.
+
+When the database instead rejects a batch for what's in it, River splits the
+batch to save the other completions, and drops one that's rejected on its own:
+its job stays `running` and the rescuer retries it after
+`maintenance.rescueAfter`. A batch that reaches Postgres's `statement_timeout`
+or `lock_timeout` is split too, because one job's row may be locked. That job's
+completion is requeued until it can be saved.
+
+Both outcomes are logged and reported as the `job_completion_requeued` and
+`job_completion_dropped` metrics. During shutdown the first persistent failure
+abandons the remaining completions to the rescuer, so `stop()` finishes even
+while the database is unavailable. A completion that reaches one of those
+Postgres timeouts on its own is abandoned after three attempts. Without either
+timeout, `stop()` can wait until a locked row is released.
 
 A completion changes a job only while the job is still on the attempt that
 produced it: the same attempt number, claimed at the same time. The claim time

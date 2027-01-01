@@ -111,6 +111,34 @@ describe("Resumable", () => {
     );
   });
 
+  it("saves a cursor that a step changed in place only when it's set", async () => {
+    const update = vi.fn().mockResolvedValue(job({}));
+    const resumable = createResumable(
+      client(update),
+      job({
+        "river:resumable_cursor": { process: { offset: 2 } },
+        "river:resumable_step": "process",
+      })
+    );
+    await expect(
+      resumable.stepWithCursor("process", async (cursor) => {
+        (cursor as { offset: number }).offset = 9;
+        await resumable.checkpoint({ tx: {} });
+        throw new Error("failed after the checkpoint");
+      })
+    ).rejects.toThrow("failed after the checkpoint");
+    expect(update).toHaveBeenCalledExactlyOnceWith(
+      1n,
+      expect.objectContaining({
+        metadata: {
+          "river:resumable_cursor": { process: { offset: 2 } },
+          "river:resumable_step": "process",
+        },
+      }),
+      expect.anything()
+    );
+  });
+
   it("resumes cursor steps and clears consumed cursor metadata", async () => {
     const resumable = createResumable(
       client(),

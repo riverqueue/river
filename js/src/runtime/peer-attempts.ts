@@ -429,9 +429,14 @@ export class PeerAttempts {
         failure ??= { error };
         continue;
       }
-      persisting.push(
-        this.#persist(peer, prepared, coordinator.execution.startedAt)
+      const persistence = this.#persist(
+        peer,
+        prepared,
+        coordinator.execution.startedAt
       );
+      // It can fail while the next outcome is prepared; `settle` looks at it.
+      void persistence.catch(() => undefined);
+      persisting.push(persistence);
       if (persisting.length >= this.#completions.maxPendingItems) {
         await settle();
       }
