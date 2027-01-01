@@ -122,6 +122,8 @@ export class MaintenanceBatcher {
   readonly #now: () => number;
   readonly #random: () => number;
   readonly #timeoutMs: number | null;
+  /** Whether an earlier query of an unfinished batch timed out. */
+  #timedOut = false;
 
   constructor(options: MaintenanceBatcherOptions) {
     this.#now = options.now ?? (() => performance.now());
@@ -156,15 +158,27 @@ export class MaintenanceBatcher {
     );
   }
 
+  /** Count a batch that didn't fail: as a timeout if it was late, else a success. */
+  finish(): void {
+    if (this.#timedOut) this.#breaker.trip();
+    else this.#breaker.resetIfNotOpen();
+    this.#timedOut = false;
+  }
+
   /**
    * Run one batch within its timeout. `signal` ends the batch early, such as
-   * when the leadership term ends; only a timeout trips the breaker.
+   * when the leadership term ends; only a timeout trips the breaker. Pass
+   * `finish: false` when more of the batch follows, then run that or call
+   * {@link finish}, so that the breaker counts the batch once.
    */
   async run<T>(
     signal: AbortSignal,
-    batch: (bounds: RuntimeMaintenanceBatch) => Promise<T> | T
+    batch: (bounds: RuntimeMaintenanceBatch) => PromiseLike<T> | T,
+    { finish = true }: { readonly finish?: boolean } = {}
   ): Promise<T> {
     signal.throwIfAborted();
+    // An earlier batch may have been interrupted before it finished.
+    if (!finish) this.#timedOut = false;
     const timeoutMs = this.#timeoutMs;
     const timeout = new AbortController();
     const timer =
@@ -186,11 +200,12 @@ export class MaintenanceBatcher {
         signal: AbortSignal.any([signal, timeout.signal]),
         timeoutMs,
       });
-      if (timedOut()) this.#breaker.trip();
-      else this.#breaker.resetIfNotOpen();
+      this.#timedOut ||= timedOut();
+      if (finish) this.finish();
       return result;
     } catch (error: unknown) {
-      if (timedOut()) this.#breaker.trip();
+      if (this.#timedOut || timedOut()) this.#breaker.trip();
+      this.#timedOut = false;
       throw error;
     } finally {
       clearTimeout(timer);

@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   A snoozed or interrupted attempt gives its number back, so a later attempt can have the same one. Completions now also compare when the attempt was claimed.
 - Fixed a duplicate event when a job's earlier attempt finished after a later attempt had already finished. The earlier attempt is now reported as `job_race`. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+- Fixed a stuck database query being able to stop periodic jobs and other background maintenance indefinitely. [PR #1678](https://github.com/riverqueue/river/pull/1678).
 - Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 
   This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The job could then resume from the wrong step or cursor. `resumable.checkpoint` now rejects with a `LifecycleError` when a later attempt has started.

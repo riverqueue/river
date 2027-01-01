@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/baseservice"
 	"github.com/riverqueue/river/rivershared/riverpilot"
+	"github.com/riverqueue/river/rivershared/riversharedmaintenance"
 	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivershared/startstop"
 	"github.com/riverqueue/river/rivershared/testsignal"
@@ -192,6 +193,56 @@ func TestMaintenance_ShutdownErrorLogging(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMaintenance_QueryTimeout(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T, operation string) *maintenanceShutdownExecutor {
+		t.Helper()
+
+		return &maintenanceShutdownExecutor{operationFunc: func(ctx context.Context, name string) error {
+			if name != operation {
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+	}
+
+	t.Run("IndexesExist", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			svc := NewReindexer(riversharedtest.BaseServiceArchetype(t), &ReindexerConfig{IndexNames: []string{"index"}}, setup(t, "IndexesExist"))
+
+			startedAt := time.Now()
+			_, err := svc.reindexableIndexNames(t.Context())
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, riversharedmaintenance.TimeoutDefault, time.Since(startedAt))
+		})
+	})
+
+	t.Run("JobRescueMany", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			svc := NewRescuer(riversharedtest.BaseServiceArchetype(t), &JobRescuerConfig{
+				ClientRetryPolicy:   &SimpleClientRetryPolicy{},
+				WorkUnitFactoryFunc: func(string) workunit.WorkUnitFactory { return nil },
+			}, setup(t, "JobRescueMany"))
+
+			// Repeated timeouts reduce the batch size even though each fetch succeeds.
+			for range 3 {
+				require.Equal(t, riversharedmaintenance.BatchSizeDefault, svc.batchSize())
+				startedAt := time.Now()
+				_, err := svc.runOnce(t.Context())
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Equal(t, riversharedmaintenance.TimeoutDefault, time.Since(startedAt))
+			}
+			require.Equal(t, riversharedmaintenance.BatchSizeReduced, svc.batchSize())
+		})
+	})
 }
 
 // Exercise synchronous startup failures through the leader's real retry loop.

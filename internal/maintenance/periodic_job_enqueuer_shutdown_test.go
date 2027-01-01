@@ -15,7 +15,9 @@ import (
 
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/riverpilot"
+	"github.com/riverqueue/river/rivershared/riversharedmaintenance"
 	"github.com/riverqueue/river/rivershared/riversharedtest"
+	"github.com/riverqueue/river/rivershared/startstop"
 	"github.com/riverqueue/river/rivershared/testsignal"
 	"github.com/riverqueue/river/rivertype"
 )
@@ -44,6 +46,77 @@ type periodicShutdownTx struct {
 func (tx *periodicShutdownTx) Commit(ctx context.Context) error { return tx.commitFunc(ctx) }
 
 func (tx *periodicShutdownTx) Rollback(ctx context.Context) error { return tx.rollbackFunc(ctx) }
+
+func TestPeriodicJobEnqueuer_QueryTimeout(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T, pilot *PilotPeriodicJobMock) *PeriodicJobEnqueuer {
+		t.Helper()
+
+		svc, err := NewPeriodicJobEnqueuer(riversharedtest.BaseServiceArchetype(t), &PeriodicJobEnqueuerConfig{Pilot: pilot}, nil)
+		require.NoError(t, err)
+		svc.StaggerStartupDisable(true)
+		t.Cleanup(svc.Stop)
+		return svc
+	}
+
+	t.Run("PeriodicJobGetAll", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			pilot := NewPilotPeriodicJobMock()
+			svc := setup(t, pilot)
+
+			pilot.PeriodicJobGetAllMock = func(ctx context.Context, _ riverdriver.Executor, _ *riverpilot.PeriodicJobGetAllParams) ([]*riverpilot.PeriodicJob, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			startedAt := time.Now()
+			require.ErrorIs(t, svc.Start(t.Context()), context.DeadlineExceeded)
+			require.Equal(t, riversharedmaintenance.TimeoutDefault, time.Since(startedAt))
+
+			// The service can start again after the timeout.
+			pilot.PeriodicJobGetAllMock = NewPilotPeriodicJobMock().PeriodicJobGetAllMock
+			require.NoError(t, svc.Start(t.Context()))
+		})
+	})
+
+	t.Run("PeriodicJobKeepAliveAndReap", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			pilot := NewPilotPeriodicJobMock()
+			svc := setup(t, pilot)
+			_, err := svc.AddSafely(&PeriodicJob{
+				ID:              "periodic",
+				ConstructorFunc: func() (*rivertype.JobInsertParams, error) { return nil, ErrNoJobToInsert },
+				ScheduleFunc:    func(now time.Time) time.Time { return now.Add(time.Hour) },
+			})
+			require.NoError(t, err)
+
+			var calls int
+			pilot.PeriodicJobKeepAliveAndReapMock = func(ctx context.Context, _ riverdriver.Executor, _ *riverpilot.PeriodicJobKeepAliveAndReapParams) ([]*riverpilot.PeriodicJob, error) {
+				calls++
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			keepAlive := startstop.StartStopFunc(svc.periodicJobKeepAliveAndReapPeriodically)
+			require.NoError(t, keepAlive.Start(t.Context()))
+			defer keepAlive.Stop()
+
+			time.Sleep(riversharedmaintenance.TimeoutDefault)
+			synctest.Wait()
+			require.Equal(t, 1, calls)
+			require.True(t, svc.mu.TryLock(), "lock should be released after the timeout")
+			svc.mu.Unlock()
+
+			// The query runs again on the next tick.
+			time.Sleep(10 * time.Minute)
+			synctest.Wait()
+			require.Equal(t, 2, calls)
+		})
+	})
+}
 
 func TestPeriodicJobEnqueuer_ShutdownDuringStagger(t *testing.T) {
 	t.Parallel()

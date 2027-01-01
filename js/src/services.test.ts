@@ -216,13 +216,18 @@ describe("RuntimeServices", () => {
     const runPass = async (options: {
       readonly commit?: () => void;
       readonly ids: readonly string[];
-      readonly insert?: (ids: readonly string[]) => Promise<void>;
+      readonly insert?: (
+        ids: readonly string[],
+        signal: AbortSignal | undefined
+      ) => Promise<void>;
+      readonly timeoutMs?: number;
       readonly timer?: ManualTimer;
       readonly upsert?: (ids: readonly string[]) => void;
     }) => {
       const definition = defineJob<{ id: string }>()({ kind: "periodic" });
       const committed: Transaction = { inserted: [], upserted: [] };
       const errors: string[] = [];
+      let signal: AbortSignal | undefined;
       let transactions = 0;
       const services = new RuntimeServices({
         client: {
@@ -231,7 +236,7 @@ describe("RuntimeServices", () => {
             { tx }: { tx: Transaction }
           ) => {
             const ids = items.map(({ args }) => args.id);
-            await options.insert?.(ids);
+            await options.insert?.(ids, signal);
             tx.inserted.push(...ids);
           },
         } as unknown as Client,
@@ -240,8 +245,10 @@ describe("RuntimeServices", () => {
           ...serviceDriver(new SharedLeadership()),
           operationScope: async <T>(
             _tx: unknown,
-            callback: (tx: unknown) => Promise<T>
+            callback: (tx: unknown) => Promise<T>,
+            batch?: RuntimeMaintenanceBatch
           ) => {
+            signal = batch?.signal;
             transactions++;
             const tx: Transaction = { inserted: [], upserted: [] };
             const result = await callback(tx);
@@ -262,6 +269,9 @@ describe("RuntimeServices", () => {
           queueCleanerIntervalMs: 120_000,
           rescuerIntervalMs: 120_000,
           schedulerIntervalMs: 120_000,
+          ...(options.timeoutMs === undefined
+            ? {}
+            : { maintenanceTimeoutMs: options.timeoutMs }),
         },
         now: () => Temporal.Now.instant(),
         periodicJobStore: {
@@ -361,6 +371,43 @@ describe("RuntimeServices", () => {
         "periodic job first failed to insert: database is locked; no time left for 2 periodic jobs",
       ]);
       expect(pass.transactions).toBe(2);
+    });
+
+    const untilAborted = (signal: AbortSignal | undefined) =>
+      new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("timed out")));
+      });
+
+    it("doesn't insert jobs separately after running out of time", async () => {
+      const pass = await runPass({
+        ids,
+        insert: (_batch, signal) => untilAborted(signal),
+        timeoutMs: 20,
+      });
+
+      expect(pass.errors).toEqual(["timed out"]);
+      expect(pass.transactions).toBe(1);
+    });
+
+    it("ends a stuck separate insert at the limit they share", async () => {
+      const signals = new Set<AbortSignal | undefined>();
+      const pass = await runPass({
+        ids,
+        insert: async (batch, signal) => {
+          signals.add(signal);
+          rejectBroken(batch);
+          await untilAborted(signal);
+        },
+        timeoutMs: 20,
+        // So that only the signal, and not a slow test, ends the pass.
+        timer: new ManualTimer(),
+      });
+
+      expect(pass.errors).toEqual([
+        "periodic job first failed to insert: timed out; no time left for 2 periodic jobs",
+      ]);
+      expect(pass.transactions).toBe(2);
+      expect(signals.size).toBe(1);
     });
   });
 
@@ -932,6 +979,58 @@ describe("RuntimeServices", () => {
     expect(services.diagnostics.runs.notification_cleaner).toBe(2);
   });
 
+  it("rescues in reduced batches after reads and updates time out", async () => {
+    const shared = new SharedLeadership();
+    const limits: number[] = [];
+    const timeOut = (batch: RuntimeMaintenanceBatch | undefined) =>
+      new Promise<never>((_resolve, reject) => {
+        batch?.signal.addEventListener("abort", () =>
+          reject(new Error("canceling statement due to statement timeout"))
+        );
+      });
+    const services = new RuntimeServices({
+      client: {} as Client,
+      clientId: "leader",
+      driver: {
+        ...serviceDriver(shared),
+        maintenanceGetStuck: (_leader, _before, _afterId, limit, batch) => {
+          limits.push(limit);
+          // The second read times out, and each other pass's update does.
+          return limits.length === 2 ? timeOut(batch) : [{ id: 1n } as JobRow];
+        },
+        maintenanceRescue: (_leader, _before, _jobs, _options, batch) =>
+          timeOut(batch),
+      },
+      emit: () => Promise.resolve(),
+      maintenance: {
+        electionIntervalMs: 60_000,
+        jobCleanerIntervalMs: 60_000,
+        maintenanceTimeoutMs: 5,
+        queueCleanerIntervalMs: 60_000,
+        rescuerIntervalMs: 1,
+        schedulerIntervalMs: 60_000,
+      },
+      now: () => Temporal.Now.instant(),
+      periodicJobs: new PeriodicJobs(),
+      rescue: (job, at) =>
+        Promise.resolve({
+          error: { at, attempt: 1, error: "stuck", trace: "" },
+          finalizedAt: null,
+          id: job.id,
+          scheduledAt: at,
+          state: "retryable",
+        }),
+    });
+    const controller = new AbortController();
+    const running = services.run(controller.signal);
+
+    await waitUntil(() => limits.length >= 4);
+    controller.abort();
+    await running;
+
+    expect(limits.slice(0, 4)).toEqual([10_000, 10_000, 10_000, 1_000]);
+  });
+
   it("bounds each scheduler, rescuer, and queue cleaner batch", async () => {
     const shared = new SharedLeadership();
     const observed = new Map<string, number | null | undefined>();
@@ -943,7 +1042,11 @@ describe("RuntimeServices", () => {
       },
       maintenanceGetStuck: (_leader, _before, _afterId, _limit, batch) => {
         observed.set("rescuer", batch?.timeoutMs);
-        return [];
+        return [{ id: 1n } as JobRow];
+      },
+      maintenanceRescue: (_leader, _before, _jobs, _options, batch) => {
+        observed.set("rescuer_update", batch?.timeoutMs);
+        return 1;
       },
       maintenanceSchedule: (_leader, _params, batch) => {
         observed.set("scheduler", batch?.timeoutMs);
@@ -964,12 +1067,19 @@ describe("RuntimeServices", () => {
       },
       now: () => Temporal.Now.instant(),
       periodicJobs: new PeriodicJobs(),
-      rescue: () => Promise.resolve(null),
+      rescue: (job, at) =>
+        Promise.resolve({
+          error: { at, attempt: 1, error: "stuck", trace: "" },
+          finalizedAt: null,
+          id: job.id,
+          scheduledAt: at,
+          state: "retryable",
+        }),
     });
     const controller = new AbortController();
     const running = services.run(controller.signal);
 
-    await waitUntil(() => observed.size === 3);
+    await waitUntil(() => observed.size === 4);
     controller.abort();
     await running;
 
@@ -977,8 +1087,73 @@ describe("RuntimeServices", () => {
     expect(Object.fromEntries(observed)).toEqual({
       queue_cleaner: 30_000,
       rescuer: 30_000,
+      rescuer_update: 30_000,
       scheduler: 30_000,
     });
+  });
+
+  it("times out stuck periodic job queries", async () => {
+    const shared = new SharedLeadership();
+    const timedOut = new Set<string>();
+    // Each query hangs until its signal aborts, then works when retried.
+    const stuckOnce = (query: string, signal: AbortSignal | undefined) =>
+      new Promise<void>((resolve, reject) => {
+        if (timedOut.has(query)) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener("abort", () => {
+          timedOut.add(query);
+          reject(new Error("canceling statement due to statement timeout"));
+        });
+      });
+    const services = new RuntimeServices({
+      client: { insertMany: () => Promise.resolve([]) } as unknown as Client,
+      clientId: "leader",
+      driver: {
+        ...serviceDriver(shared),
+        operationScope: async (_tx, callback, batch) => {
+          await stuckOnce("insert", batch?.signal);
+          return callback("tx");
+        },
+      },
+      emit: () => Promise.resolve(),
+      maintenance: {
+        electionIntervalMs: 1,
+        jobCleanerIntervalMs: 60_000,
+        maintenanceTimeoutMs: 5,
+        queueCleanerIntervalMs: 60_000,
+        rescuerIntervalMs: 60_000,
+        schedulerIntervalMs: 60_000,
+      },
+      now: () => Temporal.Now.instant(),
+      periodicJobs: new PeriodicJobs([
+        periodicJob({
+          args: {},
+          every: { hours: 1 },
+          id: "periodic",
+          job: defineJob<object>()({ kind: "periodic" }),
+          runOnStart: true,
+        }),
+      ]),
+      periodicJobStore: {
+        getAll: async ({ signal }) => {
+          await stuckOnce("load", signal);
+          return [];
+        },
+        keepAliveAndReap: (_ids, { signal }) => stuckOnce("keep alive", signal),
+        upsertMany: () => Promise.resolve(),
+      },
+      rescue: () => Promise.resolve(null),
+    });
+    const controller = new AbortController();
+    const running = services.run(controller.signal);
+    try {
+      await waitUntil(() => timedOut.size === 3, 5_000);
+    } finally {
+      controller.abort();
+      await running;
+    }
   });
 
   it("stops cleaning notifications between batches when cancelled", async () => {

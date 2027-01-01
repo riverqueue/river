@@ -37,6 +37,9 @@ import { toJobRowPartial } from "./rows.js";
 /** Statement timeout for dropping an aborted reindex's artifacts. */
 const REINDEX_CLEANUP_TIMEOUT_MS = 15_000;
 
+/** Statement timeout for looking up the indexes to rebuild. */
+const REINDEX_LOOKUP_TIMEOUT_MS = 30_000;
+
 /**
  * Leading comment identifying reindex statements River may cancel server
  * side. The cancellation only signals a backend still running a statement
@@ -430,7 +433,8 @@ export function maintenanceRescue(
   leader: RuntimeLeader,
   attemptedBefore: Temporal.Instant,
   jobs: readonly RuntimeJobRescue[],
-  tx?: unknown
+  tx?: unknown,
+  batch?: RuntimeMaintenanceBatch
 ): Promise<number> {
   const rescue = (transaction: unknown): Promise<number> =>
     jobRescueMany(
@@ -449,13 +453,7 @@ export function maintenanceRescue(
     );
   const fenced =
     tx === undefined
-      ? withMaintenanceLeader(
-          db,
-          leader,
-          "maintenanceRescue",
-          undefined,
-          rescue
-        )
+      ? withMaintenanceLeader(db, leader, "maintenanceRescue", batch, rescue)
       : withLeaderFenceIn(db, leader, "maintenanceRescue", tx, rescue);
   return fenced.then((count) => count ?? 0);
 }
@@ -673,14 +671,32 @@ export async function maintenanceReindex(
       "reindex timeout must be a positive safe integer or null"
     );
   }
-  if (!(await maintenanceLeaderIsCurrent(db, leader))) return 0;
-  const exists = await indexesExist(db, indexes);
+  const lookup = <T>(run: (tx: PoolClient) => Promise<T>): Promise<T | null> =>
+    withMaintenanceLeader(
+      db,
+      leader,
+      "maintenanceReindexLookup",
+      {
+        // One per lookup, so `AbortSignal.any` stays cheap.
+        // eslint-disable-next-line no-restricted-properties
+        signal: AbortSignal.any([
+          signal,
+          AbortSignal.timeout(REINDEX_LOOKUP_TIMEOUT_MS),
+        ]),
+        timeoutMs: REINDEX_LOOKUP_TIMEOUT_MS,
+      },
+      run
+    );
+  const exists = await lookup((tx) => indexesExist(db, indexes, { tx }));
+  if (exists === null) return 0;
   let reindexed = 0;
   for (const index of indexes) {
     if (signal.aborted) throw signal.reason;
-    if (!(await maintenanceLeaderIsCurrent(db, leader))) return reindexed;
     if (exists.get(index) !== true) continue;
-    const artifacts = await indexReindexArtifacts(db, index);
+    const artifacts = await lookup((tx) =>
+      indexReindexArtifacts(db, index, { tx })
+    );
+    if (artifacts === null) return reindexed;
     if (artifacts.length > 0) continue;
     try {
       await reindexOne(db, index, timeoutMs, signal);
@@ -692,25 +708,6 @@ export async function maintenanceReindex(
     }
   }
   return reindexed;
-}
-
-/** Whether `leader`'s lease is still current in `river_leader`. */
-async function maintenanceLeaderIsCurrent(
-  db: PgDatabase,
-  leader: RuntimeLeader
-): Promise<boolean> {
-  const result = await db.query(
-    "maintenanceLeaderIsCurrent",
-    `
-      SELECT 1
-      FROM ${db.table("river_leader")}
-      WHERE elected_at = $1::timestamptz
-        AND expires_at >= now()
-        AND leader_id = $2::text
-    `,
-    [instantParameter(leader.electedAt), leader.leaderId]
-  );
-  return (result.rowCount ?? 0) > 0;
 }
 
 /**
@@ -762,7 +759,25 @@ async function withLeaderFenceIn<T>(
 
 /**
  * Run `run` in a transaction fenced by `leader`'s exact term, or return null
- * without running it once the lease has moved on. A `batch` bounds every
+ * without running it once the lease has moved on. See
+ * {@link withMaintenanceTransaction}.
+ */
+function withMaintenanceLeader<T>(
+  db: PgDatabase,
+  leader: RuntimeLeader,
+  operation: string,
+  batch: RuntimeMaintenanceBatch | undefined,
+  run: (transaction: PoolClient) => Promise<T>
+): Promise<T | null> {
+  return withMaintenanceTransaction(db, operation, batch, async (client) => {
+    if (!(await holdLeaderFence(db, operation, leader, client))) return null;
+    batch?.signal.throwIfAborted();
+    return run(client);
+  });
+}
+
+/**
+ * Run `run` in a transaction. A `batch` bounds every
  * statement with its timeout (`statement_timeout`, or none for `null`), so a
  * timed-out batch fails and rolls back like Go's. When the batch's signal
  * aborts, as when its term ends or the client stops, the connection is
@@ -770,13 +785,12 @@ async function withLeaderFenceIn<T>(
  * once, like a cancelled context in River for Go, so a statement stuck on
  * a half-open socket can't hold up a stop.
  */
-async function withMaintenanceLeader<T>(
+export async function withMaintenanceTransaction<T>(
   db: PgDatabase,
-  leader: RuntimeLeader,
   operation: string,
   batch: RuntimeMaintenanceBatch | undefined,
   run: (transaction: PoolClient) => Promise<T>
-): Promise<T | null> {
+): Promise<T> {
   if (db.pool === null) {
     throw unsupportedError(
       "maintenance",
@@ -800,14 +814,17 @@ async function withMaintenanceLeader<T>(
     lease.destroy();
   };
   signal?.addEventListener("abort", destroy, { once: true });
-  const step = <T>(operation: Promise<T>): Promise<T> =>
-    abortablePromise(lease.race(operation), signal);
+  // Start nothing once the signal has aborted: nothing would handle its error.
+  const step = async <T>(operation: () => Promise<T>): Promise<T> => {
+    signal?.throwIfAborted();
+    return abortablePromise(lease.race(operation()), signal);
+  };
   let transactionStarted = false;
   try {
-    await step(client.query("BEGIN"));
+    await step(() => client.query("BEGIN"));
     transactionStarted = true;
     if (batch !== undefined) {
-      await step(
+      await step(() =>
         db.query(
           `${operation}Timeout`,
           "SELECT set_config('statement_timeout', $1::text, true)",
@@ -816,18 +833,15 @@ async function withMaintenanceLeader<T>(
         )
       );
     }
-    const held = await step(holdLeaderFence(db, operation, leader, client));
-    if (!held) {
-      await step(client.query("ROLLBACK"));
-      transactionStarted = false;
-      return null;
-    }
-    const result = await step(run(client));
-    await step(client.query("COMMIT"));
+    const result = await step(() => run(client));
+    await step(() => client.query("COMMIT"));
     transactionStarted = false;
     return result;
   } catch (cause: unknown) {
-    if (transactionStarted && !lease.failed && signal?.aborted !== true) {
+    if (!transactionStarted) {
+      // `BEGIN` may still take effect, as after a client-side query timeout.
+      lease.destroy();
+    } else if (!lease.failed && signal?.aborted !== true) {
       try {
         await lease.race(client.query("ROLLBACK"));
       } catch {

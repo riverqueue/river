@@ -339,12 +339,15 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 		subServices            []startstop.Service
 	)
 	if err := func() error {
+		queryCtx, cancel := context.WithTimeout(ctx, riversharedmaintenance.TimeoutDefault)
+		defer cancel()
+
 		var err error
-		initialPeriodicJobs, err = s.Config.Pilot.PeriodicJobGetAll(ctx, s.exec, &riverpilot.PeriodicJobGetAllParams{
+		initialPeriodicJobs, err = s.Config.Pilot.PeriodicJobGetAll(queryCtx, s.exec, &riverpilot.PeriodicJobGetAllParams{
 			Schema: s.Config.Schema,
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("error loading periodic jobs: %w", err)
 		}
 
 		for _, hook := range s.Config.PluginLookupGlobal.ByKind(pluginlookup.PluginKindHookPeriodicJobsStart) {
@@ -719,7 +722,10 @@ func (s *PeriodicJobEnqueuer) periodicJobKeepAliveAndReapPeriodically(ctx contex
 							}
 						}
 
-						if _, err := s.Config.Pilot.PeriodicJobKeepAliveAndReap(ctx, s.exec, &riverpilot.PeriodicJobKeepAliveAndReapParams{
+						queryCtx, cancel := context.WithTimeout(ctx, riversharedmaintenance.TimeoutDefault)
+						defer cancel()
+
+						if _, err := s.Config.Pilot.PeriodicJobKeepAliveAndReap(queryCtx, s.exec, &riverpilot.PeriodicJobKeepAliveAndReapParams{
 							ID:     ids,
 							Schema: s.Config.Schema,
 						}); err != nil {

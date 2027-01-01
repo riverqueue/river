@@ -481,10 +481,13 @@ export interface InsertDriver<
    * driver, passed as `{ tx }`. For some backends it is an opaque token
    * rather than a usable connection. A driver without this method runs
    * every operation without a scope.
+   *
+   * `batch` bounds a transaction River owns, where the driver supports it.
    */
   operationScope?<T>(
     tx: Transaction | undefined,
-    callback: (tx: Transaction) => Promise<T>
+    callback: (tx: Transaction) => Promise<T>,
+    batch?: RuntimeMaintenanceBatch
   ): Promise<T>;
 }
 
@@ -659,7 +662,8 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
     leader: RuntimeLeader,
     attemptedBefore: Temporal.Instant,
     jobs: readonly RuntimeJobRescue[],
-    options?: InsertDriverOptions<Transaction>
+    options?: InsertDriverOptions<Transaction>,
+    batch?: RuntimeMaintenanceBatch
   ): BackendResult<number>;
   /** Delete one bounded page of terminal jobs. */
   maintenanceCleanJobs?(

@@ -1,6 +1,7 @@
 package com.riverqueue;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -16,6 +17,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
@@ -333,6 +335,40 @@ class SchedulingTest {
       assertEquals(1, client.jobs().list(JobQuery.all()).jobs().size());
       assertEquals("schedule failed", errors.remove().getMessage());
       assertTrue(errors.isEmpty());
+    }
+  }
+
+  @Test
+  @Tag("postgres")
+  @SuppressWarnings("try") // Resources intentionally scope background activity.
+  void periodicInsertsTimeOut() throws Exception {
+    var base = new Client(databases.open(directory.resolve("river.db")));
+    assumeTrue(base.database().dialect() == Database.Dialect.POSTGRES);
+    var timeouts = new LinkedBlockingQueue<String>();
+    var client =
+        base.withHooks(
+            (HookInsertBegin)
+                (connection, type, args, options) -> {
+                  try (var statement = connection.createStatement();
+                      var rows = statement.executeQuery("SHOW statement_timeout")) {
+                    rows.next();
+                    timeouts.add(rows.getString(1));
+                  }
+                });
+    try (var workers =
+        client.toBuilder()
+            .queue("default", 1)
+            .worker(TYPE, context -> {})
+            .periodic(
+                "periodic",
+                Schedule.every(Duration.ofDays(1)),
+                TYPE,
+                "periodic",
+                InsertOptions.defaults(),
+                true)
+            .build()
+            .start()) {
+      assertEquals("30s", timeouts.poll(5, TimeUnit.SECONDS));
     }
   }
 

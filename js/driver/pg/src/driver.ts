@@ -692,7 +692,8 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
    */
   async operationScope<T>(
     tx: ClientBase | Transaction | undefined,
-    callback: (tx: ClientBase | Transaction) => Promise<T>
+    callback: (tx: ClientBase | Transaction) => Promise<T>,
+    batch?: RuntimeMaintenanceBatch
   ): Promise<T> {
     if (tx !== undefined) return callback(tx);
     if (this.pool === null) {
@@ -701,6 +702,14 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
         "PgDriver was constructed with a single client, so River can't open " +
           "a transaction of its own for this operation; pass { tx } or " +
           "construct PgDriver with a Pool"
+      );
+    }
+    if (batch !== undefined) {
+      return maintenanceSql.withMaintenanceTransaction(
+        this.#db,
+        "operationScope",
+        batch,
+        callback
       );
     }
     return this.#db.transaction(
@@ -804,14 +813,16 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
     leader: RuntimeLeader,
     attemptedBefore: Temporal.Instant,
     jobs: readonly RuntimeJobRescue[],
-    options?: InsertDriverOptions<ClientBase | Transaction>
+    options?: InsertDriverOptions<ClientBase | Transaction>,
+    batch?: RuntimeMaintenanceBatch
   ): Promise<number> {
     return maintenanceSql.maintenanceRescue(
       this.#db,
       leader,
       attemptedBefore,
       jobs,
-      options?.tx
+      options?.tx,
+      batch
     );
   }
 

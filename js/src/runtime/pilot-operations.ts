@@ -433,57 +433,71 @@ export class PilotOperations<Transaction = unknown> {
     leader: RuntimeLeader,
     attemptedBefore: Temporal.Instant,
     jobs: readonly RuntimeJobRescue[],
-    signal: AbortSignal
+    batch: RuntimeMaintenanceBatch
   ): Promise<number> {
     const interceptor = this.#intercept.rescue?.bind(this.#intercept);
     if (interceptor === undefined) {
       return Promise.resolve(
-        driver.maintenanceRescue?.(leader, attemptedBefore, jobs) ?? 0
+        driver.maintenanceRescue?.(
+          leader,
+          attemptedBefore,
+          jobs,
+          undefined,
+          batch
+        ) ?? 0
       );
     }
     const database = this.#requireDatabase();
+    if (driver.maintenanceTransaction === undefined) {
+      return Promise.reject(
+        new ExtensionError(
+          "the client's driver can't run the rescuer's update in a pilot transaction"
+        )
+      );
+    }
     const frozenJobs = Object.freeze([...jobs]);
-    return database.transaction(
-      (tx) =>
-        runInterceptor<number>({
-          invoke: (next) =>
-            interceptor(
-              Object.freeze({
-                attemptedBefore,
-                database,
-                jobs: frozenJobs,
-                leader,
-                signal,
-                tx,
-              }),
-              next
-            ),
-          mode: "optional",
-          operation: "rescue",
-          replacement: (result) => {
-            if (
-              typeof result !== "number" ||
-              !Number.isSafeInteger(result) ||
-              result < 0 ||
-              result > frozenJobs.length
-            ) {
-              throw violation(
-                `rescue interceptor resolved with ${String(result)}, not a count of at most ${frozenJobs.length} rescued jobs`
-              );
-            }
-            return result;
-          },
-          snapshot: (count) => count,
-          standard: async () =>
-            (await driver.maintenanceRescue?.(
-              leader,
+    // Like `deleteBefore`, the whole interceptor gets the bounds of River's own
+    // update.
+    const rescued = driver.maintenanceTransaction(leader, batch, (tx) =>
+      runInterceptor<number>({
+        invoke: (next) =>
+          interceptor(
+            Object.freeze({
               attemptedBefore,
-              frozenJobs,
-              { tx }
-            )) ?? 0,
-        }),
-      { signal }
+              database,
+              jobs: frozenJobs,
+              leader,
+              signal: batch.signal,
+              tx,
+            }),
+            next
+          ),
+        mode: "optional",
+        operation: "rescue",
+        replacement: (result) => {
+          if (
+            typeof result !== "number" ||
+            !Number.isSafeInteger(result) ||
+            result < 0 ||
+            result > frozenJobs.length
+          ) {
+            throw violation(
+              `rescue interceptor resolved with ${String(result)}, not a count of at most ${frozenJobs.length} rescued jobs`
+            );
+          }
+          return result;
+        },
+        snapshot: (count) => count,
+        standard: async () =>
+          (await driver.maintenanceRescue?.(
+            leader,
+            attemptedBefore,
+            frozenJobs,
+            { tx }
+          )) ?? 0,
+      })
     );
+    return Promise.resolve(rescued).then((count) => count ?? 0);
   }
 
   /** Retry one job, as `client.jobs.retry` does. */

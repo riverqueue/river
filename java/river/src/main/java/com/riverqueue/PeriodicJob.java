@@ -45,6 +45,16 @@ public record PeriodicJob<A>(
             base.unique());
     // A periodic occurrence supplies the default date without turning an available job into
     // a scheduled one or overriding an explicitly configured date, matching Go's enqueuer.
-    river.transaction(c -> river.insert(c, type, args, options, scheduledAt));
+    river.transaction(
+        c -> {
+          // A stuck insert would otherwise hold up every other periodic job. Go limits it with a
+          // context deadline instead. SQLite already limits how long it waits for a lock.
+          if (river.database().dialect() == Database.Dialect.POSTGRES)
+            try (var statement =
+                Sql.prepare(c, Sql.query(river.database(), "periodic_insert_timeout"))) {
+              statement.execute();
+            }
+          return river.insert(c, type, args, options, scheduledAt);
+        });
   }
 }

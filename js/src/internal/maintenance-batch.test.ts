@@ -200,6 +200,37 @@ describe("MaintenanceBatcher", () => {
     expect(batcher.batchSize).toBe(BATCH_SIZE_REDUCED);
   });
 
+  it("counts a batch of several queries once, late if any was", async () => {
+    const { batcher, clock } = setup(1_000);
+    const late = () => {
+      clock.now += 1_000;
+    };
+
+    // Both queries of the second batch are late.
+    for (const second of [() => {}, late, null]) {
+      expect(batcher.batchSize).toBe(BATCH_SIZE_DEFAULT);
+      await batcher.run(signal, late, { finish: false });
+      if (second === null) batcher.finish();
+      else await batcher.run(signal, second);
+    }
+    expect(batcher.batchSize).toBe(BATCH_SIZE_REDUCED);
+  });
+
+  it("forgets a late query of a batch that never finished", async () => {
+    const { batcher, clock } = setup(1_000);
+    const late = () => {
+      clock.now += 1_000;
+    };
+    await batcher.run(signal, late, { finish: false });
+
+    await batcher.run(signal, () => {}, { finish: false });
+    batcher.finish();
+    for (let index = 0; index < batcher.breaker.limit - 1; index++) {
+      await batcher.run(signal, late);
+    }
+    expect(batcher.batchSize).toBe(BATCH_SIZE_DEFAULT);
+  });
+
   it("passes the batch its timeout and a signal that aborts at it", async () => {
     const batcher = new MaintenanceBatcher({ timeoutMs: 5 });
     let reason: unknown;
