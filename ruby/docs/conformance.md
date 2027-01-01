@@ -84,6 +84,10 @@ Postgres. Finishing jobs therefore takes more round trips, but a job whose row i
 locked only holds up itself. Results are stored again as often as in Go, without
 Go's limit of ten seconds for each try.
 
+Retrying a job notifies clients, so that it can start right away. In Go, it waits
+for the next poll. Retrying a job that has used 32,767 attempts, the most that the
+database can store, raises an error that says so.
+
 Maintenance follows Go's services, intervals, batch sizes, and time limits, with
 these differences:
 

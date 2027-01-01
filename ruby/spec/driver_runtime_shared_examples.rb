@@ -789,6 +789,25 @@ RSpec.shared_examples "driver job state machine" do
     expect(driver.job_delete_if_running(untouched.id)).to be false
   end
 
+  it "deletes many jobs in the order of their parameters" do
+    jobs = (1..5).map { |value| insert_job(value) }
+    [[0, 10, :completed], [1, 20, :completed], [3, 20, :cancelled]].each do |index, age, state|
+      client.job_update(jobs[index].id, finalized_at: now - age, state: state)
+    end
+
+    orders = [[:finalized_at, :asc], [:finalized_at, :desc], [:id, :desc], [:scheduled_at, :asc]].map do |sort_by, sort_order|
+      params = River::JobListParams.new(kinds: [jobs[0].kind], sort_by: sort_by, sort_order: sort_order)
+      deleted = nil
+      savepoint(driver) do
+        deleted = driver.job_delete_many(params)
+        raise driver.rollback_exception
+      end
+      expect(deleted.map(&:id)).to eq(driver.job_list(params).map(&:id))
+      deleted.map { |job| jobs.map(&:id).index(job.id) }
+    end
+    expect(orders.first(2)).to eq([[1, 3, 0, 2, 4], [0, 3, 1, 4, 2]])
+  end
+
   it "retries exhausted finalized jobs but does not reset active attempts" do
     job = insert_job(1, max_attempts: 1, scheduled_at: now - 1)
     driver.job_get_available(attempted_by: "worker", max: 1, now: now, queue: "default")

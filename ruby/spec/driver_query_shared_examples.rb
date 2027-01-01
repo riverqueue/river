@@ -123,8 +123,60 @@ RSpec.shared_examples "driver query efficiency" do
     expect(updated.max_attempts).to eq(30)
 
     statements = sql_statements(@driver) { deleted = client.job_delete(job.id) }
-    expect(statements.length).to eq(1)
+    expect(statements.length).to eq(3) # with its transaction
     expect(deleted).to have_attributes(id: job.id, max_attempts: 30, metadata: merged.metadata)
+  end
+
+  %i[job_cancel job_delete job_retry].each do |name|
+    it "changes nothing if #{name} can't read the job" do
+      notified = []
+      @driver.define_singleton_method(:runtime_notify) { |*args, **| notified << args }
+      job = client.insert(args, scheduled_at: Time.now.utc + 60).job
+      malformed = @driver.send(:runtime_json, ["not an object"])
+      @driver.send(:runtime_execute, "UPDATE river_job SET metadata = #{malformed} WHERE id = #{job.id}")
+
+      expect { client.public_send(name, job.id) }.to raise_error(River::JobRowDecodeError, /metadata/)
+
+      row = @driver.send(:runtime_query_rows, "SELECT state, metadata = #{malformed} AS unchanged FROM river_job").first
+      expect(row.transform_keys(&:to_sym)).to match(state: "scheduled", unchanged: be(true).or(eq(1)))
+      expect(notified).to be_empty
+    end
+  end
+
+  it "deletes many jobs with one statement" do
+    jobs = client.insert_many(Array.new(3) { River::InsertManyParams.new(args) }).map(&:job)
+    @driver.transaction {}
+    deleted = nil
+    statements = sql_statements(@driver) { deleted = client.job_delete_many(queues: ["default"], limit: 2).jobs }
+
+    expect(statements.length).to eq(3) # with its transaction
+    expect(deleted.map(&:id)).to eq(jobs.first(2).map(&:id))
+  end
+
+  it "returns deleted jobs as they were last, even if they changed after the statement began" do
+    skip "Postgres only" unless @driver.send(:runtime_postgres?)
+
+    job = client.insert(args, state: :scheduled, scheduled_at: Time.now.utc + 60).job
+    key = rand(2**31)
+    lock = "pg_advisory_xact_lock(#{key}, 0)"
+    @driver.define_singleton_method(:runtime_query_jobs) do |sql, **options|
+      # Waits after the statement has taken its snapshot.
+      sql = sql.sub("WHERE", "WHERE #{lock} IS NOT NULL AND") if sql.include?("deleted_jobs")
+      super(sql, **options)
+    end
+    deletion = nil
+    @driver.transaction do
+      @driver.send(:runtime_query_rows, "SELECT #{lock}")
+      deletion = Thread.new { client.job_delete_many(ids: [job.id]).jobs }
+      waiting = "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = #{key} AND NOT granted"
+      Timeout.timeout(5) { sleep(0.005) while @driver.send(:runtime_query_rows, waiting).empty? }
+      client.job_retry(job.id)
+    end
+
+    expect(deletion.value).to contain_exactly(have_attributes(id: job.id, state: "available"))
+    expect(@driver.job_get_by_id(job.id)).to be_nil
+  ensure
+    deletion&.join
   end
 
   it "returns retry state from the write and sends its notification atomically" do

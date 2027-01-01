@@ -149,6 +149,8 @@ shared_examples "driver shared examples" do
   end
 
   it "rolls back cancellation if publishing its notification fails" do
+    next if driver.send(:runtime_postgres?) # cancels and notifies with one statement
+
     job = client.insert(SimpleArgs.new(job_num: 1)).job
     driver.define_singleton_method(:runtime_notify) { |*_args| raise "notification failed" }
 

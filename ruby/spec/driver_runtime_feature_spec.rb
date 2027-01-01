@@ -62,14 +62,38 @@ RSpec.describe "River shared driver runtime edge cases", database: :sqlite do
     expect(postgres_driver.notification_delete_before(horizon: Time.now.utc)).to eq(0)
   end
 
-  it "returns a freshly read job if deletion loses a race" do
-    replacement = Struct.new(:state).new(River::JOB_STATE_RUNNING)
-    driver = Object.new.extend(River::Driver::Runtime)
-    driver.define_singleton_method(:job_get_by_id) { |_id| replacement }
-    driver.define_singleton_method(:runtime_job_columns) { "*" }
-    driver.define_singleton_method(:runtime_query_jobs) { |_sql| [] }
+  it "cancels without a Postgres notification when Yugabyte disables them" do
+    sql = nil
+    capabilities = River::Driver::PostgresCapabilities.new(product: "YugabyteDB", version_num: 150_012, yb_listen_notify_enabled: false)
+    postgres_driver.define_singleton_method(:postgres_capabilities) { capabilities }
+    postgres_driver.define_singleton_method(:runtime_query_rows) do |statement|
+      sql = statement
+      []
+    end
 
-    expect(driver.job_delete(1)).to equal(replacement)
+    expect(postgres_driver.job_cancel(1)).to be_nil
+    expect(sql).to include("UPDATE river_job")
+    expect(sql).not_to include("pg_notify")
+  end
+
+  it "reads a job that it can't change in the same SQLite transaction" do
+    reads = []
+    sqlite_driver.define_singleton_method(:job_get_by_id) do |id|
+      reads << [id, SQLITE_DB.in_transaction?]
+      super(id)
+    end
+
+    expect(sqlite_driver.job_cancel(-1)).to be_nil
+    expect(sqlite_driver.job_delete(-2)).to be_nil
+    expect(reads).to eq([[-1, true], [-2, true]])
+  end
+
+  it "deletes many SQLite jobs in descending order" do
+    sqlite_test_transaction do
+      client = River::Client.new(sqlite_driver)
+      ids = Array.new(3) { client.insert(River::JobArgsHash.new(:ordered, {})).job.id }
+      expect(client.job_delete_many(kinds: ["ordered"], sort_order: :desc).jobs.map(&:id)).to eq(ids.reverse)
+    end
   end
 
   it "uses the shared unfiltered-list implementation" do
