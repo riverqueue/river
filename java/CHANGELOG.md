@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Workers no longer look for cancelled jobs by reading every running job in the database twenty times a second. Like River for Go, they check only the jobs they're working: every two seconds, or once a minute while they receive notifications, which tell them about cancellations right away. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 - `insertMany` now inserts the whole batch with one statement, like River for Go, so large batches are faster. Insert hooks for all jobs of a batch now run before any of them is inserted. Arguments are encoded before middleware and hooks run, so changing an argument object there no longer affects the inserted job. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Rebuilding an index now times out after a minute by default, like River for Go. Previously, it timed out after five minutes. Use the new `Client.Builder.reindexTimeout` to raise or remove the limit if you have indexes that take longer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - If a transaction that calls `WorkContext.checkpoint` rolls back, a retry may now repeat steps that finished since the last committed checkpoint, like River for Go. Previously, River restored their progress. [PR #1656](https://github.com/riverqueue/river/pull/1656).
@@ -19,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a running job not being cancelled by another client while its own client was stopping gracefully. The job ran until it finished or timed out. [PR #1653](https://github.com/riverqueue/river/pull/1653).
+- Fixed a job being cancelled as soon as it started if it had been cancelled while it was waiting, and then retried within a minute. [PR #1653](https://github.com/riverqueue/river/pull/1653).
+- Fixed workers not receiving notifications when the application's data source disables auto-commit. [PR #1653](https://github.com/riverqueue/river/pull/1653).
 - Fixed jobs starting late when they were inserted from a host whose clock was ahead of the database's. Jobs inserted without a scheduled time now use the database's time, unless you configure your own clock. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Fixed jobs starting early when their worker's clock was ahead of the database's, and late when it was behind. Workers now use the database's clock to check whether a job is due. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - Fixed a running job timing out too early or too late when the client's system clock was changed. [PR #1656](https://github.com/riverqueue/river/pull/1656).
