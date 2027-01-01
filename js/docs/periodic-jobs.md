@@ -133,7 +133,9 @@ cron("0 9 * * *", { timeZone: "UTC" }); // Equivalent, but JavaScript-only.
 rules cron can't express can be written directly.
 
 `next` must return an instant after `after`, or `null` to stop scheduling. A
-schedule that throws stops only its own job, and River logs the error.
+schedule that throws stops only its own job, and River logs the error. With
+durable periodic jobs, a job whose schedule returned `null` stays stopped when
+another client becomes the leader.
 
 ## Leadership and failures
 

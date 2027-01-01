@@ -39,6 +39,52 @@ describe("periodic registration persistence", () => {
     expect(periodicJobKeepAliveIds(jobs)).toEqual(["fresh"]);
   });
 
+  it("doesn't run a schedule again that ended before a leadership change", () => {
+    const ended = Temporal.Instant.from("0001-01-01T00:00:00Z");
+    const last = start.add({ hours: 1 });
+    const jobs = new PeriodicJobs([
+      periodicJob({
+        args: { scope: "once" },
+        id: "once",
+        job: report,
+        schedule: {
+          next: (after) =>
+            Temporal.Instant.compare(after, last) < 0 ? last : null,
+        },
+      }),
+    ]);
+    advance(jobs);
+    const lastBatch = advance(jobs, last);
+    expect(lastBatch.occurrences).toHaveLength(1);
+    expect(lastBatch.durableUpdates).toEqual([
+      { id: "once", nextRunAt: ended },
+    ]);
+
+    // The next leader's schedule would go on, but the saved run time counts.
+    const successor = new PeriodicJobs([hourly("once")]);
+    const saved = new Map([["once", ended]]);
+    resetPeriodicJobs(successor, saved);
+    advancePeriodicJobs(successor, last, saved, () => undefined);
+    expect(advance(successor, last.add({ hours: 5 })).occurrences).toEqual([]);
+  });
+
+  it("doesn't save a schedule that throws as ended", () => {
+    const jobs = new PeriodicJobs([
+      periodicJob({
+        args: { scope: "broken" },
+        id: "broken",
+        job: report,
+        schedule: {
+          next: () => {
+            throw new Error("schedule failed");
+          },
+        },
+      }),
+    ]);
+    const batch = advancePeriodicJobs(jobs, start, new Map(), () => undefined);
+    expect(batch.durableUpdates).toEqual([]);
+  });
+
   it("ignores a commit for a removed registration", () => {
     const jobs = new PeriodicJobs();
     const handle = jobs.add(hourly("hourly"));
@@ -64,7 +110,7 @@ describe("periodic registration persistence", () => {
     expect(periodicJobKeepAliveIds(jobs)).toEqual(["hourly"]);
   });
 
-  it("keeps a stopped schedule pending until it has a saved position", () => {
+  it("refreshes a schedule that never runs once it's saved as ended", () => {
     const jobs = new PeriodicJobs([
       periodicJob({
         args: { scope: "stopped" },
@@ -74,10 +120,13 @@ describe("periodic registration persistence", () => {
       }),
     ]);
     const batch = advance(jobs);
-    expect(batch.durableUpdates).toEqual([]);
+    expect(batch.durableUpdates).toEqual([
+      { id: "stopped", nextRunAt: Temporal.Instant.from("0001-01-01T00:00Z") },
+    ]);
+    expect(periodicJobKeepAliveIds(jobs)).toEqual([]);
     batch.markPersisted();
 
-    expect(periodicJobKeepAliveIds(jobs)).toEqual([]);
+    expect(periodicJobKeepAliveIds(jobs)).toEqual(["stopped"]);
   });
 
   it("promotes only registrations included in a committed batch", () => {

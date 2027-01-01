@@ -227,6 +227,12 @@ interface RegistryInternals {
 const DUE_MARGIN = { milliseconds: 100 } as const;
 
 /**
+ * The next run time saved for a job whose schedule has ended: Go's zero time.
+ * It tells the next leader not to run the job again.
+ */
+const SCHEDULE_ENDED = Temporal.Instant.from("0001-01-01T00:00:00Z");
+
+/**
  * @internal Insert options whose `scheduledAt` is a periodic occurrence time
  * rather than a caller's schedule. Like Go River's periodic enqueuer, which
  * sets the occurrence time only after the insert state is resolved, such a
@@ -458,7 +464,7 @@ export function advancePeriodicJobs(
       if (id !== null) durableNextRuns.delete(id);
       const nextRunAt =
         seeded ?? safeNextOccurrence(entry.job, now, onScheduleError);
-      entry.nextRun = nextRunAt;
+      entry.nextRun = unlessEnded(nextRunAt);
       runs.push({
         entry,
         generation: entry.generation,
@@ -481,7 +487,7 @@ export function advancePeriodicJobs(
       entry.nextRun,
       onScheduleError
     );
-    entry.nextRun = nextRunAt;
+    entry.nextRun = unlessEnded(nextRunAt);
     runs.push({
       entry,
       generation: entry.generation,
@@ -612,14 +618,27 @@ function everySchedule(interval: DurationInput): PeriodicSchedule {
   });
 }
 
-/** A schedule that throws stops scheduling its job instead of spinning. */
+function unlessEnded(
+  nextRunAt: Temporal.Instant | null
+): Temporal.Instant | null {
+  return nextRunAt === null ||
+    Temporal.Instant.compare(nextRunAt, SCHEDULE_ENDED) === 0
+    ? null
+    : nextRunAt;
+}
+
+/**
+ * Returns {@link SCHEDULE_ENDED} when the schedule has no more runs. A schedule
+ * that throws stops scheduling its job instead of spinning, and returns null so
+ * that nothing is saved and the next leader tries it again.
+ */
 function safeNextOccurrence(
   job: PeriodicJob,
   after: Temporal.Instant,
   onScheduleError: (job: PeriodicJob, error: unknown) => void
 ): Temporal.Instant | null {
   try {
-    return nextOccurrence(job.schedule, after);
+    return nextOccurrence(job.schedule, after) ?? SCHEDULE_ENDED;
   } catch (error: unknown) {
     onScheduleError(job, error);
     return null;
