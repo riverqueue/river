@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   Client,
@@ -1042,6 +1043,35 @@ describe("SqliteDriver runtime", () => {
     } finally {
       await run.stop();
     }
+  });
+
+  test("another client can cancel a job that a graceful stop waits for, like Go", async () => {
+    const { database, driver } = await setup();
+    const job = defineJob({ kind: "sqlite_runtime_cancel_while_stopping" });
+    const client = new Client(driver, {
+      leaderElectionDisabled: true,
+      queues: { default: { maxWorkers: 1 } },
+      workers: new Workers().add(job, ({ signal }) =>
+        delay(60_000, undefined, { signal })
+      ),
+    });
+    const inserted = await client.insert(job, {});
+    const run = await client.start();
+    try {
+      await waitUntil(() => run.diagnostics.activeAttempts === 1);
+      const stopped = run.stop({ timeout: { seconds: 4 } });
+
+      // Request cancellation without a notification, which the client could
+      // still receive if it has only begun to stop.
+      database.exec(
+        `UPDATE river_job SET metadata =
+           jsonb_set(metadata, '$.cancel_attempted_at', '2026-01-02T03:04:05Z')`
+      );
+      await stopped;
+    } finally {
+      await run.stop({ mode: "cancel" });
+    }
+    expect((await client.jobs.get(inserted.job.id))?.state).toBe("cancelled");
   });
 
   test("claims only kinds with workers when fetchOnlyKnownKinds is set", async () => {

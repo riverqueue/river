@@ -749,8 +749,9 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
 
   /**
    * The IDs among `ids` of running jobs with a cancellation request, like
-   * River for Go's `JobGetCancelRequested`. A runtime without notifications
-   * checks its running attempts with it every two seconds.
+   * River for Go's `JobGetCancelRequested`. A runtime checks its running
+   * attempts with it every two seconds without notifications or while it
+   * stops, and otherwise every minute, in case a notification is lost.
    */
   jobGetCancelRequested?(
     ids: readonly bigint[],
