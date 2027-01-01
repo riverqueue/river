@@ -286,12 +286,29 @@ RSpec.describe "resumable job execution" do
     expect(captured).to be_a(River::Error).and have_attributes(message: "job must be running")
   end
 
+  it "rejects a checkpoint and keeps its progress when the job was claimed again" do
+    row = build_row
+    driver = Object.new
+    driver.define_singleton_method(:job_metadata_merge_for_attempt) { |_row, _updates| nil }
+    driver.define_singleton_method(:job_get_by_id) { |_id| row.dup.tap { |current| current.attempt += 1 } }
+    job = build_job(driver: driver, row: row)
+    job.resumable_step("first") {}
+
+    expect do
+      job.resumable_step_cursor("items") { job.resumable_checkpoint(cursor: 42) }
+    end.to raise_error(River::Error, "job attempt is no longer current")
+    job.__capture_resumable_metadata!
+
+    expect(job.row).to be(row)
+    expect(job.metadata_updates).to eq(River::RESUMABLE_STEP_METADATA_KEY => "first")
+  end
+
   it "persists the current step and optional cursor immediately" do
     row = build_row
     received = nil
     driver = Object.new
-    driver.define_singleton_method(:job_metadata_merge) do |id, updates|
-      received = [id, updates]
+    driver.define_singleton_method(:job_metadata_merge_for_attempt) do |attempt, updates|
+      received = [attempt, updates]
       row.dup.tap { |updated| updated.metadata = row.metadata.merge(updates) }
     end
 
@@ -300,7 +317,7 @@ RSpec.describe "resumable job execution" do
     job.resumable_step_cursor("items") { job.resumable_checkpoint(cursor: {last_id: 42}) }
 
     expect(received).to eq([
-      123,
+      job.__claimed_row,
       {
         River::RESUMABLE_STEP_METADATA_KEY => "items",
         River::RESUMABLE_CURSOR_METADATA_KEY => {"items" => {"last_id" => 42}}
@@ -311,7 +328,8 @@ RSpec.describe "resumable job execution" do
 
   it "raises when the job disappears during an immediate checkpoint" do
     driver = Object.new
-    driver.define_singleton_method(:job_metadata_merge) { |_id, _updates| nil }
+    driver.define_singleton_method(:job_metadata_merge_for_attempt) { |_row, _updates| nil }
+    driver.define_singleton_method(:job_get_by_id) { |_id| nil }
     job = build_job(driver: driver)
     captured = nil
     job.resumable_step("inside") do
@@ -327,7 +345,7 @@ RSpec.describe "resumable job execution" do
 
   it "does not advance progress when the checkpoint write fails" do
     driver = Object.new
-    driver.define_singleton_method(:job_metadata_merge) { |_id, _updates| raise "database unavailable" }
+    driver.define_singleton_method(:job_metadata_merge_for_attempt) { |_row, _updates| raise "database unavailable" }
     job = build_job(driver: driver)
     job.resumable_step(:prepare) {}
 
@@ -345,7 +363,7 @@ RSpec.describe "resumable job execution" do
       River::RESUMABLE_CURSOR_METADATA_KEY => {"items" => 42}
     })
     driver = Object.new
-    driver.define_singleton_method(:job_metadata_merge) do |_id, updates|
+    driver.define_singleton_method(:job_metadata_merge_for_attempt) do |_row, updates|
       row.dup.tap { |updated| updated.metadata = row.metadata.merge(updates) }
     end
     job = build_job(driver: driver, row: row)
@@ -366,7 +384,7 @@ RSpec.describe "resumable job execution" do
   it "persists cursor changes made after an explicit checkpoint" do
     row = build_row
     driver = Object.new
-    driver.define_singleton_method(:job_metadata_merge) do |_id, updates|
+    driver.define_singleton_method(:job_metadata_merge_for_attempt) do |_row, updates|
       row.dup.tap { |updated| updated.metadata = row.metadata.merge(updates) }
     end
     job = build_job(driver: driver, row: row)

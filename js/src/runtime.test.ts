@@ -24,6 +24,7 @@ import {
   JobAttemptFinishedError,
   JobStuckError,
   JobTimeoutError,
+  LifecycleError,
   ValidationError,
 } from "./errors.js";
 import { registerDriver } from "./internal/driver-registry.js";
@@ -170,7 +171,6 @@ class FakeRuntimeDriver implements RuntimeDriver {
             command
           ),
           key: jobCompletionKey(command),
-          status: "applied",
         }
     );
   }
@@ -935,13 +935,14 @@ describe("Client runtime", () => {
     const driver = new FakeRuntimeDriver();
     driver.claim = [fakeJob("test", 1n), fakeJob("test", 2n)];
     // The first attempt commits both completions, but its reply arrives only
-    // after the attempt timed out. The retry then finds the rows finished.
-    // Job 2 was meanwhile cancelled by another process, which is a race.
+    // after the attempt timed out. The retry changes nothing and returns the
+    // finished rows, by when another process has cancelled job 2.
+    let stored: readonly JobRow[] = [];
     const completeMany = driver.jobCompleteMany.bind(driver);
     driver.jobCompleteMany = async (commands, options) => {
       await completeMany(commands, options);
       if (driver.completionCalls === 1) {
-        driver.listRows = commands.map((command) => {
+        stored = commands.map((command) => {
           const row = applyCompletion(
             driver.claimed.findLast(({ id }) => id === command.id)!,
             command
@@ -963,9 +964,8 @@ describe("Client runtime", () => {
         });
       }
       return commands.map((command) => ({
-        job: null,
+        job: stored.find(({ id }) => id === command.id)!,
         key: jobCompletionKey(command),
-        status: "applied" as const,
       }));
     };
     const events: RiverEvent[] = [];
@@ -984,15 +984,13 @@ describe("Client runtime", () => {
     overrideRuntimeTiming(client, { random: () => 0.5, timer });
     const run = await client.start();
 
-    await waitUntil(
-      () => timer.activeTimeouts === 1 && driver.listRows.length === 2
-    );
+    await waitUntil(() => timer.activeTimeouts === 1 && stored.length === 2);
     timer.expireTimeouts();
     await waitUntil(() => driver.completionCalls === 2 && events.length >= 2);
     await run.stop();
 
     const outcomes = events
-      .filter(({ kind }) => kind === "job_completed" || kind === "job_race")
+      .filter(({ kind }) => kind !== "job_started")
       .map((event) => [
         "job" in event ? event.job.id : undefined,
         event.kind,
@@ -1001,12 +999,10 @@ describe("Client runtime", () => {
     expect(outcomes).toEqual(
       expect.arrayContaining([
         [1n, "job_completed", "completed"],
-        [2n, "job_race", "running"],
+        [2n, "job_cancelled", "cancelled"],
       ])
     );
     expect(outcomes).toHaveLength(2);
-    // Both rows are read back in one listing, not one read per job.
-    expect(driver.lastList).toMatchObject({ ids: [1n, 2n], limit: 2 });
   });
 
   it("finishes a graceful stop during a completion outage", async () => {
@@ -3755,7 +3751,6 @@ describe("Client runtime", () => {
         state: "discarded",
       },
       key: jobCompletionKey(command),
-      status: "stale",
     });
     const definition = defineJob({ kind: "test" });
     const client = new Client(driver, {
@@ -3775,6 +3770,206 @@ describe("Client runtime", () => {
     expect((await events.next()).value.kind).toBe("job_started");
     expect((await events.next()).value.kind).toBe("job_failed");
     events.close();
+  });
+
+  it.each([
+    ["claimed later", { attempt: 1, seconds: 1 }],
+    ["numbered later", { attempt: 2, seconds: 0 }],
+  ])(
+    "reports a completion stale from a finished attempt %s as a race",
+    async (_name, later) => {
+      const driver = new FakeRuntimeDriver();
+      const claimed = fakeJob();
+      driver.claim = [claimed];
+      driver.completionOverride = (command) => ({
+        job: {
+          ...claimed,
+          attempt: later.attempt,
+          attemptedAt: claimed.attemptedAt!.add({ seconds: later.seconds }),
+          finalizedAt: Temporal.Now.instant(),
+          state: "completed",
+        },
+        key: jobCompletionKey(command),
+      });
+      const definition = defineJob({ kind: "test" });
+      const client = new Client(driver, {
+        completionBatchSize: 1,
+        leaderElectionDisabled: true,
+        queues: {
+          default: { maxWorkers: 1, pollInterval: { milliseconds: 10_000 } },
+        },
+        workers: new Workers().add(definition, () => undefined),
+      });
+      const events = client.subscribe();
+      const run = await client.start();
+
+      await waitUntil(() => driver.completions.length === 1);
+      await run.stop();
+
+      expect((await events.next()).value.kind).toBe("job_started");
+      expect((await events.next()).value).toMatchObject({
+        job: { attempt: 1, state: "running" },
+        kind: "job_race",
+      });
+      events.close();
+    }
+  );
+
+  it.each([
+    ["completed by the same attempt", { state: "completed" }, true],
+    ["cancelled", { state: "cancelled" }, false],
+    ["rescued", { state: "retryable" }, false],
+    ["still running", { state: "running" }, false],
+    [
+      "completed by a later attempt",
+      { state: "completed", attemptedAfterSeconds: 1 },
+      false,
+    ],
+  ] as const)(
+    "completes a job in a transaction only as its own attempt: %s",
+    async (_name, { state, ...later }, accepted) => {
+      const driver = new FakeRuntimeDriver();
+      const claimed = fakeJob();
+      driver.claim = [claimed];
+      driver.completionOverride = (command) => ({
+        job: {
+          ...claimed,
+          attemptedAt: claimed.attemptedAt!.add({
+            seconds:
+              "attemptedAfterSeconds" in later
+                ? later.attemptedAfterSeconds
+                : 0,
+          }),
+          state,
+        },
+        key: jobCompletionKey(command),
+      });
+      let outcome: unknown;
+      const definition = defineJob({ kind: "test" });
+      const client = new Client(driver, {
+        completionBatchSize: 1,
+        leaderElectionDisabled: true,
+        queues: {
+          default: { maxWorkers: 1, pollInterval: { milliseconds: 10_000 } },
+        },
+        workers: new Workers().add(definition, async ({ completeTx }) => {
+          outcome = await completeTx({}).catch((error: unknown) => error);
+        }),
+      });
+      const run = await client.start();
+      await waitUntil(() => driver.completions.length === 2);
+      await run.stop();
+
+      if (accepted) {
+        expect(outcome).toMatchObject({ state });
+      } else {
+        expect(outcome).toBeInstanceOf(LifecycleError);
+        expect(outcome).toMatchObject({
+          message: `job ${claimed.id} attempt 1 is no longer running`,
+        });
+      }
+    }
+  );
+
+  it("completes the claimed attempt when callbacks change their job's row", async () => {
+    const driver = new FakeRuntimeDriver();
+    const claimed = fakeJob();
+    driver.claim = [claimed];
+    const later = {
+      attempt: 2,
+      attemptedAt: claimed.attemptedAt!.add({ seconds: 1 }),
+    };
+    let changes = 0;
+    const change = (job: JobRow) => {
+      changes++;
+      Object.assign(job, later);
+    };
+    const definition = defineJob({ kind: "test" });
+    const client = new Client(driver, {
+      completionBatchSize: 1,
+      errorHandler: ({ job }) => {
+        change(job);
+      },
+      hooks: {
+        beforeWork: ({ job }) => {
+          change(job);
+        },
+        onEvent: (event) => {
+          if (event.kind === "job_started") change(event.job);
+        },
+      },
+      leaderElectionDisabled: true,
+      queues: {
+        default: { maxWorkers: 1, pollInterval: { milliseconds: 10_000 } },
+      },
+      retryPolicy: (job) => {
+        change(job);
+        return Temporal.Now.instant().add({ hours: 1 });
+      },
+      workers: new Workers().add(definition, () => {
+        throw new Error("work failed");
+      }),
+    });
+    const run = await client.start();
+    await waitUntil(() => driver.completions.length === 1);
+    await run.stop();
+
+    expect(changes).toBe(4);
+    expect(driver.completions[0]).toMatchObject({
+      attempt: 1,
+      error: { error: "work failed" },
+    });
+    expect(
+      driver.completions[0]!.attemptedAt!.equals(claimed.attemptedAt!)
+    ).toBe(true);
+  });
+
+  it("keeps a handler on its own attempt when a subscriber changes a race's job", async () => {
+    const driver = new FakeRuntimeDriver();
+    const claimed = fakeJob();
+    driver.claim = [claimed];
+    const later = {
+      attempt: 2,
+      attemptedAt: claimed.attemptedAt!.add({ seconds: 1 }),
+    };
+    driver.completionOverride = (command) => ({
+      job: { ...claimed, ...later },
+      key: jobCompletionKey(command),
+    });
+    const raced = Promise.withResolvers<undefined>();
+    let outcome: unknown;
+    const definition = defineJob({ kind: "test" });
+    const client = new Client(driver, {
+      completionBatchSize: 1,
+      hooks: {
+        onEvent: (event) => {
+          if (event.kind !== "job_race") return;
+          Object.assign(event.job, later);
+          raced.resolve(undefined);
+        },
+      },
+      leaderElectionDisabled: true,
+      // Ends the attempt while its handler is still running.
+      middleware: [
+        (_context, next) => {
+          void next();
+          return Promise.resolve(undefined);
+        },
+      ],
+      queues: {
+        default: { maxWorkers: 1, pollInterval: { milliseconds: 10_000 } },
+      },
+      workers: new Workers().add(definition, async ({ completeTx }) => {
+        await raced.promise;
+        outcome = await completeTx({}).catch((error: unknown) => error);
+      }),
+    });
+    const run = await client.start();
+    await waitUntil(() => outcome !== undefined);
+    await run.stop();
+
+    expect(outcome).toBeInstanceOf(LifecycleError);
+    expect(driver.completions.map(({ attempt }) => attempt)).toEqual([1, 1]);
   });
 
   it("wraps ordinary and periodic insertions with insert extensions", async () => {

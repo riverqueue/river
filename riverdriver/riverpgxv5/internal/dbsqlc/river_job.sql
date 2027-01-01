@@ -841,11 +841,20 @@ SELECT *
 FROM updated
 ORDER BY id;
 
+-- Notes on JobUpdate:
+--
+-- `expected_attempt` and `expected_attempted_at` optionally identify the attempt
+-- that a job must still be on to be updated. They're checked while locking the
+-- job so that an attempt that's claimed at the same time is seen.
+;
+
 -- name: JobUpdate :one
 WITH locked_job AS (
     SELECT id
     FROM /* TEMPLATE: schema */river_job
     WHERE river_job.id = @id
+      AND (NOT @expected_attempt_do_check::boolean OR river_job.attempt = @expected_attempt::int)
+      AND (NOT @expected_attempted_at_do_check::boolean OR river_job.attempted_at = @expected_attempted_at::timestamptz)
     FOR UPDATE
 )
 UPDATE /* TEMPLATE: schema */river_job

@@ -805,18 +805,20 @@ public final class RunHandle implements AutoCloseable {
     completions.add(
         new Completion(
             original,
+            attempt,
             new Object[] {
               state.value(),
               river.database().timestamp(now),
-              context == null ? null : context.checkpointStep(),
+              context == null || context.checkpointStep() == null
+                  ? null
+                  : Json.encode(context.checkpointStep()),
               context == null ? "{}" : Json.encode(context.checkpointFallback()),
               Json.encode(updates),
+              errors,
               state.value(),
               river.database().timestamp(state.isFinalized() ? now : null),
               river.database().timestamp(scheduled),
               attempt,
-              errors,
-              errors,
               original.id(),
               original.attempt(),
               river.database().timestamp(original.attemptedAt())
@@ -824,7 +826,7 @@ public final class RunHandle implements AutoCloseable {
             done));
     var updated = done.join();
     // An ephemeral job may already have been completed and deleted in the application's
-    // transaction.
+    // transaction, or a later attempt may have started, whose state isn't this one's result.
     if (updated == null) return;
     // Short retries and snoozes bypass the scheduler. The immediate completion wake-up may
     // precede scheduled_at, so also wake fetching when the persisted timestamp becomes due.
@@ -878,7 +880,8 @@ public final class RunHandle implements AutoCloseable {
                         if (result.next()) rows.add(river.readPartial(result).job());
                         else {
                           try {
-                            rows.add(river.jobs().get(c, completion.original.id()));
+                            var job = river.jobs().get(c, completion.original.id());
+                            rows.add(completion.isSuperseded(job) ? null : job);
                           } catch (RiverException error) {
                             if (error.code() != RiverException.Code.NOT_FOUND) throw error;
                             rows.add(null);
@@ -1674,8 +1677,19 @@ public final class RunHandle implements AutoCloseable {
     Client.validate(InsertOptions.builder().queue(name).build().resolve(InsertOptions.defaults()));
   }
 
+  /** An attempt's result. {@code attempt} is the number it stores, which snoozes give back. */
   private record Completion(
       Job<JsonNode> original,
+      int attempt,
       Object[] params,
-      java.util.concurrent.CompletableFuture<Job<JsonNode>> done) {}
+      java.util.concurrent.CompletableFuture<Job<JsonNode>> done) {
+    /**
+     * Whether a job that this completion didn't change is on another attempt. Otherwise an earlier
+     * try at storing the completion may have changed it.
+     */
+    private boolean isSuperseded(Job<JsonNode> job) {
+      return !Objects.equals(original.attemptedAt(), job.attemptedAt())
+          || (job.attempt() != original.attempt() && job.attempt() != attempt);
+    }
+  }
 }

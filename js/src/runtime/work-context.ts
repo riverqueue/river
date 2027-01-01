@@ -13,6 +13,7 @@ import type { JsonObject, JsonValue } from "../json.js";
 import { stringifyJson, toJsonObject, toJsonValue } from "../json.js";
 import { Resumable } from "../resumable.js";
 import type { WorkAttemptContext, WorkContext } from "../worker.js";
+import { isSuperseded } from "./completion-command.js";
 import type { PilotOperations } from "./pilot-operations.js";
 
 /** The work context `currentWorkContext()` returns inside a job. */
@@ -206,6 +207,7 @@ export function makeDecodedWorkContext(
         : (outputState.output ?? null);
       const command: JobCompletionCommand = {
         attempt: row.attempt,
+        attemptedAt: row.attemptedAt,
         attemptedBy: clientId,
         error: null,
         finalizedAt: Temporal.Now.instant(),
@@ -216,20 +218,30 @@ export function makeDecodedWorkContext(
         outputSet,
         scheduledAt: null,
       };
-      const result = (await operations.complete(driver, [command], { tx }))[0];
-      if (result?.status !== "applied" || result.job === null) {
+      const completed = (
+        await operations.complete(driver, [command], { tx })
+      )[0]?.job;
+      // The job is returned even when it wasn't changed, because something
+      // else moved it out of `running` or it's on a later attempt.
+      if (
+        completed?.state !== "completed" ||
+        isSuperseded(command, completed)
+      ) {
         throw new LifecycleError(
           `job ${row.id} attempt ${row.attempt} is no longer running`
         );
       }
-      return result.job;
+      return completed;
     },
     job: {
       ...row,
       args: decodedArgs,
       rawArgs: row.args,
     },
-    resumable: new Resumable(rawContext.client, row),
+    resumable: new Resumable(
+      (metadata, tx) => operations.checkpoint(driver, row, metadata, tx),
+      row
+    ),
   };
   return context;
 }

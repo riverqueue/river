@@ -25,6 +25,25 @@ RSpec.describe "ActiveRecord client integration" do
         end
       end
 
+      # Active Record runs callbacks for a transaction inside an unjoinable one
+      # before the outer transaction commits.
+      it "finalizes a job when an unjoinable transaction rolls back its completion" do
+        worker = Object.new
+        worker.define_singleton_method(:work) do |job|
+          job.client.driver.connection_class.transaction(joinable: false) do
+            job.client.driver.connection_class.transaction { job.client.job_complete_tx(job) }
+            raise "rolled back"
+          end
+        end
+        client = River::Client.new(@driver, config: River::Config.new(workers: River::Workers.new.add(:rolled_back, worker)))
+        row = client.insert(River::JobArgsHash.new(:rolled_back, {})).job
+
+        result = River::Testing.perform_job(client, row.id)
+
+        expect(result).to have_attributes(error: have_attributes(message: "rolled back"), outcome: :retried)
+        expect(client.job_get(row.id)).to have_attributes(errors: [have_attributes(error: "rolled back")], state: "available")
+      end
+
       it "releases connections after operations and errors without reclaiming dead threads" do
         client = River::Client.new(@driver)
         job = client.insert(River::JobArgsHash.new(:connection_test, {})).job

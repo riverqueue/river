@@ -25,14 +25,19 @@ interface ResumableFinish {
   readonly metadata: JsonObject;
 }
 
+/**
+ * Merges a checkpoint's metadata into the attempt's job in the caller's
+ * transaction, rejecting when the job is gone or on another attempt.
+ */
+type CheckpointWriter = (metadata: JsonObject, tx: unknown) => Promise<JobRow>;
+
 /** Attempt-scoped resumable-step coordinator exposed on WorkContext. */
 export class Resumable {
   readonly #allNames = new Set<string>();
-  readonly #client: Client;
   readonly #cursors = new Map<string, JsonValue>();
-  readonly #job: JobRow;
   readonly #pendingCursorSteps = new Set<string>();
   readonly #resumeStep: string | null;
+  readonly #write: CheckpointWriter;
   #completedStep: string | null = null;
   #cursorsDirty = false;
   #failure: Error | null = null;
@@ -40,9 +45,8 @@ export class Resumable {
   #stepName: string | null = null;
 
   /** @internal Constructed by the runtime for one attempt. */
-  constructor(client: Client, job: JobRow) {
-    this.#client = client;
-    this.#job = job;
+  constructor(write: CheckpointWriter, job: JobRow) {
+    this.#write = write;
     const resumeStep = job.metadata[STEP_KEY];
     this.#resumeStep =
       typeof resumeStep === "string" && resumeStep.length > 0
@@ -136,6 +140,10 @@ export class Resumable {
    * Commit the transaction before the step callback resolves, and let transaction
    * and commit errors reject the callback. Resolving it marks the step complete
    * even if an enclosing transaction later rolls back.
+   *
+   * Rejects with a {@link LifecycleError} when a later attempt of the job has
+   * started, such as after this one was rescued, so that this attempt can't
+   * overwrite the later one's progress.
    */
   async checkpoint<Transaction>(
     options: ResumableCheckpointOptions<Transaction>
@@ -155,20 +163,14 @@ export class Resumable {
     if (options.cursor !== undefined) {
       cursors.set(this.#stepName, toJsonValue(options.cursor));
     }
-    const updated = await this.#client.jobs.update(
-      this.#job.id,
+    const updated = await this.#write(
       {
-        metadata: {
-          [STEP_KEY]: this.#stepName,
-          [CURSOR_KEY]:
-            cursors.size > 0 ? toJsonObject(Object.fromEntries(cursors)) : null,
-        },
+        [STEP_KEY]: this.#stepName,
+        [CURSOR_KEY]:
+          cursors.size > 0 ? toJsonObject(Object.fromEntries(cursors)) : null,
       },
-      { tx: options.tx }
+      options.tx
     );
-    if (updated === null) {
-      throw new LifecycleError(`running job ${this.#job.id} no longer exists`);
-    }
     // The caller transaction owns this checkpoint, including its rollback.
     // Only subsequent progress belongs in deferred attempt metadata.
     this.#cursors.clear();
@@ -254,9 +256,18 @@ export class Resumable {
   }
 }
 
-/** Construct an attempt-scoped resumable coordinator for first-party tooling. */
+/**
+ * Construct an attempt-scoped resumable coordinator for first-party tooling.
+ * Its checkpoints update the job by ID, since a test's job may not be claimed.
+ */
 export function createResumable(client: Client, job: JobRow): Resumable {
-  return new Resumable(client, job);
+  return new Resumable(async (metadata, tx) => {
+    const updated = await client.jobs.update(job.id, { metadata }, { tx });
+    if (updated === null) {
+      throw new LifecycleError(`running job ${job.id} no longer exists`);
+    }
+    return updated;
+  }, job);
 }
 
 /** Finalize resumable state for first-party worker test helpers. */

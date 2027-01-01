@@ -49,11 +49,6 @@ export interface PgQueueDatabaseRow extends QueryResultRow {
   updated_at: Temporal.Instant;
 }
 
-/** A job row returned by a completion batch, with whether it applied. */
-export interface PgCompletionRow extends PgJobRow {
-  transition_applied: boolean;
-}
-
 export interface PgLeaderDatabaseRow extends QueryResultRow {
   elected_at: Temporal.Instant;
   expires_at: Temporal.Instant;

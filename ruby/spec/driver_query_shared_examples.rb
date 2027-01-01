@@ -123,7 +123,7 @@ RSpec.shared_examples "driver query efficiency" do
 end
 
 RSpec.shared_examples "Postgres completion plans" do
-  [:job_complete, :job_delete_if_running, :job_metadata_merge, :job_set_state_if_running].each do |operation|
+  [:job_complete, :job_delete_if_running, :job_metadata_merge, :job_metadata_merge_for_attempt, :job_set_state_if_running].each do |operation|
     it "targets the primary key for #{operation} when running jobs are absent from statistics" do
       @driver.init_driver
       @driver.send(:runtime_execute, <<~SQL)
@@ -141,6 +141,8 @@ RSpec.shared_examples "Postgres completion plans" do
           @driver.job_delete_if_running(job.id, expected_job: job)
         when :job_metadata_merge
           @driver.job_metadata_merge(job.id, {"output" => "saved"}, job)
+        when :job_metadata_merge_for_attempt
+          @driver.job_metadata_merge_for_attempt(job, {"output" => "saved"})
         else
           @driver.job_set_state_if_running(id: job.id, expected_job: job, state: "retryable", scheduled_at: Time.now.utc)
         end

@@ -9,6 +9,7 @@ import type {
   RuntimeLeader,
   RuntimeMaintenanceBatch,
 } from "../driver.js";
+import { jobCompletionKey } from "../driver.js";
 import { ExtensionError, ValidationError } from "../errors.js";
 import type { JobRow } from "../job.js";
 import type {
@@ -75,8 +76,7 @@ describe("PilotOperations", () => {
           `complete in ${options?.tx}`,
           commands.map((command): JobCompletionResult => ({
             job: jobRow(command.id, "completed"),
-            key: `${command.id}:${command.attempt}:${command.attemptedBy}`,
-            status: "applied",
+            key: jobCompletionKey(command),
           }))
         ),
       jobRetry: (id: bigint, options?: { readonly tx?: Transaction }) =>
@@ -401,7 +401,7 @@ describe("PilotOperations", () => {
       },
       async complete(_context, next) {
         const results = await next();
-        (results[0] as { status: string }).status = "stale";
+        (results[0] as { key: string }).key = "another";
         return results;
       },
     });

@@ -93,7 +93,10 @@ export declare function createJobInsertMetadataTransformPlugin(
 ## `createResumable`
 
 ```ts
-/** Construct an attempt-scoped resumable coordinator for first-party tooling. */
+/**
+ * Construct an attempt-scoped resumable coordinator for first-party tooling.
+ * Its checkpoints update the job by ID, since a test's job may not be claimed.
+ */
 export declare function createResumable(client: Client, job: JobRow): Resumable;
 ```
 
@@ -617,6 +620,14 @@ export interface JobClaimResult {
 /** Attempt-identity-safe terminal command. */
 export interface JobCompletionCommand {
   readonly attempt: number;
+  /**
+   * When the attempt was claimed. A snoozed or interrupted attempt gives its
+   * number back, so the same client can later claim another attempt with the
+   * same number, and only the claim time tells them apart. When null or
+   * omitted, it isn't compared.
+   */
+  readonly attemptedAt?: Temporal.Instant | null;
+  /** The client that made the attempt. It isn't compared. */
   readonly attemptedBy: string;
   /**
    * Persist a `retry` or `snooze` as `available` rather than `retryable` or
@@ -645,24 +656,31 @@ export interface JobCompletionCommand {
 
 ```ts
 /**
- * Identify one completion command by its attempt: job ID, attempt number, and
- * the claiming client. Drivers return it as {@link JobCompletionResult.key}
+ * Identify one completion command by its attempt: job ID, attempt number,
+ * claim time, and the claiming client. Drivers return it as {@link JobCompletionResult.key}
  * so the runtime can match each result to the attempt that produced it.
  */
 export declare function jobCompletionKey(
-  command: Pick<JobCompletionCommand, "attempt" | "attemptedBy" | "id">
+  command: Pick<
+    JobCompletionCommand,
+    "attempt" | "attemptedAt" | "attemptedBy" | "id"
+  >
 ): string;
 ```
 
 ## `JobCompletionResult`
 
 ```ts
-/** A completion applies only when the claimed attempt still owns the row. */
+/** The job a completion command was for. */
 export interface JobCompletionResult {
+  /**
+   * The job, whether or not the command changed it, or null when it no longer
+   * exists. A job that had already left `running` is in the state something
+   * else gave it, and may even be on a later attempt.
+   */
   readonly job: JobRow | null;
   /** The {@link jobCompletionKey} of the command this result answers. */
   readonly key: string;
-  readonly status: "applied" | "stale";
 }
 ```
 
@@ -949,6 +967,11 @@ export type JobListTimeField = "attempted_at" | "finalized_at" | "scheduled_at";
 ```ts
 /** Job update. Omitted fields leave the job unchanged. */
 export interface JobUpdateParams {
+  /**
+   * Update the job only while it's on this attempt, whatever its state;
+   * otherwise resolve with null, as for a missing job.
+   */
+  readonly expectedAttempt?: Pick<JobRow, "attempt" | "attemptedAt">;
   /** Merge these top-level keys into the job's metadata. */
   readonly metadata?: JsonObject;
   /** Set the job's output at `metadata.output`. */

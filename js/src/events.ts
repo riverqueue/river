@@ -66,8 +66,8 @@ export interface JobInterruptedEvent extends RiverEventBase<"job_interrupted"> {
 }
 
 /**
- * A finished attempt no longer owned its row (another process completed,
- * cancelled, or re-claimed the job), so its result was not persisted.
+ * A finished attempt no longer owned its row, because the job was deleted or
+ * claimed again, so its result was not persisted.
  */
 export interface JobRaceEvent extends RiverEventBase<"job_race"> {
   /** The job as of the transition. */

@@ -15,7 +15,7 @@ export interface ClaimedRow {
  * Check the shape of a claim result an extension returned: a list of job
  * rows, and any decode errors, each an `Error` keyed by the ID of one of
  * those rows. Returns each row, in claim order, for the caller to check its
- * fields, and a frozen copy of the result to keep once they pass.
+ * fields, and a copy of the result to keep once they pass.
  */
 export function checkClaimResult(
   result: unknown,
@@ -47,7 +47,11 @@ export function checkClaimResult(
   return {
     checked: Object.freeze({
       decodeErrors: errors,
-      jobs: Object.freeze([...(jobs as readonly JobRow[])]),
+      // Copies, because these identify the attempts that are worked, and the
+      // extension may still change the rows that it returned.
+      jobs: Object.freeze(
+        (jobs as readonly JobRow[]).map((job) => ({ ...job }))
+      ),
     }),
     rows,
   };

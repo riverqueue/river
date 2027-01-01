@@ -246,7 +246,7 @@ WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING {colum
 -- Later sources replace whole top-level values, including null, like `||` in
 -- Postgres.
 -- name: complete
-WITH choice AS (SELECT ? AS target_state, ? AS now, ? AS checkpoint_step, jsonb(?) AS checkpoint_fallback, jsonb(?) AS metadata_updates)
+WITH choice AS (SELECT ? AS target_state, ? AS now, ? AS checkpoint_step, jsonb(?) AS checkpoint_fallback, jsonb(?) AS metadata_updates, ? AS error)
 UPDATE river_job SET
 state=CASE WHEN state != 'running' THEN state WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL THEN 'cancelled' ELSE ? END,
 finalized_at=CASE WHEN state != 'running' THEN finalized_at WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND (CASE WHEN typeof(metadata)<>'text' OR json_valid(metadata) THEN json_extract(metadata,'$.cancel_attempted_at') END) IS NOT NULL THEN (SELECT now FROM choice) ELSE ? END,
@@ -256,7 +256,7 @@ metadata=CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN met
   WITH sources(priority,doc) AS (
     SELECT 0,metadata
     UNION ALL SELECT 1,checkpoint_fallback FROM choice
-      WHERE checkpoint_step IS NOT NULL AND json_extract(metadata,'$."river:resumable_step"') IS NOT checkpoint_step
+      WHERE checkpoint_step IS NOT NULL AND json_extract(metadata,'$."river:resumable_step"') IS NOT json_extract(checkpoint_step,'$')
     UNION ALL SELECT 2,metadata_updates FROM choice
   ), entries AS (
     SELECT priority,doc,key,fullkey FROM sources,json_each(doc)
@@ -264,7 +264,7 @@ metadata=CASE WHEN typeof(metadata)='text' AND NOT json_valid(metadata) THEN met
   SELECT jsonb_group_object(key,jsonb(doc->fullkey)) FROM entries AS entry
   WHERE NOT EXISTS (SELECT 1 FROM entries AS later WHERE later.key=entry.key AND later.priority>entry.priority)
 ) END,
-errors=CASE WHEN state != 'running' OR ? IS NULL THEN errors ELSE jsonb_insert(CASE WHEN typeof(errors)='text' AND NOT json_valid(errors) THEN jsonb_array(errors) WHEN coalesce(json_type(errors),'array') <> 'array' THEN jsonb_array(json(errors)) ELSE coalesce(errors,jsonb('[]')) END,'$[#]',jsonb(?)) END
+errors=CASE WHEN state != 'running' OR (SELECT error FROM choice) IS NULL THEN errors ELSE jsonb_insert(CASE WHEN typeof(errors)='text' AND NOT json_valid(errors) THEN jsonb_array(errors) WHEN coalesce(json_type(errors),'array') <> 'array' THEN jsonb_array(json(errors)) ELSE coalesce(errors,jsonb('[]')) END,'$[#]',jsonb((SELECT error FROM choice))) END
 WHERE id=? AND attempt=? AND attempted_at=? RETURNING {columns}
 
 -- name: delete_finalized

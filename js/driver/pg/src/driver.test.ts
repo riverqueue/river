@@ -1192,6 +1192,8 @@ describe("PgDriver", () => {
       '{"tenant":"acme"}',
       true,
       "null",
+      null,
+      null,
     ]);
   });
 
@@ -1429,29 +1431,29 @@ describe("PgDriver", () => {
     ]);
   });
 
-  it("guards completions by both attempt number and attempt owner", async () => {
+  it("guards completions by attempt number and claim time", async () => {
     pgClient.state.rows = [
       fakePgRow({
         attempt: 2,
         attempted_by: ["worker-a"],
         id: 41n,
         state: "completed",
-        transition_applied: true,
       }),
       fakePgRow({
         attempt: 3,
         attempted_by: ["worker-b"],
         id: 42n,
         state: "running",
-        transition_applied: false,
       }),
     ];
     const errorAt = Temporal.Instant.from("2026-08-30T14:00:00.000001Z");
     const finalizedAt = Temporal.Instant.from("2026-08-30T14:00:01.123456789Z");
+    const attemptedAt = Temporal.Instant.from("2026-08-30T13:59:00.123456Z");
 
     const results = await driver.jobCompleteMany([
       {
         attempt: 2,
+        attemptedAt,
         attemptedBy: "worker-a",
         error: null,
         id: 41n,
@@ -1487,41 +1489,49 @@ describe("PgDriver", () => {
       },
     ]);
 
-    expect(results.map(({ key, status }) => ({ key, status }))).toEqual([
-      { key: "41:2:worker-a", status: "applied" },
-      { key: "42:2:worker-a", status: "stale" },
-      { key: "43:1:worker-a", status: "stale" },
-    ]);
+    expect(results.map(({ job, key }) => ({ key, state: job?.state }))).toEqual(
+      [
+        {
+          key: `41:2:${attemptedAt.epochNanoseconds}:worker-a`,
+          state: "completed",
+        },
+        { key: "42:2::worker-a", state: "running" },
+        { key: "43:1::worker-a", state: undefined },
+      ]
+    );
     expect(results[2]!.job).toBeNull();
     const config = pgClient.state.configs[0]!;
-    expect(config.text).toContain(
-      "river_job.attempt = job_input.expected_attempt"
-    );
-    expect(config.text).toContain("array_length(river_job.attempted_by, 1)");
-    expect(config.text).toContain("river_job.state <> 'running'");
-    expect(config.text).toContain(
-      "SET metadata = river_job.metadata || job_input.metadata_updates"
-    );
-    expect(config.values![4]).toEqual([
-      null,
-      JSON.stringify({
-        at: errorAt.toString(),
-        attempt: 2,
-        error: "failed",
-        trace: "trace",
-      }),
-      null,
-    ]);
+    expect(config.text).toContain("WHERE id NOT IN (SELECT id FROM updated)");
+    const error = JSON.stringify({
+      at: errorAt.toString(),
+      attempt: 2,
+      error: "failed",
+      trace: "trace",
+    });
     // Truncated to Postgres's microseconds like Go's pgx.
-    expect(config.values![5]).toEqual([
-      "2026-08-30T14:00:01.123456Z",
-      null,
-      "2026-08-30T14:00:01.123456Z",
-    ]);
-    expect(config.values![6]).toEqual([
-      JSON.stringify({ checkpoint: "finished", output: { value: 1 } }),
-      JSON.stringify({ checkpoint: "retrying" }),
-      "{}",
+    const finalized = "2026-08-30T14:00:01.123456Z";
+    const scheduled = SCHEDULED_AT.toString();
+    expect(config.values).toEqual([
+      ["41", "42", "43"],
+      [false, false, false], // attempt
+      [null, null, null],
+      [false, true, false], // errors
+      [null, error, null],
+      [true, true, true], // expected attempt
+      [2, 2, 1],
+      [true, false, false], // expected attempted at
+      [attemptedAt.toString(), null, null],
+      [true, false, true], // finalized at
+      [finalized, null, finalized],
+      [true, true, false], // metadata
+      [
+        JSON.stringify({ checkpoint: "finished", output: { value: 1 } }),
+        JSON.stringify({ checkpoint: "retrying" }),
+        null,
+      ],
+      [false, true, false], // scheduled at
+      [null, scheduled, null],
+      ["completed", "retryable", "discarded"],
     ]);
   });
 
@@ -1564,14 +1574,13 @@ describe("PgDriver", () => {
     releaseQuery();
   });
 
-  it("decrements the attempt only for an owned snooze transition", async () => {
+  it("gives the attempt number back when snoozing", async () => {
     pgClient.state.rows = [
       fakePgRow({
         attempt: 0,
         attempted_by: ["worker-a"],
         id: 44n,
         state: "scheduled",
-        transition_applied: true,
       }),
     ];
 
@@ -1591,11 +1600,11 @@ describe("PgDriver", () => {
 
     expect(result[0]).toMatchObject({
       job: { attempt: 0, state: "scheduled" },
-      status: "applied",
     });
-    const sql = pgClient.state.configs[0]!.text;
-    expect(sql).toContain("greatest(river_job.attempt - 1, 0)");
-    expect(sql).toContain("NOT (river_job.metadata ? 'cancel_attempted_at')");
+    expect(pgClient.state.configs[0]!.values!.slice(1, 3)).toEqual([
+      [true],
+      [0],
+    ]);
   });
 
   it("returns interrupted work immediately without recording an error", async () => {
@@ -1605,7 +1614,6 @@ describe("PgDriver", () => {
         attempted_by: ["worker-a"],
         id: 45n,
         state: "available",
-        transition_applied: true,
       }),
     ];
 
@@ -1625,10 +1633,10 @@ describe("PgDriver", () => {
 
     expect(result[0]).toMatchObject({
       job: { attempt: 0, errors: [], state: "available" },
-      status: "applied",
     });
-    expect(pgClient.state.configs[0]!.values![3]).toEqual(["available"]);
-    expect(pgClient.state.configs[0]!.values![4]).toEqual([null]);
+    const values = pgClient.state.configs[0]!.values!;
+    expect(values.slice(1, 5)).toEqual([[true], [0], [false], [null]]);
+    expect(values[15]).toEqual(["available"]);
   });
 
   it("uses safe stable list ordering and keyset parameters", async () => {

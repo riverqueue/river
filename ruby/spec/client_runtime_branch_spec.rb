@@ -760,6 +760,23 @@ RSpec.describe River::ClientRuntime do
     expect { execute(value, row) }.not_to raise_error
   end
 
+  it "stores output when a finalization hook can't delete a job that stopped running" do
+    worker = Object.new
+    worker.define_singleton_method(:work) { |job| job.output = "late output" }
+    plugin = Object.new
+    plugin.define_singleton_method(:job_finalize) { |_job, _state| :delete }
+    driver = Object.new
+    driver.define_singleton_method(:job_get_cancelled_ids) { |_ids| [] }
+    driver.define_singleton_method(:job_delete_if_running) { |_id, expected_job:| false }
+    merged = []
+    driver.define_singleton_method(:job_metadata_merge_for_attempt) { |job, metadata| merged << [job.id, metadata] }
+    value = described_class.new(Object.new, driver, config(worker: worker).with(plugins: [plugin]))
+
+    execute(value, row)
+
+    expect(merged).to eq([[1, {"output" => "late output"}]])
+  end
+
   it "uses the completion operation without fetching a full job" do
     worker = Class.new {
       def work(_job)
@@ -806,6 +823,7 @@ RSpec.describe River::ClientRuntime do
     worker = Class.new { def work(_job) = raise(River.job_snooze(10)) }
     driver = Object.new
     driver.define_singleton_method(:job_set_state_if_running) { |**| nil }
+    driver.define_singleton_method(:job_metadata_merge_for_attempt) { |_row, _metadata| nil }
     value = runtime(driver: driver, worker: worker)
 
     expect { execute(value, row) }.not_to raise_error

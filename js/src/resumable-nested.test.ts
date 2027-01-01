@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Client } from "./client.js";
 import type { JsonObject } from "./json.js";
 import type { JobRow } from "./job.js";
-import { Resumable } from "./resumable.js";
+import { createResumable } from "./resumable.js";
 
 describe("nested resumable steps", () => {
   it.each([
@@ -14,7 +14,7 @@ describe("nested resumable steps", () => {
   ] as const)(
     "rejects $child inside $parent before recording progress",
     async ({ parent, child }) => {
-      const resumable = new Resumable({} as Client, job({}));
+      const resumable = createResumable({} as Client, job({}));
       const childCallback = vi.fn();
       await expect(
         resumable[parent]("parent", () =>
@@ -33,7 +33,7 @@ describe("nested resumable steps", () => {
   it.each(["step", "stepWithCursor"] as const)(
     "does not complete a %s parent that catches the nesting error",
     async (parent) => {
-      const resumable = new Resumable({} as Client, job({}));
+      const resumable = createResumable({} as Client, job({}));
       const later = vi.fn();
       await resumable.step("before", () => undefined);
       await resumable[parent]("parent", async () => {

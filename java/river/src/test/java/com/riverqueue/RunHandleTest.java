@@ -1,6 +1,7 @@
 package com.riverqueue;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -12,6 +13,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
@@ -1002,6 +1004,153 @@ class RunHandleTest {
       workers.stopAndCancel();
     }
     assertTrue(reported.isEmpty(), () -> "Unexpected worker errors: " + reported);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2})
+  @SuppressWarnings("try") // Resources intentionally scope background activity.
+  void supersededAttemptsPublishNoEvents(int laterAttempt) throws Exception {
+    var client = client();
+    var database = client.database();
+    var changed = new CompletableFuture<Void>();
+    var events = new LinkedBlockingQueue<Client.Event>();
+    var reported = new LinkedBlockingQueue<Throwable>();
+    try (var workers =
+            workers(client)
+                .stopTimeout(Duration.ofSeconds(5))
+                .errorHandler(reported::add)
+                .worker(
+                    TYPE,
+                    context -> {
+                      context.output("earlier");
+                      context.transaction(
+                          connection -> {
+                            // A later attempt finished before this one returned. It can have the
+                            // same number, because snoozes and interruptions give theirs back.
+                            try (var statement =
+                                Sql.prepare(
+                                    connection,
+                                    "UPDATE "
+                                        + database.prefix()
+                                        + "river_job SET state='completed', finalized_at=?,"
+                                        + " attempted_at=?, attempt=? WHERE id=?",
+                                    database.timestamp(Instant.now()),
+                                    database.timestamp(context.job().attemptedAt().plusSeconds(1)),
+                                    laterAttempt,
+                                    context.job().id())) {
+                              assertEquals(1, statement.executeUpdate());
+                            }
+                            return null;
+                          });
+                      changed.complete(null);
+                    })
+                .build()
+                .start();
+        var subscription = workers.client().subscribe(events::add)) {
+      var job = client.insert(TYPE, "superseded").job();
+      changed.get(5, TimeUnit.SECONDS);
+      workers.stop();
+      assertTrue(events.isEmpty(), () -> "Unexpected events: " + events);
+      var row = client.jobs().get(job.id());
+      assertEquals(Job.State.COMPLETED, row.state());
+      assertEquals(laterAttempt, row.attempt());
+      assertFalse(row.metadata().has("output"));
+    }
+    assertTrue(reported.isEmpty(), () -> "Unexpected worker errors: " + reported);
+  }
+
+  /**
+   * A result can arrive while the job is being claimed again. It waits for the claim, and must then
+   * see that the job has moved on, and not the row as it was before the wait.
+   *
+   * <p>After the claim, it doesn't matter that the result, or the step of a checkpoint that failed,
+   * has a NUL character, which Postgres can't store.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = {"during claim", "unstorable result", "unstorable step"})
+  @Tag("postgres")
+  @SuppressWarnings("try") // Resources intentionally scope background activity.
+  void supersededResultsAreDropped(String name) throws Exception {
+    var client = client();
+    var database = client.database();
+    assumeTrue(database.dialect() == Database.Dialect.POSTGRES);
+    var events = new LinkedBlockingQueue<Client.Event>();
+    var duringClaim = name.equals("during claim");
+    var text = name.equals("unstorable result") ? "\0" : "earlier";
+    var step = name.equals("unstorable step") ? "\0" : "step";
+    var release = new CountDownLatch(1);
+    var reported = new LinkedBlockingQueue<Throwable>();
+    var started = new CompletableFuture<Void>();
+    try (var workers =
+            workers(client)
+                .stopTimeout(Duration.ofSeconds(5))
+                .errorHandler(reported::add)
+                .worker(
+                    TYPE,
+                    context -> {
+                      context.output(text);
+                      context.step(
+                          step,
+                          () -> {
+                            if (name.equals("unstorable step"))
+                              assertThrows(
+                                  Exception.class, () -> context.transaction(context::checkpoint));
+                            started.complete(null);
+                            assertTrue(release.await(10, TimeUnit.SECONDS));
+                            throw new IllegalStateException(text);
+                          });
+                    })
+                .build()
+                .start();
+        var subscription = workers.client().subscribe(events::add);
+        var connection = database.connection()) {
+      var id = client.insert(TYPE, "superseded").job().id();
+      started.get(5, TimeUnit.SECONDS);
+      connection.setAutoCommit(false);
+      int pid;
+      try (var statement =
+              Sql.prepare(
+                  connection,
+                  "UPDATE "
+                      + database.prefix()
+                      + "river_job SET attempt=attempt+1, attempted_at=now() WHERE id=?"
+                      + " RETURNING pg_backend_pid()",
+                  id);
+          var rows = statement.executeQuery()) {
+        assertTrue(rows.next());
+        pid = rows.getInt(1);
+      }
+      if (duringClaim) {
+        release.countDown();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!blocksAnother(database, pid)) {
+          assertTrue(System.nanoTime() < deadline, "The result never waited for the claim");
+          Thread.sleep(10);
+        }
+      }
+      connection.commit();
+      release.countDown();
+      var claimed = client.jobs().get(id);
+      workers.stop();
+      assertTrue(events.isEmpty(), () -> "Unexpected events: " + events);
+      assertEquals(2, claimed.attempt());
+      assertEquals(Job.State.RUNNING, claimed.state());
+      assertEquals(claimed, client.jobs().get(id));
+    }
+    assertTrue(reported.isEmpty(), () -> "Unexpected worker errors: " + reported);
+  }
+
+  /** Whether another connection is waiting for a lock held by this one. */
+  private static boolean blocksAnother(Database database, int pid) throws SQLException {
+    try (var connection = database.connection();
+        var statement =
+            Sql.prepare(
+                connection,
+                "SELECT 1 FROM pg_stat_activity WHERE ?::int = ANY(pg_blocking_pids(pid))",
+                pid);
+        var rows = statement.executeQuery()) {
+      return rows.next();
+    }
   }
 
   @ParameterizedTest

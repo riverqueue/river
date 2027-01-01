@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a duplicate event when a job's earlier attempt finished after a later attempt had already finished. [PR #1671](https://github.com/riverqueue/river/pull/1671).
+
+  This happened when a worker outlived its attempt, for example by ignoring its timeout until the job was rescued and worked again. The earlier attempt's result wasn't stored, but subscribers received the later attempt's event a second time.
+- Fixed a job's earlier attempt blocking the results of other jobs on Postgres if its own result, or the name of a step that it failed to checkpoint, contained a NUL character, which Postgres can't store. The result was retried forever, along with any that were saved in the same batch, even though a later attempt had started and it was no longer needed. It's now dropped. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 - Fixed the job cleaner on Postgres deleting a finished job that was being retried at the same time, so that the retry never ran. [PR #1662](https://github.com/riverqueue/river/pull/1662).
 
   If a cancelled, completed, or discarded job was past its retention period and was retried just as the cleaner selected it, the cleaner waited for the retry to commit and then deleted the job even though it was available again. The cleaner now locks the rows it selects, and leaves any that another transaction has locked for a later run. No migration or configuration change is needed.

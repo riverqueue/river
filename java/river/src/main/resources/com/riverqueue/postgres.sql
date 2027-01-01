@@ -229,15 +229,22 @@ ORDER BY priority,scheduled_at,id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING {col
 -- name: checkpoint
 UPDATE {schema}river_job SET metadata=metadata || jsonb_build_object('river:resumable_step',?::text,'river:resumable_cursor',?::jsonb)
 WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING {columns}
+-- Notes on complete:
+--
+-- The checkpoint step, error, and metadata are JSON, which is only cast to
+-- `jsonb` where it's used. The cast fails for values that Postgres can't store,
+-- like a NUL character, and a result that won't be stored shouldn't fail the
+-- rest of its batch. They're read from `choice` because Postgres converts a
+-- parameter that's cast directly while it plans the query.
 -- name: complete
-WITH choice AS (SELECT ?::text AS target_state, ?::timestamptz AS now, ?::text AS checkpoint_step, ?::jsonb AS checkpoint_fallback, ?::jsonb AS metadata_updates)
+WITH choice AS (SELECT ?::text AS target_state, ?::timestamptz AS now, ?::text AS checkpoint_step, ?::text AS checkpoint_fallback, ?::text AS metadata_updates, ?::text AS error)
 UPDATE {schema}river_job SET
 state=CASE WHEN state != 'running' THEN state WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND metadata->>'cancel_attempted_at' IS NOT NULL THEN 'cancelled' ELSE ?::{schema}river_job_state END,
 finalized_at=CASE WHEN state != 'running' THEN finalized_at WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND metadata->>'cancel_attempted_at' IS NOT NULL THEN (SELECT now FROM choice) ELSE ? END,
 scheduled_at=CASE WHEN state != 'running' THEN scheduled_at WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND metadata->>'cancel_attempted_at' IS NOT NULL THEN scheduled_at ELSE ? END,
 attempt=CASE WHEN state != 'running' THEN attempt WHEN (SELECT target_state FROM choice) IN ('available','retryable','scheduled') AND metadata->>'cancel_attempted_at' IS NOT NULL THEN attempt ELSE ? END,
-metadata=coalesce(metadata || nullif(CASE WHEN (SELECT checkpoint_step FROM choice) IS NOT NULL AND metadata->>'river:resumable_step' IS DISTINCT FROM (SELECT checkpoint_step FROM choice) THEN (SELECT checkpoint_fallback FROM choice) ELSE '{}'::jsonb END || (SELECT metadata_updates FROM choice),'{}'::jsonb),metadata),
-errors=CASE WHEN state != 'running' OR ?::text IS NULL THEN errors ELSE array_append(errors,?::jsonb) END
+metadata=coalesce(metadata || nullif(CASE WHEN (SELECT checkpoint_step FROM choice) IS NOT NULL AND metadata->'river:resumable_step' IS DISTINCT FROM (SELECT checkpoint_step FROM choice)::jsonb THEN (SELECT checkpoint_fallback FROM choice)::jsonb ELSE '{}'::jsonb END || (SELECT metadata_updates FROM choice)::jsonb,'{}'::jsonb),metadata),
+errors=CASE WHEN state != 'running' OR (SELECT error FROM choice) IS NULL THEN errors ELSE array_append(errors,(SELECT error FROM choice)::jsonb) END
 WHERE id=? AND attempt=? AND attempted_at=? RETURNING {columns}
 
 -- name: migration_unlock

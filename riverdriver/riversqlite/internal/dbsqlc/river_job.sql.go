@@ -2097,16 +2097,33 @@ UPDATE /* TEMPLATE: schema */river_job
 SET
     metadata = CASE WHEN cast(?1 AS boolean) THEN /* TEMPLATE_BEGIN: metadata_merge_clause */ metadata /* TEMPLATE_END */ ELSE metadata END
 WHERE id = ?2
+    AND (NOT cast(?3 AS boolean) OR attempt = ?4)
+    AND (NOT cast(?5 AS boolean) OR attempted_at = cast(?6 AS text))
 RETURNING id, json(args), attempt, attempted_at, json(attempted_by), created_at, json(errors), finalized_at, kind, max_attempts, json(metadata), priority, queue, state, scheduled_at, json(tags), unique_key, unique_states
 `
 
 type JobUpdateParams struct {
-	MetadataDoMerge bool
-	ID              int64
+	MetadataDoMerge            bool
+	ID                         int64
+	ExpectedAttemptDoCheck     bool
+	ExpectedAttempt            int64
+	ExpectedAttemptedAtDoCheck bool
+	ExpectedAttemptedAt        string
 }
 
+// Notes on JobUpdate:
+//
+// `expected_attempt` and `expected_attempted_at` optionally identify the attempt
+// that a job must still be on to be updated.
 func (q *Queries) JobUpdate(ctx context.Context, db DBTX, arg *JobUpdateParams) (*RiverJob, error) {
-	row := db.QueryRowContext(ctx, jobUpdate, arg.MetadataDoMerge, arg.ID)
+	row := db.QueryRowContext(ctx, jobUpdate,
+		arg.MetadataDoMerge,
+		arg.ID,
+		arg.ExpectedAttemptDoCheck,
+		arg.ExpectedAttempt,
+		arg.ExpectedAttemptedAtDoCheck,
+		arg.ExpectedAttemptedAt,
+	)
 	var i RiverJob
 	err := row.Scan(
 		&i.ID,

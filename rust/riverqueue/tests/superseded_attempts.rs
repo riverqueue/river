@@ -92,6 +92,42 @@ enum Db {
 }
 
 impl Db {
+    /// Checkpoints a cursor from within a resumable step, returning the
+    /// checkpoint's own error rather than the step's.
+    async fn checkpoint_tx(&self, context: &WorkContext, cursor: i64) -> Result<JobRow, Error> {
+        let mut result = None;
+        let step = context
+            .resumable_step_with_cursor("loop", async |_: i64| {
+                let checkpoint = match self {
+                    #[cfg(all(feature = "postgres", river_postgres_tests))]
+                    Self::Postgres(pool, _) => {
+                        let mut tx = pool.begin().await.unwrap();
+                        let row = context.resumable_set_step_cursor_tx(&mut tx, &cursor).await;
+                        tx.commit().await.unwrap();
+                        row
+                    }
+                    #[cfg(feature = "sqlite")]
+                    Self::Sqlite(pool) => {
+                        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+                        let row = context.resumable_set_step_cursor_tx(&mut tx, &cursor).await;
+                        tx.commit().await.unwrap();
+                        row
+                    }
+                };
+                let failed = checkpoint.is_err();
+                result = Some(checkpoint);
+                if failed {
+                    Err("checkpoint failed")
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
+        let result = result.expect("the step ran");
+        assert_eq!(step.is_err(), result.is_err());
+        result
+    }
+
     async fn complete_tx(&self, context: &WorkContext) -> Result<(), Error> {
         match self {
             #[cfg(all(feature = "postgres", river_postgres_tests))]
@@ -404,6 +440,57 @@ async fn assert_attempt_number_is_compared(builder: riverqueue::ClientBuilder, d
     fixture.stop().await;
 }
 
+/// An attempt can't checkpoint a resumable step once the job was claimed for
+/// another attempt, whose own progress it would replace. Until then it can, even
+/// if it was rescued, which saves the next attempt from repeating the work.
+async fn assert_checkpoint_needs_current_attempt(builder: riverqueue::ClientBuilder, db: Db) {
+    let client = builder.build().unwrap();
+    for give_back in [false, true] {
+        let id = client.insert(SentinelArgs {}).await.unwrap().id();
+        let (_, superseded) = riverqueue::__private::claim_job_for_test(&client, id)
+            .await
+            .unwrap();
+        // SQLite times have millisecond precision.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        db.make_available(id, give_back).await;
+        let (row, current) = riverqueue::__private::claim_job_for_test(&client, id)
+            .await
+            .unwrap();
+        assert_eq!(row.attempt, row_attempt(give_back));
+        let row = db.checkpoint_tx(&current, 20).await.unwrap();
+
+        let error = db.checkpoint_tx(&superseded, 10).await.unwrap_err();
+        assert!(matches!(error, Error::JobAttemptNotCurrent), "{error:?}");
+        require_unchanged(&row, &client.jobs().get(id).await.unwrap(), "running");
+
+        db.complete_tx(&current).await.unwrap();
+        let row = client.jobs().get(id).await.unwrap();
+        assert_eq!(
+            row.metadata
+                .get::<serde_json::Value>("river:resumable_cursor")
+                .unwrap(),
+            Some(serde_json::json!({"loop": 20}))
+        );
+    }
+
+    let id = client.insert(SentinelArgs {}).await.unwrap().id();
+    let (_, rescued) = riverqueue::__private::claim_job_for_test(&client, id)
+        .await
+        .unwrap();
+    db.make_available(id, false).await;
+    let row = db.checkpoint_tx(&rescued, 10).await.unwrap();
+    assert_eq!(row.state, JobState::Available);
+
+    let id = client.insert(SentinelArgs {}).await.unwrap().id();
+    let (_, deleted) = riverqueue::__private::claim_job_for_test(&client, id)
+        .await
+        .unwrap();
+    db.make_available(id, false).await;
+    client.jobs().delete(id).await.unwrap();
+    let error = db.checkpoint_tx(&deleted, 10).await.unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+}
+
 /// Extensions aren't told about a superseded attempt's result, which they could
 /// otherwise take for the end of the job's current attempt.
 async fn assert_extensions_skip_superseded_results(builder: riverqueue::ClientBuilder, db: Db) {
@@ -549,6 +636,13 @@ mod postgres {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn checkpoint_needs_current_attempt() {
+        let (schema, builder, db) = setup().await;
+        assert_checkpoint_needs_current_attempt(builder, db).await;
+        schema.cleanup().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn extensions_skip_superseded_results() {
         let (schema, builder, db) = setup().await;
         assert_extensions_skip_superseded_results(builder, db).await;
@@ -647,6 +741,17 @@ mod sqlite {
         let (pool, path) = sqlite_file_pool(4).await;
         assert_attempt_number_is_compared(Client::builder(pool.clone()), Db::Sqlite(pool.clone()))
             .await;
+        sqlite_cleanup(pool, path).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn checkpoint_needs_current_attempt() {
+        let (pool, path) = sqlite_file_pool(4).await;
+        assert_checkpoint_needs_current_attempt(
+            Client::builder(pool.clone()),
+            Db::Sqlite(pool.clone()),
+        )
+        .await;
         sqlite_cleanup(pool, path).await;
     }
 

@@ -14,6 +14,7 @@ import {
 import pg from "pg";
 import {
   Client,
+  complete,
   defineJob,
   parseJson,
   type JobRow,
@@ -51,6 +52,15 @@ function recordingLogger(entries: LogEntry[]): Logger {
     info: log("info"),
     warn: log("warn"),
   };
+}
+
+/** Update rows that a hook or subscriber got to what's stored now. */
+async function refreshRows(
+  client: { jobs: { get: (id: bigint) => Promise<JobRow | null> } },
+  rows: readonly JobRow[]
+): Promise<void> {
+  expect(rows).not.toEqual([]);
+  for (const row of rows) Object.assign(row, await client.jobs.get(row.id));
 }
 
 describe("Postgres runtime resilience", () => {
@@ -379,6 +389,111 @@ describe("Postgres runtime resilience", () => {
       await run.stop();
     }
   });
+
+  it.each([false, true])(
+    "reports an attempt that finished after a later one only as a race (refreshed row: %s)",
+    async (refresh) => {
+      const rows: JobRow[] = [];
+      const queue = `${filePrefix}_superseded_${refresh}`;
+      const job = defineJob({ kind: queue });
+      const events: string[] = [];
+      const client = new Client(new PgDriver(admin), {
+        completionBatchSize: 1,
+        hooks: {
+          beforeWork: ({ job: row }) => void rows.push(row),
+          onEvent: (event) => {
+            events.push(event.kind);
+            if (event.kind === "job_started") rows.push(event.job);
+          },
+        },
+        leaderElectionDisabled: true,
+        queues: {
+          [queue]: {
+            fetchCooldown: { milliseconds: 1 },
+            maxWorkers: 1,
+            pollInterval: { milliseconds: 5 },
+          },
+        },
+        workers: new Workers().add(job, async ({ job: { id } }) => {
+          // A later attempt by this client that reused the number and finished.
+          await admin.query(
+            "UPDATE river_job SET attempted_at = attempted_at + interval '1 second', " +
+              "finalized_at = now(), state = 'completed' WHERE id = $1",
+            [id.toString(10)]
+          );
+          if (refresh) await refreshRows(client, rows);
+          return complete({ output: "earlier" });
+        }),
+      });
+      const inserted = await client.insert(job, {}, { queue });
+      const run = await client.start();
+      try {
+        await waitFor(() => events.length >= 2);
+        expect(events).toEqual(["job_started", "job_race"]);
+        expect(
+          (await client.jobs.get(inserted.job.id))?.metadata
+        ).not.toHaveProperty("output");
+      } finally {
+        await run.stop();
+      }
+    }
+  );
+
+  it.each([false, true])(
+    "rejects a resumable checkpoint from an earlier attempt (refreshed row: %s)",
+    async (refresh) => {
+      const rows: JobRow[] = [];
+      const queue = `${filePrefix}_superseded_checkpoint_${refresh}`;
+      const job = defineJob({ kind: queue });
+      let checkpointError: unknown;
+      const client = new Client(new PgDriver(admin), {
+        completionBatchSize: 1,
+        hooks: { beforeWork: ({ job: row }) => void rows.push(row) },
+        leaderElectionDisabled: true,
+        queues: {
+          [queue]: {
+            fetchCooldown: { milliseconds: 1 },
+            maxWorkers: 1,
+            pollInterval: { milliseconds: 5 },
+          },
+        },
+        workers: new Workers().add(job, async ({ job: { id }, resumable }) => {
+          await resumable.stepWithCursor("step", async () => {
+            // The current attempt can save its progress.
+            await resumable.checkpoint({ cursor: "current", tx: admin });
+            // A later attempt by this client that reused the number.
+            await admin.query(
+              "UPDATE river_job SET attempted_at = attempted_at + interval '1 second' " +
+                "WHERE id = $1",
+              [id.toString(10)]
+            );
+            if (refresh) await refreshRows(client, rows);
+            try {
+              await resumable.checkpoint({ cursor: "earlier", tx: admin });
+            } catch (error: unknown) {
+              checkpointError = error;
+              throw error;
+            }
+          });
+        }),
+      });
+      const inserted = await client.insert(job, {}, { queue });
+      const run = await client.start();
+      try {
+        await waitFor(() => checkpointError !== undefined);
+      } finally {
+        await run.stop();
+      }
+      expect(checkpointError).toMatchObject({
+        message: `job ${inserted.job.id} attempt 1 is no longer current`,
+        name: "LifecycleError",
+      });
+      const row = await client.jobs.get(inserted.job.id);
+      expect(row?.metadata["river:resumable_cursor"]).toEqual({
+        step: "current",
+      });
+    }
+  );
 
   it("bounds concurrent work to the caller-owned Postgres pool", async () => {
     const applicationName = `${filePrefix}_pool`;

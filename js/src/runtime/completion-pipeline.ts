@@ -24,6 +24,7 @@ import {
   completionCommand,
   completionEventKind,
   defaultNextRetry,
+  isSuperseded,
 } from "./completion-command.js";
 import type { RuntimeContext } from "./context.js";
 import { describeError } from "./failures.js";
@@ -190,6 +191,7 @@ export class CompletionPipeline {
         row,
         {
           attempt: row.attempt,
+          attemptedAt: row.attemptedAt,
           attemptedBy: this.#context.clientId,
           error: {
             at: startedAt,
@@ -230,6 +232,7 @@ export class CompletionPipeline {
       row,
       {
         attempt: row.attempt,
+        attemptedAt: row.attemptedAt,
         attemptedBy: this.#context.clientId,
         error: null,
         finalizedAt: null,
@@ -311,10 +314,15 @@ export class CompletionPipeline {
         .then(
           async (completion) => {
             tracking?.persisted?.();
-            if (completion.job === null) {
+            if (
+              completion.job === null ||
+              isSuperseded(command, completion.job)
+            ) {
               await this.#context.emit({
                 at: this.#context.now(),
-                job: row,
+                // A copy, because the original identifies the attempt, whose
+                // handler may still be running.
+                job: { ...row },
                 kind: "job_race",
               });
               return;
@@ -385,12 +393,6 @@ export class CompletionPipeline {
         const results = await raceWithAbort(operation, signal);
         const byKey = new Map<string, JobCompletionResult>();
         for (const result of results) byKey.set(result.key, result);
-        // An earlier attempt that timed out may still have committed, which
-        // leaves nothing for this one to update. Report such a completion as
-        // what it was, not as a race with another process.
-        if (attempt > 1) {
-          await this.#recoverLateCommits(commands, byKey, signal);
-        }
         return byKey;
       } catch (thrown: unknown) {
         if (batcherSignal.aborted) throw thrown;
@@ -429,54 +431,6 @@ export class CompletionPipeline {
     }
   }
 
-  /**
-   * Replace each unapplied result in `byKey` with the job's row when the row
-   * shows that `commands`' own earlier, timed-out attempt committed the
-   * transition.
-   */
-  async #recoverLateCommits(
-    commands: readonly JobCompletionCommand[],
-    byKey: Map<string, JobCompletionResult>,
-    signal: AbortSignal
-  ): Promise<void> {
-    const unapplied = commands.filter(
-      (command) => byKey.get(jobCompletionKey(command))?.job === null
-    );
-    if (unapplied.length === 0) return;
-    let rows: readonly JobRow[];
-    try {
-      // One read for the whole batch, bounded like the attempt itself.
-      rows = await raceWithAbort(
-        this.#context.driver.jobList({
-          after: null,
-          ids: unapplied.map(({ id }) => id),
-          kinds: [],
-          limit: unapplied.length,
-          metadata: null,
-          priorities: [],
-          queues: [],
-          sortDirection: "asc",
-          sortField: "id",
-          states: [],
-          tagsAll: [],
-          tagsAny: [],
-        }),
-        signal
-      );
-    } catch {
-      // Without the rows, the race reports stand.
-      return;
-    }
-    const byId = new Map(rows.map((row) => [row.id, row]));
-    for (const command of unapplied) {
-      const row = byId.get(command.id);
-      if (row !== undefined && committedBy(command, row)) {
-        const key = jobCompletionKey(command);
-        byKey.set(key, { job: row, key, status: "applied" });
-      }
-    }
-  }
-
   #reportDroppedCompletions(error: unknown, count: number): void {
     this.#context.logger.error(
       "River dropped completions after persistence failed; the jobs stay running until the rescuer recovers them",
@@ -491,49 +445,6 @@ export class CompletionPipeline {
       () => this.#tasks.delete(task),
       () => this.#tasks.delete(task)
     );
-  }
-}
-
-/**
- * Whether `row` holds the transition `command` persists, so an earlier attempt
- * of the same completion committed it: the attempt, client, state, and time
- * all match, which another process's completion, cancellation, rescue, or
- * claim can't reproduce.
- */
-function committedBy(command: JobCompletionCommand, row: JobRow): boolean {
-  if (row.attemptedBy.at(-1) !== command.attemptedBy) return false;
-  const sameTime = (
-    stored: Temporal.Instant | null,
-    expected: Temporal.Instant | null
-  ) =>
-    stored !== null &&
-    expected !== null &&
-    stored.epochMilliseconds === expected.epochMilliseconds;
-  const finalized = (state: JobRow["state"]) =>
-    row.attempt === command.attempt &&
-    row.state === state &&
-    sameTime(row.finalizedAt, command.finalizedAt);
-  const rescheduled = (state: JobRow["state"], attempt: number) =>
-    row.attempt === attempt &&
-    row.state === (command.available === true ? "available" : state) &&
-    sameTime(row.scheduledAt, command.scheduledAt);
-  switch (command.kind) {
-    case "cancel":
-      return finalized("cancelled");
-    case "complete":
-      return finalized("completed");
-    case "discard":
-      return finalized("discarded");
-    case "interrupt":
-      return rescheduled("available", Math.max(command.attempt - 1, 0));
-    case "retry":
-      return (
-        rescheduled("retryable", command.attempt) &&
-        row.errors.at(-1)?.attempt === command.attempt &&
-        row.errors.at(-1)?.error === command.error?.error
-      );
-    case "snooze":
-      return rescheduled("scheduled", Math.max(command.attempt - 1, 0));
   }
 }
 
@@ -586,7 +497,8 @@ function policyRetryAt(
 ): Temporal.Instant | undefined {
   if (policy === undefined) return undefined;
   try {
-    const scheduledAt: unknown = policy(job, now);
+    // A copy, because the original identifies the attempt being completed.
+    const scheduledAt: unknown = policy({ ...job }, now);
     return scheduledAt instanceof Temporal.Instant ? scheduledAt : undefined;
   } catch {
     // Like a zero time from Go's NextRetry, a failed policy gives no time.

@@ -277,17 +277,26 @@ impl Backend for PostgresBackend<'_> {
     async fn job_update(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata: &Map<String, Value>,
     ) -> Result<Option<JobRow>, Error> {
         let table = self.schema.qualify("river_job");
         let sql = format!(
             "UPDATE {table} AS job SET metadata = metadata || $2::jsonb WHERE id = $1 \
+             AND ($3::integer IS NULL OR attempt = $3) \
+             AND ($4::timestamptz IS NULL OR attempted_at = $4) \
              RETURNING {}, false AS unique_skipped_as_duplicate",
             job_projection("job")
         );
         sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
             .bind(id)
             .bind(Json(metadata))
+            .bind(expected_attempt.attempt)
+            .bind(
+                expected_attempt
+                    .attempted_at
+                    .map(jiff_sqlx::Timestamp::from),
+            )
             .fetch_optional(&mut *self.connection)
             .await?
             .map(JobRecord::into_job_row)

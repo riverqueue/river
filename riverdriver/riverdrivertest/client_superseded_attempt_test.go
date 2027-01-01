@@ -2,7 +2,10 @@ package riverdrivertest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +22,10 @@ import (
 
 type supersededAttemptArgs struct {
 	testutil.JobArgsReflectKind[supersededAttemptArgs]
+}
+
+type supersededAttemptCheckpointArgs struct {
+	testutil.JobArgsReflectKind[supersededAttemptCheckpointArgs]
 }
 
 type supersededAttemptSentinelArgs struct {
@@ -55,6 +62,10 @@ func exerciseClientSupersededAttempt[TTx any](ctx context.Context, t *testing.T,
 				release2       = make(chan struct{})
 			)
 			attemptStarted.Init(t)
+
+			releaseAttempt1, releaseAttempt2 := sync.OnceFunc(func() { close(release1) }), sync.OnceFunc(func() { close(release2) })
+			defer releaseAttempt1() // in case of a failure
+			defer releaseAttempt2()
 
 			// Ignores its context like a worker that's stuck.
 			river.AddWorker(config.Workers, river.WorkFunc(func(ctx context.Context, job *river.Job[supersededAttemptArgs]) error {
@@ -98,7 +109,7 @@ func exerciseClientSupersededAttempt[TTx any](ctx context.Context, t *testing.T,
 			require.Equal(t, rivertype.JobStateRunning, attempt2.State)
 
 			// Completes another job afterward to know that the result was handled.
-			close(release1)
+			releaseAttempt1()
 			time.Sleep(100 * time.Millisecond)
 			sentinelRes, err := client.Insert(ctx, &supersededAttemptSentinelArgs{}, nil)
 			require.NoError(t, err)
@@ -109,7 +120,7 @@ func exerciseClientSupersededAttempt[TTx any](ctx context.Context, t *testing.T,
 			require.NoError(t, err)
 			require.Equal(t, attempt2, job)
 
-			close(release2)
+			releaseAttempt2()
 			event = riversharedtest.WaitOrTimeout(t, events)
 			require.Equal(t, river.EventKindJobCompleted, event.Kind)
 			require.Equal(t, insertRes.Job.ID, event.Job.ID)
@@ -236,4 +247,129 @@ func raceSetState(ctx context.Context, t *testing.T, exec riverdriver.Executor, 
 	require.NoError(t, result.err)
 	require.Len(t, result.jobs, 1)
 	return attempt1, changed, result.jobs[0], params
+}
+
+// exerciseClientSupersededAttemptCheckpoint exercises a client working two
+// attempts of a resumable job at once. The first attempt's checkpoint must not
+// replace the second one's, which would lose or repeat work on a later attempt.
+func exerciseClientSupersededAttemptCheckpoint[TTx any](ctx context.Context, t *testing.T,
+	driverWithSchema func(ctx context.Context, t *testing.T) (riverdriver.Driver[TTx], string),
+) {
+	t.Helper()
+
+	for _, test := range []struct {
+		attemptAfterRescue int
+		name               string
+		refreshRow         bool
+	}{
+		{attemptAfterRescue: 1, name: "LaterAttempt"},
+		{attemptAfterRescue: 1, name: "LaterAttemptAndRowRefreshed", refreshRow: true},
+		{attemptAfterRescue: 0, name: "LaterAttemptWithSameNumber"}, // like after a snooze
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			driver, schema := driverWithSchema(ctx, t)
+
+			config := newTestConfig(t, schema)
+
+			var (
+				attemptStarted testsignal.TestSignal[int64]
+				checkpointErr  testsignal.TestSignal[error]
+				numRuns        atomic.Int64
+				release1       = make(chan struct{})
+				release2       = make(chan struct{})
+			)
+			attemptStarted.Init(t)
+			checkpointErr.Init(t)
+
+			releaseAttempt1, releaseAttempt2 := sync.OnceFunc(func() { close(release1) }), sync.OnceFunc(func() { close(release2) })
+			defer releaseAttempt1() // in case of a failure
+			defer releaseAttempt2()
+
+			river.AddWorker(config.Workers, river.WorkFunc(func(ctx context.Context, job *river.Job[supersededAttemptCheckpointArgs]) error {
+				run := numRuns.Add(1)
+
+				checkpoint := func(ctx context.Context, cursor int) error {
+					execTx, err := driver.GetExecutor().Begin(ctx)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = execTx.Rollback(ctx) }()
+
+					if _, err := river.ResumableSetStepCursorTx[riverdriver.Driver[TTx]](ctx, driver.UnwrapTx(execTx), job, cursor); err != nil {
+						return err
+					}
+					return execTx.Commit(ctx)
+				}
+
+				river.ResumableStepCursor(ctx, "loop", nil, func(ctx context.Context, _ int) error {
+					if run == 1 {
+						attemptStarted.Signal(run)
+						<-release1
+						if test.refreshRow {
+							refreshed, err := driver.GetExecutor().JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID, Schema: schema})
+							if err != nil {
+								return err
+							}
+							*job.JobRow = *refreshed
+						}
+						err := checkpoint(ctx, 10)
+						checkpointErr.Signal(err)
+						return err
+					}
+
+					if err := checkpoint(ctx, 20); err != nil {
+						return err
+					}
+					attemptStarted.Signal(run)
+					<-release2
+					return nil
+				})
+				return nil
+			}))
+
+			client, err := river.NewClient(driver, config)
+			require.NoError(t, err)
+
+			events := subscribe(t, client)
+			startClient(ctx, t, client)
+
+			insertRes, err := client.Insert(ctx, &supersededAttemptCheckpointArgs{}, nil)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), attemptStarted.WaitOrTimeout())
+
+			_, err = driver.GetExecutor().JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+				ID:              insertRes.Job.ID,
+				AttemptDoUpdate: true,
+				Attempt:         test.attemptAfterRescue,
+				Schema:          schema,
+				StateDoUpdate:   true,
+				State:           rivertype.JobStateAvailable,
+			})
+			require.NoError(t, err)
+			require.Equal(t, int64(2), attemptStarted.WaitOrTimeout())
+
+			attempt2, err := client.JobGet(ctx, insertRes.Job.ID)
+			require.NoError(t, err)
+			require.Equal(t, rivertype.JobStateRunning, attempt2.State)
+			require.Equal(t, test.attemptAfterRescue+1, attempt2.Attempt)
+
+			releaseAttempt1()
+			require.EqualError(t, checkpointErr.WaitOrTimeout(), "job attempt is no longer current")
+
+			job, err := client.JobGet(ctx, insertRes.Job.ID)
+			require.NoError(t, err)
+			require.Equal(t, attempt2, job)
+
+			var metadata map[string]any
+			require.NoError(t, json.Unmarshal(job.Metadata, &metadata))
+			require.Equal(t, map[string]any{"loop": float64(20)}, metadata["river:resumable_cursor"])
+
+			releaseAttempt2()
+			event := riversharedtest.WaitOrTimeout(t, events)
+			require.Equal(t, river.EventKindJobCompleted, event.Kind)
+			require.Equal(t, insertRes.Job.ID, event.Job.ID)
+		})
+	}
 }

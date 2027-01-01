@@ -26,7 +26,7 @@ import {
   type JsonValue,
 } from "./json.js";
 import { buildPeriodicInsert, periodicJob } from "./periodic.js";
-import { Resumable } from "./resumable.js";
+import { createResumable } from "./resumable.js";
 import { defaultNextRetry } from "./runtime/completion-command.js";
 import {
   uniqueBitmaskFromStates,
@@ -116,7 +116,7 @@ describe("Go resumable fixtures", () => {
         },
       },
     } as unknown as Client;
-    const resumable = new Resumable(client, job());
+    const resumable = createResumable(client, job());
     if (fixture.name !== "first_cursor_error")
       await resumable.step("first", () => undefined);
     if (fixture.name !== "step_snooze") {
@@ -159,7 +159,7 @@ describe("Go cursor-only checkpoint fixtures", () => {
   it.each(cursorOnlyCases.cases)("$name", async (fixture) => {
     const update = vi.fn();
     const client = { jobs: { update } } as unknown as Client;
-    const resumable = new Resumable(client, {
+    const resumable = createResumable(client, {
       ...job(),
       metadata: fixture.metadata,
     });
@@ -202,7 +202,7 @@ describe("Go cursor-only checkpoint fixtures", () => {
       fixture.expected_error.length > 0 &&
       Object.keys(fixture.expected_updates).length === 0
     ) {
-      const retry = new Resumable(client, {
+      const retry = createResumable(client, {
         ...job(),
         metadata: { ...fixture.metadata, ...finished.metadata },
       });
@@ -349,7 +349,7 @@ describe("Go protocol fixtures", () => {
 
   it("resumes from and writes Go's resumable step and cursor keys", async () => {
     const keys = protocol.metadata_keys;
-    const resumable = new Resumable({} as Client, {
+    const resumable = createResumable({} as Client, {
       ...job(),
       metadata: {
         [keys.resumable_cursor]: { process: { offset: 2 } },

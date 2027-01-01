@@ -299,6 +299,29 @@ func TestResumableSetStepTx(t *testing.T) {
 		})
 	}
 
+	// A rescued attempt can still store its progress until the job is claimed
+	// again, which saves the next attempt from repeating the work.
+	t.Run("RescuedAttemptNotYetSuperseded", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, bundle := setup(ctx, t, "step1")
+
+		job := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			Attempt: new(1),
+			State:   new(rivertype.JobStateRunning),
+		})
+		_, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+			ID:            job.ID,
+			StateDoUpdate: true,
+			State:         rivertype.JobStateRetryable,
+		})
+		require.NoError(t, err)
+
+		updatedJob, err := ResumableSetStepTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: job})
+		require.NoError(t, err)
+		require.JSONEq(t, `{"river:resumable_step":"step1","river:resumable_cursor":null}`, string(updatedJob.Metadata))
+	})
+
 	t.Run("SetsStep", func(t *testing.T) {
 		t.Parallel()
 
@@ -348,6 +371,103 @@ func TestResumableSetStepTx(t *testing.T) {
 		metadataUpdates, ok := jobexecutor.MetadataUpdatesFromWorkContext(ctx)
 		require.True(t, ok)
 		require.Empty(t, metadataUpdates)
+	})
+
+	t.Run("ErrorIfAttemptSuperseded", func(t *testing.T) {
+		t.Parallel()
+
+		attemptedAt := time.Date(2025, 1, 2, 3, 4, 5, 123_456_000, time.UTC)
+
+		for _, test := range []struct {
+			attempt     int
+			attemptedAt time.Time
+			name        string
+			state       rivertype.JobState
+		}{
+			{attempt: 2, attemptedAt: attemptedAt, name: "LaterAttempt", state: rivertype.JobStateRunning},
+			{attempt: 2, attemptedAt: attemptedAt, name: "LaterAttemptCompleted", state: rivertype.JobStateCompleted},
+			// A snoozed or interrupted attempt is given back, so the next one
+			// has the same number.
+			{attempt: 1, attemptedAt: attemptedAt.Add(10 * time.Microsecond), name: "LaterAttemptWithSameNumber", state: rivertype.JobStateRunning},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
+
+				ctx, bundle := setup(ctx, t, "step1")
+				state, ok := resumableStateFromContext(ctx)
+				require.True(t, ok)
+				state.CompletedStep = "step0"
+				state.CursorsDirty = true
+
+				attempt1 := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+					Attempt:     new(1),
+					AttemptedAt: &attemptedAt,
+					Metadata:    []byte(`{"river:resumable_cursor":{"step1":20}}`),
+					State:       new(rivertype.JobStateRunning),
+				})
+				attempt2, err := bundle.exec.JobUpdateFull(ctx, &riverdriver.JobUpdateFullParams{
+					ID:                  attempt1.ID,
+					AttemptDoUpdate:     true,
+					Attempt:             test.attempt,
+					AttemptedAtDoUpdate: true,
+					AttemptedAt:         &test.attemptedAt,
+					FinalizedAtDoUpdate: test.state == rivertype.JobStateCompleted,
+					FinalizedAt:         new(time.Now()),
+					StateDoUpdate:       true,
+					State:               test.state,
+				})
+				require.NoError(t, err)
+
+				_, err = ResumableSetStepTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: attempt1})
+				require.EqualError(t, err, "job attempt is no longer current")
+				_, err = ResumableSetStepCursorTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: attempt1}, 10)
+				require.EqualError(t, err, "job attempt is no longer current")
+
+				job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: attempt1.ID})
+				require.NoError(t, err)
+				require.Equal(t, attempt2, job)
+
+				// Progress that wasn't stored is still pending.
+				require.Equal(t, "step0", state.CompletedStep)
+				require.Empty(t, state.Cursors)
+				require.True(t, state.CursorsDirty)
+			})
+		}
+	})
+
+	// Something other than the worker, like a hook, can refresh the job's row while
+	// a later attempt is running.
+	t.Run("ErrorIfAttemptSupersededAndRowRefreshed", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, bundle := setup(ctx, t, "step1")
+
+		attempt2 := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+			Attempt:     new(2),
+			AttemptedAt: new(time.Now()),
+			Metadata:    []byte(`{"river:resumable_cursor":{"step1":20}}`),
+			State:       new(rivertype.JobStateRunning),
+		})
+		ctx = context.WithValue(ctx, jobexecutor.ContextKeyClaimed, &rivertype.JobRow{
+			ID:          attempt2.ID,
+			Attempt:     1,
+			AttemptedAt: new(attempt2.AttemptedAt.Add(-time.Hour)),
+		})
+
+		_, err := ResumableSetStepTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: attempt2})
+		require.EqualError(t, err, "job attempt is no longer current")
+		_, err = ResumableSetStepCursorTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: attempt2}, 10)
+		require.EqualError(t, err, "job attempt is no longer current")
+
+		job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: attempt2.ID})
+		require.NoError(t, err)
+		require.Equal(t, attempt2, job)
+
+		// Doesn't apply to other jobs.
+		otherJob := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{State: new(rivertype.JobStateRunning)})
+		updatedJob, err := ResumableSetStepCursorTx[*riverpgxv5.Driver](ctx, bundle.tx, &Job[JobArgs]{JobRow: otherJob}, 10)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"river:resumable_step":"step1","river:resumable_cursor":{"step1":10}}`, string(updatedJob.Metadata))
 	})
 
 	t.Run("ErrorIfNotRunning", func(t *testing.T) {

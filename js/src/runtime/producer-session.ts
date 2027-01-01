@@ -136,7 +136,8 @@ export class ProducerSession {
   jobFinished(job: JobRow): void {
     if (this.#shutDown) return;
     try {
-      this.#producer.jobFinished?.(job);
+      // A copy, because its outcome may not have been persisted yet.
+      this.#producer.jobFinished?.({ ...job });
     } catch (error: unknown) {
       this.#context.logger.error("River producer failed to finish a job", {
         error: describeError(error),

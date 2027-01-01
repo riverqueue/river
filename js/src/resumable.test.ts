@@ -3,13 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import type { Client } from "./client.js";
 import type { JobRow } from "./job.js";
 import type { JsonObject } from "./json.js";
-import { Resumable } from "./resumable.js";
+import { createResumable } from "./resumable.js";
 
 describe("Resumable", () => {
   it.each([{}, { "river:resumable_step": "later" }])(
     "rejects duplicate names even among skipped steps: %j",
     async (metadata) => {
-      const resumable = new Resumable(client(), job(metadata));
+      const resumable = createResumable(client(), job(metadata));
       const callback = vi.fn();
       await resumable.step("first", callback);
       await expect(resumable.stepWithCursor("first", callback)).rejects.toThrow(
@@ -23,7 +23,7 @@ describe("Resumable", () => {
   );
 
   it("persists and resumes a first-step cursor without a completed step", async () => {
-    const resumable = new Resumable(client(), job({}));
+    const resumable = createResumable(client(), job({}));
     await expect(
       resumable.stepWithCursor("loop", () => {
         resumable.setCursor({ n: 7 });
@@ -32,7 +32,7 @@ describe("Resumable", () => {
     ).rejects.toThrow("retry");
     const metadata = resumable.finish(true).metadata;
     expect(metadata).toEqual({ "river:resumable_cursor": { loop: { n: 7 } } });
-    const retry = new Resumable(client(), job(metadata));
+    const retry = createResumable(client(), job(metadata));
     await retry.stepWithCursor("loop", (cursor) => {
       expect(cursor).toEqual({ n: 7 });
     });
@@ -44,7 +44,7 @@ describe("Resumable", () => {
 
   it("leaves deferred progress unchanged when a checkpoint write fails", async () => {
     const update = vi.fn().mockRejectedValue(new Error("write failed"));
-    const resumable = new Resumable(client(update), job({}));
+    const resumable = createResumable(client(update), job({}));
     await resumable.step("first", () => undefined);
     await expect(
       resumable.stepWithCursor("loop", async () => {
@@ -58,7 +58,7 @@ describe("Resumable", () => {
 
   it("does not replay a rolled-back checkpoint on failure", async () => {
     const update = vi.fn().mockResolvedValue(job({}));
-    const resumable = new Resumable(client(update), job({}));
+    const resumable = createResumable(client(update), job({}));
     await resumable.step("first", () => undefined);
     await expect(
       resumable.stepWithCursor("loop", async () => {
@@ -70,7 +70,7 @@ describe("Resumable", () => {
   });
 
   it("treats an empty persisted step as no checkpoint", async () => {
-    const resumable = new Resumable(
+    const resumable = createResumable(
       client(),
       job({ "river:resumable_step": "" })
     );
@@ -81,7 +81,7 @@ describe("Resumable", () => {
   });
 
   it("retains progress and the step's own error when it is caught", async () => {
-    const resumable = new Resumable(client(), job({}));
+    const resumable = createResumable(client(), job({}));
     const cause = new Error("service unavailable");
     await resumable.step("first", () => undefined);
     await resumable
@@ -95,13 +95,13 @@ describe("Resumable", () => {
   });
 
   it("rejects the malformed cursor arrays rejected by Go", () => {
-    expect(
-      () => new Resumable(client(), job({ "river:resumable_cursor": [1, 2] }))
+    expect(() =>
+      createResumable(client(), job({ "river:resumable_cursor": [1, 2] }))
     ).toThrow("river:resumable_cursor must be an object");
   });
 
   it("fails a successful worker that never declares its resume step", () => {
-    const resumable = new Resumable(
+    const resumable = createResumable(
       client(),
       job({ "river:resumable_step": "missing" })
     );
@@ -112,7 +112,7 @@ describe("Resumable", () => {
   });
 
   it("resumes cursor steps and clears consumed cursor metadata", async () => {
-    const resumable = new Resumable(
+    const resumable = createResumable(
       client(),
       job({
         "river:resumable_cursor": { process: { offset: 2 } },
@@ -143,7 +143,7 @@ describe("Resumable", () => {
 
   it("persists an explicit checkpoint through the caller transaction", async () => {
     const update = vi.fn().mockResolvedValue(job({}));
-    const resumable = new Resumable(client(update), job({}));
+    const resumable = createResumable(client(update), job({}));
     const tx = { id: "transaction" };
 
     await resumable

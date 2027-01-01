@@ -10,10 +10,14 @@ import {
   defineJob,
   exactJsonNumber,
   isExactJsonNumber,
+  type JobRow,
   ValidationError,
   toJsonObject,
 } from "riverqueue";
-import type { JobListParams } from "riverqueue/unstable-driver";
+import type {
+  JobCompletionCommand,
+  JobListParams,
+} from "riverqueue/unstable-driver";
 
 import {
   SQLITE_DRIVER_TEST_HOOKS,
@@ -585,6 +589,48 @@ describe("SqliteDriver", () => {
     });
   });
 
+  test("updates and completes jobs on a handle without bare named parameters", async () => {
+    const { driver } = await setup();
+    await driver.jobInsert({ args: {}, kind: "strict_handle" });
+    const job = (
+      await driver.jobClaim({
+        attemptedBy: "worker",
+        kinds: ["strict_handle"],
+        queues: [{ limit: 1, name: "default" }],
+      })
+    ).jobs[0]!;
+    const handle = driver.connect({ allowBareNamedParameters: false });
+    onTestFinished(() => handle.close());
+    const command: JobCompletionCommand = {
+      attempt: job.attempt,
+      attemptedAt: job.attemptedAt,
+      attemptedBy: "worker",
+      error: null,
+      finalizedAt: Temporal.Now.instant(),
+      id: job.id,
+      kind: "complete",
+      metadata: { completed: true },
+      output: null,
+      outputSet: false,
+      scheduledAt: null,
+    };
+
+    const results = await transaction(handle, async (tx) => {
+      await driver.jobUpdate(job.id, { metadata: { updated: true } }, { tx });
+      return [
+        ...(await driver.jobCompleteMany([command], { tx })),
+        // The job is no longer running, so this uses the other query.
+        ...(await driver.jobCompleteMany([command], { tx })),
+      ];
+    });
+    for (const { job: completed } of results) {
+      expect(completed).toMatchObject({
+        metadata: { completed: true, updated: true },
+        state: "completed",
+      });
+    }
+  });
+
   test("queues River operations behind its own open transaction", async () => {
     const { driver } = await setup();
     const order: string[] = [];
@@ -1061,10 +1107,10 @@ describe("SqliteDriver", () => {
       "cancelled"
     );
 
-    const wrongOwner = await driver.jobCompleteMany([
+    const wrongAttempt = await driver.jobCompleteMany([
       {
-        attempt: 1,
-        attemptedBy: "different-worker",
+        attempt: 2,
+        attemptedBy: "completion-worker",
         error: null,
         id: jobs[0]!.id,
         kind: "complete",
@@ -1074,9 +1120,8 @@ describe("SqliteDriver", () => {
         scheduledAt: null,
       },
     ]);
-    expect(wrongOwner[0]).toMatchObject({
+    expect(wrongAttempt[0]).toMatchObject({
       job: { state: "running" },
-      status: "stale",
     });
 
     const completed = await driver.jobCompleteMany([
@@ -1103,9 +1148,10 @@ describe("SqliteDriver", () => {
         scheduledAt: now,
       },
     ]);
-    expect(completed.map(({ status }) => status)).toEqual([
-      "applied",
-      "applied",
+    // The second job was cancelled while it ran, so it isn't retried.
+    expect(completed.map(({ job }) => job?.state)).toEqual([
+      "completed",
+      "cancelled",
     ]);
     expect((await driver.jobGet(jobs[0]!.id))?.state).toBe("completed");
     expect((await driver.jobGet(jobs[1]!.id))?.state).toBe("cancelled");
@@ -1140,7 +1186,6 @@ describe("SqliteDriver", () => {
       )[0]
     ).toMatchObject({
       job: { attempt: 0, errors: [], state: "available" },
-      status: "applied",
     });
 
     const stale = await driver.jobCompleteMany([
@@ -1158,8 +1203,7 @@ describe("SqliteDriver", () => {
     ]);
     expect(stale[0]).toMatchObject({
       job: { id: jobs[0]!.id, state: "completed" },
-      key: `${jobs[0]!.id}:1:completion-worker`,
-      status: "stale",
+      key: `${jobs[0]!.id}:1::completion-worker`,
     });
 
     const metadataMerged = await driver.jobCompleteMany([
@@ -1184,7 +1228,6 @@ describe("SqliteDriver", () => {
         },
         state: "completed",
       },
-      status: "stale",
     });
 
     database
@@ -1208,7 +1251,6 @@ describe("SqliteDriver", () => {
     ]);
     expect(newerAttempt[0]).toMatchObject({
       job: { attempt: 2, state: "running" },
-      status: "stale",
     });
     expect(
       (await driver.jobGet(jobs[0]!.id))?.metadata.must_not_merge
@@ -1318,6 +1360,162 @@ describe("SqliteDriver", () => {
     ]);
   });
 
+  test("tells apart attempts of one client that share a number", async () => {
+    const { driver } = await setup();
+    const kind = "reused_attempt";
+    const worker = "reused-worker";
+    const claim = async () =>
+      (
+        await driver.jobClaim({
+          attemptedBy: worker,
+          kinds: [kind],
+          queues: [{ limit: 1, name: "default" }],
+        })
+      ).jobs[0]!;
+    const command = (job: JobRow, output: string): JobCompletionCommand => ({
+      attempt: job.attempt,
+      attemptedAt: job.attemptedAt,
+      attemptedBy: worker,
+      error: null,
+      finalizedAt: Temporal.Now.instant(),
+      id: job.id,
+      kind: "complete",
+      metadata: { [output]: true },
+      output,
+      outputSet: true,
+      scheduledAt: null,
+    });
+    await driver.jobInsert({ args: {}, kind });
+    const earlier = await claim();
+    // A snooze gives the attempt back, so the next one reuses its number.
+    await driver.jobCompleteMany([
+      {
+        ...command(earlier, "unused"),
+        finalizedAt: null,
+        kind: "snooze",
+        metadata: {},
+        outputSet: false,
+        available: true,
+        scheduledAt: Temporal.Now.instant().subtract({ seconds: 1 }),
+      },
+    ]);
+    // SQLite stores milliseconds, so keep the two claims apart.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const later = await claim();
+    expect(later.attempt).toBe(earlier.attempt);
+    expect(later.attemptedAt).not.toEqual(earlier.attemptedAt);
+
+    // While the later attempt runs, and again once it finished.
+    const whileRunning = await driver.jobCompleteMany([
+      command(earlier, "earlier"),
+    ]);
+    expect(whileRunning[0]).toMatchObject({
+      job: { state: "running" },
+    });
+    const finished = await driver.jobCompleteMany([command(later, "later")]);
+    expect(finished[0]).toMatchObject({
+      job: { state: "completed" },
+    });
+    const afterwards = await driver.jobCompleteMany([
+      command(earlier, "earlier"),
+    ]);
+    expect(afterwards[0]!.job!.attemptedAt).toEqual(later.attemptedAt);
+    const row = await driver.jobGet(earlier.id);
+    expect(row?.metadata.output).toBe("later");
+    expect(row?.metadata).not.toHaveProperty("earlier");
+  });
+
+  test("repeats a completion batch without changing its jobs again", async () => {
+    const { database, driver } = await setup();
+    const kind = "repeated_batch";
+    const insert = () => driver.jobInsert({ args: {}, kind });
+    const claim = async () =>
+      (
+        await driver.jobClaim({
+          attemptedBy: "worker",
+          kinds: [kind],
+          queues: [{ limit: 10, name: "default" }],
+        })
+      ).jobs;
+    const scheduledAt = Temporal.Instant.from("2030-01-02T03:04:05.123Z");
+    const outcomes = ["complete", "interrupt", "retry", "snooze"] as const;
+    for (let index = 0; index < 6; index++) await insert();
+    const jobs = await claim();
+    // The last two are cancelled while they run.
+    for (const { id } of jobs.slice(4)) {
+      database
+        .prepare(
+          "UPDATE river_job SET metadata = jsonb_set(metadata, '$.cancel_attempted_at', '2026-01-02T03:04:05Z') WHERE id = ?"
+        )
+        .run(id);
+    }
+    const commands = [...outcomes, "interrupt" as const, "snooze" as const].map(
+      (kind, index): JobCompletionCommand => ({
+        attempt: jobs[index]!.attempt,
+        attemptedAt: jobs[index]!.attemptedAt,
+        attemptedBy: "worker",
+        error:
+          kind === "retry"
+            ? { at: scheduledAt, error: "boom", trace: "" }
+            : null,
+        finalizedAt: kind === "complete" ? scheduledAt : null,
+        id: jobs[index]!.id,
+        kind,
+        metadata: { checkpoint: index },
+        output: null,
+        outputSet: false,
+        scheduledAt: kind === "complete" ? null : scheduledAt,
+      })
+    );
+
+    const first = await driver.jobCompleteMany(commands);
+    expect(
+      first.map(({ job }) => [job!.state, job!.attempt, job!.errors.length])
+    ).toEqual([
+      ["completed", 1, 0],
+      ["available", 0, 0],
+      ["retryable", 1, 1],
+      ["scheduled", 0, 0],
+      ["cancelled", 1, 0],
+      ["cancelled", 1, 0],
+    ]);
+    expect(first.map(({ job }) => job!.metadata.checkpoint)).toEqual([
+      0, 1, 2, 3, 4, 5,
+    ]);
+    // As when the reply to the first batch was lost.
+    expect(await driver.jobCompleteMany(commands)).toEqual(first);
+  });
+
+  test("updates a job only on the expected attempt", async () => {
+    const { driver } = await setup();
+    const kind = "update_attempt";
+    await driver.jobInsert({ args: {}, kind });
+    const job = (
+      await driver.jobClaim({
+        attemptedBy: "worker",
+        kinds: [kind],
+        queues: [{ limit: 1, name: "default" }],
+      })
+    ).jobs[0]!;
+    const update = (attempt: number, attemptedAt: Temporal.Instant) =>
+      driver.jobUpdate(job.id, {
+        expectedAttempt: { attempt, attemptedAt },
+        metadata: { updated: true },
+      });
+    const attemptedAt = job.attemptedAt!;
+
+    expect(
+      await update(job.attempt, attemptedAt.subtract({ milliseconds: 1 }))
+    ).toBeNull();
+    expect(await update(job.attempt + 1, attemptedAt)).toBeNull();
+    expect((await driver.jobGet(job.id))?.metadata).not.toHaveProperty(
+      "updated"
+    );
+    expect((await update(job.attempt, attemptedAt))?.metadata.updated).toBe(
+      true
+    );
+  });
+
   test("replaces top-level metadata keys on merge, like Postgres", async () => {
     const { driver } = await setup();
     const many = Object.fromEntries(
@@ -1399,9 +1597,7 @@ describe("SqliteDriver", () => {
       completion(completed.id),
       completion(stale.id),
     ]);
-    expect(applied!.status).toBe("applied");
     expect(applied!.job!.metadata).toEqual(mergedFor(completed));
-    expect(late!.status).toBe("stale");
     expect(late!.job!.metadata).toEqual(mergedFor(stale));
     expect(
       (await driver.jobUpdate(updated.id, { metadata: updates }))!.metadata

@@ -32,6 +32,15 @@ const STRICT = {
   [SQLITE_DRIVER_TEST_HOOKS]: { strictLockWindow: true },
 } as SqliteDriverOptions;
 
+/** Update rows that a hook or subscriber got to what's stored now. */
+async function refreshRows(
+  client: { jobs: { get: (id: bigint) => Promise<JobRow | null> } },
+  rows: readonly JobRow[]
+): Promise<void> {
+  expect(rows).not.toEqual([]);
+  for (const row of rows) Object.assign(row, await client.jobs.get(row.id));
+}
+
 describe("SqliteDriver runtime", () => {
   test("runs the testing guide's whole-runtime example", async () => {
     // Mirrors "The whole runtime" in docs/testing.md, which the snippet check
@@ -630,6 +639,120 @@ describe("SqliteDriver runtime", () => {
       await run.stop();
     }
   });
+
+  test.each([false, true])(
+    "reports an attempt that finished after a later one only as a race (refreshed row: %s)",
+    async (refresh) => {
+      const rows: JobRow[] = [];
+      const { database, driver } = await setup();
+      const job = defineJob({ kind: "sqlite_superseded" });
+      const events: string[] = [];
+      const client = new Client(driver, {
+        completionBatchSize: 1,
+        hooks: {
+          beforeWork: ({ job: row }) => void rows.push(row),
+          onEvent: (event) => {
+            events.push(event.kind);
+            if (event.kind === "job_started") rows.push(event.job);
+          },
+        },
+        leaderElectionDisabled: true,
+        queues: {
+          default: {
+            fetchCooldown: { milliseconds: 1 },
+            maxWorkers: 1,
+            pollInterval: { milliseconds: 5 },
+          },
+        },
+        workers: new Workers().add(job, async ({ job: { id } }) => {
+          // A later attempt by this client that reused the number and finished.
+          database
+            .prepare(
+              "UPDATE river_job SET attempted_at = strftime('%Y-%m-%d %H:%M:%f', " +
+                "attempted_at, '+1 second'), finalized_at = " +
+                "strftime('%Y-%m-%d %H:%M:%f', 'now'), state = 'completed' " +
+                "WHERE id = ?"
+            )
+            .run(id);
+          if (refresh) await refreshRows(client, rows);
+          return complete({ output: "earlier" });
+        }),
+      });
+      const inserted = await client.insert(job, {});
+      const run = await client.start();
+      try {
+        await waitUntil(() => events.length >= 2);
+        expect(events).toEqual(["job_started", "job_race"]);
+        expect(
+          (await client.jobs.get(inserted.job.id))?.metadata
+        ).not.toHaveProperty("output");
+      } finally {
+        await run.stop();
+      }
+    }
+  );
+
+  test.each([false, true])(
+    "rejects a resumable checkpoint from an earlier attempt (refreshed row: %s)",
+    async (refresh) => {
+      const rows: JobRow[] = [];
+      const { database, driver } = await setup();
+      const job = defineJob({ kind: "sqlite_superseded_checkpoint" });
+      let checkpointError: unknown;
+      const client = new Client(driver, {
+        completionBatchSize: 1,
+        hooks: { beforeWork: ({ job: row }) => void rows.push(row) },
+        leaderElectionDisabled: true,
+        queues: {
+          default: {
+            fetchCooldown: { milliseconds: 1 },
+            maxWorkers: 1,
+            pollInterval: { milliseconds: 5 },
+          },
+        },
+        workers: new Workers().add(job, async ({ job: { id }, resumable }) => {
+          await resumable.stepWithCursor("step", async () => {
+            // The current attempt can save its progress.
+            await transaction(database, (tx) =>
+              resumable.checkpoint({ cursor: "current", tx })
+            );
+            // A later attempt by this client that reused the number.
+            database
+              .prepare(
+                "UPDATE river_job SET attempted_at = " +
+                  "strftime('%Y-%m-%d %H:%M:%f', attempted_at, '+1 second') " +
+                  "WHERE id = ?"
+              )
+              .run(id);
+            if (refresh) await refreshRows(client, rows);
+            try {
+              await transaction(database, (tx) =>
+                resumable.checkpoint({ cursor: "earlier", tx })
+              );
+            } catch (error: unknown) {
+              checkpointError = error;
+              throw error;
+            }
+          });
+        }),
+      });
+      const inserted = await client.insert(job, {});
+      const run = await client.start();
+      try {
+        await waitUntil(() => checkpointError !== undefined);
+      } finally {
+        await run.stop();
+      }
+      expect(checkpointError).toMatchObject({
+        message: `job ${inserted.job.id} attempt 1 is no longer current`,
+        name: "LifecycleError",
+      });
+      const row = await client.jobs.get(inserted.job.id);
+      expect(row?.metadata["river:resumable_cursor"]).toEqual({
+        step: "current",
+      });
+    }
+  );
 
   test("fails jobs with invalid JSON columns without stalling the queue, like Go", async () => {
     const { database, driver } = await setup();

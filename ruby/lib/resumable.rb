@@ -72,6 +72,9 @@ module River
     # successfully, and let transaction and commit errors propagate out of it.
     # A successful block marks the step complete even if an enclosing transaction
     # later rolls back.
+    #
+    # Raises Error without changing the job if it's already on a later attempt,
+    # like if this one was rescued after running for too long.
     def resumable_checkpoint(cursor: RESUMABLE_CURSOR_UNSET)
       step_name = @resumable_state.step_name
       raise Error, "resumable step can only be persisted inside a resumable step" unless step_name
@@ -88,7 +91,12 @@ module River
         RESUMABLE_CURSOR_METADATA_KEY => cursors.empty? ? nil : cursors
       }
 
-      updated = client.driver.job_metadata_merge(row.id, updates) || raise(NotFoundError, "job not found: #{row.id}")
+      updated = client.driver.job_metadata_merge_for_attempt(__claimed_row, updates)
+      unless updated
+        raise NotFoundError, "job not found: #{__claimed_row.id}" unless client.driver.job_get_by_id(__claimed_row.id)
+
+        raise Error, "job attempt is no longer current"
+      end
       # The database owns checkpointed progress, including rollback of an
       # enclosing application transaction. Only progress made after this write
       # belongs in the attempt's deferred updates; replaying the checkpoint on
@@ -96,7 +104,12 @@ module River
       @resumable_state.cursors.replace(cursors)
       @resumable_state.cursors_dirty = false
       @resumable_state.completed_step = nil
-      @row = updated
+      # The job may have been rescued already, but this attempt can keep saving
+      # progress until the job is claimed again. Its row stays running, like the
+      # row that a worker passes to each checkpoint in Go.
+      @row = updated.dup
+      @row.state = JOB_STATE_RUNNING
+      updated
     end
 
     # Records JSON-compatible cursor data for the current step. It is persisted

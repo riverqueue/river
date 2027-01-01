@@ -654,13 +654,7 @@ type JobSetStateIfRunningParams struct {
 // a later attempt that was claimed at the same time, as precisely as the database
 // stores it, and was then given back.
 func (p *JobSetStateIfRunningParams) ForAttemptOf(job *rivertype.JobRow) *JobSetStateIfRunningParams {
-	p.ExpectedAttempt, p.ExpectedAttemptedAt = nil, nil
-	if job.Attempt > 0 {
-		p.ExpectedAttempt = new(job.Attempt)
-	}
-	if job.AttemptedAt != nil {
-		p.ExpectedAttemptedAt = new(*job.AttemptedAt)
-	}
+	p.ExpectedAttempt, p.ExpectedAttemptedAt = expectedAttemptOf(job)
 	return p
 }
 
@@ -850,11 +844,45 @@ type JobSetStateIfRunningManyParams struct {
 	State           []rivertype.JobState
 }
 
+// JobUpdateParams are parameters to update a job's metadata.
 type JobUpdateParams struct {
-	ID              int64
+	ID int64
+
+	// ExpectedAttempt and ExpectedAttemptedAt identify the attempt that the
+	// job must still be on to be updated, regardless of its state. Set them with
+	// ForAttemptOf. Nil skips the comparison.
+	ExpectedAttempt     *int
+	ExpectedAttemptedAt *time.Time
+
 	MetadataDoMerge bool
 	Metadata        []byte
 	Schema          string
+}
+
+// ForAttemptOf makes the params apply only while the job is still on the
+// attempt given by the job row, which should be as it was when the attempt was
+// claimed. Otherwise, the job isn't updated and JobUpdate returns
+// rivertype.ErrNotFound. See JobSetStateIfRunningParams.ForAttemptOf for what's
+// compared.
+func (p *JobUpdateParams) ForAttemptOf(job *rivertype.JobRow) *JobUpdateParams {
+	p.ExpectedAttempt, p.ExpectedAttemptedAt = expectedAttemptOf(job)
+	return p
+}
+
+// expectedAttemptOf returns the properties that identify the attempt a job row
+// is on, leaving out those that aren't set.
+func expectedAttemptOf(job *rivertype.JobRow) (*int, *time.Time) {
+	var (
+		attempt     *int
+		attemptedAt *time.Time
+	)
+	if job.Attempt > 0 {
+		attempt = new(job.Attempt)
+	}
+	if job.AttemptedAt != nil {
+		attemptedAt = new(*job.AttemptedAt)
+	}
+	return attempt, attemptedAt
 }
 
 type JobUpdateFullParams struct {

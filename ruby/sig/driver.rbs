@@ -21,6 +21,7 @@ module River
     def job_insert: (Driver::JobInsertParams) -> [JobRow, bool]
     def job_insert_many: (Array[Driver::JobInsertParams]) -> Array[[JobRow, bool]]
     def job_metadata_merge: (Integer, Hash[untyped, untyped], ?JobRow?) -> JobRow?
+    def job_metadata_merge_for_attempt: (JobRow, Hash[untyped, untyped]) -> JobRow?
     def job_rescue_stuck: (**untyped) -> Integer
     def job_retry: (Integer, ?now: Time?) -> JobRow?
     def job_schedule: (?now: Time?, ?max: Integer) -> Integer
@@ -145,6 +146,7 @@ module River
       private def runtime_claim_jobs: (untyped, untyped, untyped, untyped) -> untyped
       def job_list: (?untyped) -> untyped
       def job_metadata_merge: (untyped, untyped, ?untyped) -> untyped
+      def job_metadata_merge_for_attempt: (untyped, untyped) -> untyped
       def job_rescue_stuck: (horizon: untyped, retry_policy: untyped, ?now: untyped, ?max: untyped, ?logger: untyped, ?rescue_if: untyped) -> untyped
       def job_retry: (untyped, ?now: untyped) -> untyped
       def job_schedule: (?now: untyped, ?max: untyped) -> untyped
@@ -184,6 +186,7 @@ module River
       def runtime_json: (untyped) -> untyped
       def runtime_legacy_subtransactions?: () -> bool
       def runtime_merge_metadata: (untyped) -> untyped
+      def runtime_merge_metadata_where: (String, untyped) -> untyped
       def runtime_metadata_equals: (untyped, untyped) -> untyped
       def runtime_decode_job: (untyped) -> untyped
       def runtime_nullable_time: (untyped) -> untyped

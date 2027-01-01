@@ -800,11 +800,25 @@ func (e *Executor) JobUpdate(ctx context.Context, params *riverdriver.JobUpdateP
 		metadata = []byte("{}")
 	}
 
-	job, err := dbsqlc.New().JobUpdate(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.JobUpdateParams{
+	updateParams := &dbsqlc.JobUpdateParams{
 		ID:              params.ID,
 		MetadataDoMerge: params.MetadataDoMerge,
 		Metadata:        string(metadata),
-	})
+	}
+	if params.ExpectedAttempt != nil {
+		expectedAttempt, err := intToInt32(*params.ExpectedAttempt)
+		if err != nil {
+			return nil, err
+		}
+		updateParams.ExpectedAttemptDoCheck = true
+		updateParams.ExpectedAttempt = expectedAttempt
+	}
+	if params.ExpectedAttemptedAt != nil {
+		updateParams.ExpectedAttemptedAtDoCheck = true
+		updateParams.ExpectedAttemptedAt = *params.ExpectedAttemptedAt
+	}
+
+	job, err := dbsqlc.New().JobUpdate(schemaTemplateParam(ctx, params.Schema), e.dbtx, updateParams)
 	if err != nil {
 		return nil, interpretError(err)
 	}

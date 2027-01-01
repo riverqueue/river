@@ -222,9 +222,10 @@ impl Backend for SqliteBackend<'_> {
     async fn job_update(
         &mut self,
         id: i64,
+        expected_attempt: AttemptIdentity,
         metadata: &Map<String, Value>,
     ) -> Result<Option<JobRow>, Error> {
-        sqlite::update(self.connection, id, metadata)
+        sqlite::update(self.connection, id, expected_attempt, metadata)
             .await
             .map_err(database_error)
     }

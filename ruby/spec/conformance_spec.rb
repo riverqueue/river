@@ -280,12 +280,12 @@ RSpec.describe "Go-generated conformance fixtures" do
                   if name == "checkpoint_write_failure"
                     # Exercise the write failure boundary without disrupting
                     # the result update on the same database connection.
-                    original = driver.method(:job_metadata_merge)
+                    original = driver.method(:job_metadata_merge_for_attempt)
                     begin
-                      driver.define_singleton_method(:job_metadata_merge) { |*_args| raise "write failed" }
+                      driver.define_singleton_method(:job_metadata_merge_for_attempt) { |*_args| raise "write failed" }
                       job.resumable_checkpoint(cursor: 1)
                     ensure
-                      driver.define_singleton_method(:job_metadata_merge, original)
+                      driver.define_singleton_method(:job_metadata_merge_for_attempt, original)
                     end
                   else
                     job.resumable_checkpoint(cursor: 1)

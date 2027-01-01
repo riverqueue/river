@@ -11,7 +11,7 @@ import {
   type JsonValue,
 } from "../json.js";
 import { snooze } from "../worker.js";
-import { completionCommand } from "./completion-command.js";
+import { completionCommand, isSuperseded } from "./completion-command.js";
 
 interface SnoozeCounterCase {
   readonly expected_snoozes: JsonValue;
@@ -86,6 +86,28 @@ describe("completionCommand", () => {
     expect(command.kind).toBe("snooze");
     expect(command.scheduledAt).not.toBeNull();
     expect(BigInt(numberText(command.metadata?.snoozes))).toBeGreaterThan(0n);
+  });
+});
+
+describe("isSuperseded", () => {
+  const command = snoozeCommand({});
+  const row = { ...job({}), attempt: command.attempt };
+
+  it("accepts the attempt's own row, before and after its refund", () => {
+    expect(isSuperseded(command, row)).toBe(false);
+    expect(isSuperseded(command, { ...row, attempt: 0 })).toBe(false);
+    expect(isSuperseded({ ...command, attemptedAt: null }, row)).toBe(false);
+  });
+
+  it("rejects a row on another attempt", () => {
+    const attemptedAt = row.attemptedAt!.add({ microseconds: 1 });
+    expect(isSuperseded(command, { ...row, attemptedAt })).toBe(true);
+    expect(isSuperseded(command, { ...row, attemptedAt: null })).toBe(true);
+    expect(isSuperseded(command, { ...row, attempt: 2 })).toBe(true);
+    // Only a snooze or interruption gives its attempt back.
+    expect(
+      isSuperseded({ ...command, kind: "retry" }, { ...row, attempt: 0 })
+    ).toBe(true);
   });
 });
 

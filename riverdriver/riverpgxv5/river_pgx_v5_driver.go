@@ -750,11 +750,25 @@ func (e *Executor) JobUpdate(ctx context.Context, params *riverdriver.JobUpdateP
 		metadata = []byte("{}")
 	}
 
-	job, err := dbsqlc.New().JobUpdate(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.JobUpdateParams{
+	updateParams := &dbsqlc.JobUpdateParams{
 		ID:              params.ID,
 		MetadataDoMerge: params.MetadataDoMerge,
 		Metadata:        metadata,
-	})
+	}
+	if params.ExpectedAttempt != nil {
+		// Checked so that it can't wrap around to match another attempt.
+		if *params.ExpectedAttempt < 0 || *params.ExpectedAttempt > math.MaxInt32 {
+			return nil, fmt.Errorf("expected attempt out of range for int32: %d", *params.ExpectedAttempt)
+		}
+		updateParams.ExpectedAttemptDoCheck = true
+		updateParams.ExpectedAttempt = int32(*params.ExpectedAttempt)
+	}
+	if params.ExpectedAttemptedAt != nil {
+		updateParams.ExpectedAttemptedAtDoCheck = true
+		updateParams.ExpectedAttemptedAt = *params.ExpectedAttemptedAt
+	}
+
+	job, err := dbsqlc.New().JobUpdate(schemaTemplateParam(ctx, params.Schema), e.dbtx, updateParams)
 	if err != nil {
 		return nil, interpretError(err)
 	}

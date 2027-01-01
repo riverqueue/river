@@ -304,7 +304,8 @@ export class PeerAttempts {
       }
       try {
         peer.row = this.#transformJobArgs(peer.claimed);
-        rows.push(peer.row);
+        // A copy, because the original identifies the attempt when completed.
+        rows.push({ ...peer.row });
       } catch (error: unknown) {
         failures.push({ peer, result: { error, status: "failed" } });
       }
@@ -498,7 +499,7 @@ export class PeerAttempts {
     const peerContext: WorkAttemptContext = {
       client: coordinator.client,
       execution: coordinator.execution,
-      job,
+      job: { ...job }, // the original identifies the attempt when completed
       logger: coordinator.logger,
       recordOutput: (output) => {
         outputState.output = normalizeOutput(output);
