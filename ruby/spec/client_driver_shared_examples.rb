@@ -121,6 +121,56 @@ RSpec.shared_examples "Postgres state update races" do
     end
   end
 
+  # Each change commits while the operation waits for it, and decides its result.
+  changes = {
+    claim: ->(driver, row) { driver.job_claim(id: row.id, attempted_by: "test") },
+    finish: ->(driver, row) { driver.job_complete(id: row.id, finalized_at: Time.now.utc) },
+    retry: ->(driver, row) { driver.job_retry(row.id) }
+  }
+  [
+    [:job_cancel, :retry, {state: "cancelled"}],
+    [:job_delete, :claim, {state: "running"}],
+    [:job_delete, :finish, {state: "completed"}],
+    [:job_retry, :finish, {state: "available"}]
+  ].each do |operation, change, expected|
+    it "decides #{operation} from the committed row when it waits behind #{change}" do
+      client = River::Client.new(@driver)
+      row = client.insert(River::JobArgsHash.new(:race, {})).job
+      @driver.job_claim(id: row.id, attempted_by: "test") if %i[finish retry].include?(change)
+      @driver.job_complete(id: row.id, finalized_at: Time.now.utc) if change == :retry
+      locked, release, started = Queue.new, Queue.new, Queue.new
+      changer = Thread.new do
+        @driver.transaction do
+          changes.fetch(change).call(@driver, row)
+          locked << true
+          release.pop
+        end
+      end
+      Timeout.timeout(5) { locked.pop }
+      waiter = Thread.new do
+        @driver.transaction do
+          @driver.send(:runtime_execute, "SET LOCAL statement_timeout = '5s'")
+          started << @driver.send(:runtime_query_rows, "SELECT pg_backend_pid() AS pid").first.values.first
+          @driver.public_send(operation, row.id)
+        end
+      end
+      pid = Timeout.timeout(5) { started.pop }
+      Timeout.timeout(5) do
+        sleep(0.005) until @driver.send(:runtime_query_rows, "SELECT cardinality(pg_blocking_pids(#{Integer(pid)})) AS count").first.values.first.positive?
+      end
+      release << true
+
+      result = Timeout.timeout(5) { waiter.value }
+      expect(result).to have_attributes(expected)
+      deleted = operation == :job_delete && change == :finish
+      expect(@driver.job_get_by_id(row.id)).to deleted ? be_nil : have_attributes(expected)
+    ensure
+      release << true if release
+      changer&.join
+      waiter&.join
+    end
+  end
+
   [:job_cancel, :job_retry].each do |operation|
     it "returns the committed row when #{operation} waits behind the same operation" do
       client = River::Client.new(@driver)

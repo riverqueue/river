@@ -234,7 +234,11 @@ module River
       def runtime_job_attempt_predicate: (untyped) -> String
       def runtime_job_columns: () -> String
       def runtime_job_list_without_params: () -> untyped
-      def runtime_job_list: (JobListParams, ?for_delete: bool) -> Array[JobRow]
+      def runtime_job_list: (JobListParams) -> Array[JobRow]
+      def runtime_job_list_clauses: (JobListParams, ?for_delete: bool) -> [String, String]
+      def runtime_retry_assignments: (untyped) -> String
+      def runtime_retry_postgres: (Integer, untyped, String) -> untyped
+      def runtime_retry_sqlite: (Integer, untyped, String) -> untyped
       def runtime_job_rows: (String) -> untyped
       def runtime_job_state_column: () -> String
       def runtime_json: (untyped) -> untyped
