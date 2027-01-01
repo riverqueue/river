@@ -116,6 +116,7 @@ mod failure;
 pub(crate) mod postgres_capabilities;
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
+mod unique_nonce;
 
 use crate::__private::DatabaseConnection;
 pub(crate) use erased::{
@@ -123,6 +124,7 @@ pub(crate) use erased::{
 };
 pub(crate) use failure::FailureKind;
 pub(crate) use private::DatabaseExecutorSealed as DatabaseExecutor;
+pub(crate) use unique_nonce::UniqueNonce;
 
 /// The database a [`Client`](crate::Client) was built with, from
 /// [`Client::database`](crate::Client::database).

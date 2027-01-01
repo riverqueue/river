@@ -7,9 +7,12 @@ use sqlx::{AssertSqlSafe, FromRow, PgConnection, Postgres, types::Json};
 use super::{AttemptIdentity, Backend};
 use crate::__private::DatabaseConnection;
 use crate::client::{JobRecord, go_time_json, job_projection};
-use crate::database::postgres_capabilities::CapabilitiesCache;
+use crate::database::UniqueNonce;
+use crate::database::postgres_capabilities::{CapabilitiesCache, UniqueInsertMode};
 use crate::query::{JobListSqlPart, JobListTimeField};
-use crate::{Error, JobListParams, JobRow, JobState, Queue, SchemaName};
+use crate::{
+    Error, InsertContext, InsertedJob, JobListParams, JobRow, JobState, Queue, SchemaName,
+};
 
 /// Postgres storage bound to one connection.
 pub(super) struct PostgresBackend<'c> {
@@ -202,6 +205,58 @@ impl Backend for PostgresBackend<'_> {
             .await?
             .map(JobRecord::into_job_row)
             .transpose()
+    }
+
+    async fn job_insert_many(
+        &mut self,
+        mut jobs: Vec<InsertContext>,
+    ) -> Result<Vec<InsertedJob>, Error> {
+        let mode = CapabilitiesCache::load_or_detect(self.capabilities, &mut *self.connection)
+            .await?
+            .unique_insert_mode;
+        let nonce = (mode == UniqueInsertMode::MetadataNonce)
+            .then(|| UniqueNonce::mark(&mut jobs))
+            .transpose()?;
+        let metadata = jobs
+            .iter()
+            .map(|job| serde_json::to_string(&job.opts.metadata))
+            .collect::<Result<Vec<_>, _>>()?;
+        let records =
+            sqlx::query_as::<_, JobRecord>(AssertSqlSafe(insert_many_sql(self.schema, mode)))
+                .bind(column(&jobs, |job| job.encoded_args.get()))
+                .bind(column(&jobs, |job| {
+                    job.created_at.map(jiff_sqlx::Timestamp::from)
+                }))
+                .bind(column(&jobs, |job| job.kind.as_str()))
+                // Like River Go's Postgres drivers, a value wider than the
+                // `smallint` column is clamped rather than failing.
+                .bind(column(&jobs, |job| {
+                    i16::try_from(job.opts.max_attempts).unwrap_or(i16::MAX)
+                }))
+                .bind(metadata)
+                .bind(column(&jobs, |job| job.opts.priority))
+                .bind(column(&jobs, |job| job.opts.queue.as_str()))
+                .bind(column(&jobs, |job| {
+                    job.opts.scheduled_at.map(jiff_sqlx::Timestamp::from)
+                }))
+                .bind(column(&jobs, |job| job.state.as_str()))
+                .bind(column(&jobs, |job| job.opts.tags.join(",")))
+                .bind(column(&jobs, |job| job.unique_key.as_deref()))
+                .bind(column(&jobs, |job| job.unique_states.map(i32::from)))
+                .fetch_all(&mut *self.connection)
+                .await?;
+        records
+            .into_iter()
+            .map(|record| {
+                let existed = record.unique_skipped_as_duplicate;
+                let row = record.into_job_row()?;
+                let existed = match &nonce {
+                    Some(nonce) => nonce.is_missing(&row),
+                    None => existed,
+                };
+                Ok(InsertedJob::new(row, existed))
+            })
+            .collect()
     }
 
     async fn job_list(&mut self, params: &JobListParams) -> Result<Vec<JobRow>, Error> {
@@ -428,6 +483,83 @@ impl QueueRecord {
             updated_at: self.updated_at.to_jiff(),
         })
     }
+}
+
+/// Returns one value of each job, for a parameter of [`insert_many_sql`].
+fn column<'jobs, T>(
+    jobs: &'jobs [InsertContext],
+    value: impl Fn(&'jobs InsertContext) -> T,
+) -> Vec<T> {
+    jobs.iter().map(value).collect()
+}
+
+/// Returns the statement that inserts a batch of jobs.
+///
+/// This is River Go's `JobInsertFastMany`, except that it has no `id`,
+/// which River never sets, and that unset values are null.
+///
+/// The no-op update is intentional. `DO NOTHING` followed by a select
+/// can't see a conflicting row that committed after the statement's
+/// snapshot was taken. It keeps the existing kind, which may differ
+/// under `exclude_kind`.
+fn insert_many_sql(schema: &SchemaName, mode: UniqueInsertMode) -> String {
+    format!(
+        r"
+        WITH raw_job_data AS (
+            SELECT
+                unnest($1::text[])::jsonb AS args,
+                unnest($2::timestamptz[]) AS created_at,
+                unnest($3::text[]) AS kind,
+                unnest($4::smallint[]) AS max_attempts,
+                unnest($5::text[])::jsonb AS metadata,
+                unnest($6::smallint[]) AS priority,
+                unnest($7::text[]) AS queue,
+                unnest($8::timestamptz[]) AS scheduled_at,
+                unnest($9::text[]) AS state,
+                unnest($10::text[]) AS tags,
+                unnest($11::bytea[]) AS unique_key,
+                unnest($12::integer[]) AS unique_states
+        )
+        INSERT INTO {table} (
+            args,
+            created_at,
+            kind,
+            max_attempts,
+            metadata,
+            priority,
+            queue,
+            scheduled_at,
+            state,
+            tags,
+            unique_key,
+            unique_states
+        ) SELECT
+            args,
+            coalesce(created_at, now()) AS created_at,
+            kind,
+            max_attempts,
+            metadata,
+            priority,
+            queue,
+            coalesce(scheduled_at, now()) AS scheduled_at,
+            state::{state_type},
+            string_to_array(tags, ',')::varchar(255)[],
+            unique_key,
+            unique_states::bit(8)
+        FROM raw_job_data
+        ON CONFLICT (unique_key)
+            WHERE unique_key IS NOT NULL
+                AND unique_states IS NOT NULL
+                AND {state_function}(unique_states, state)
+            DO UPDATE SET kind = river_job.kind
+        RETURNING {columns}, {existed} AS unique_skipped_as_duplicate
+        ",
+        table = schema.qualify("river_job"),
+        state_type = schema.qualify("river_job_state"),
+        state_function = schema.qualify("river_job_state_in_bitmask"),
+        columns = job_projection("river_job"),
+        existed = mode.sql(),
+    )
 }
 
 /// SQL fragments shared by job listing and bulk deletion. Both bind the same
