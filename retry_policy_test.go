@@ -9,7 +9,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 )
 
-// Just proves that DefaultRetryPolicy implements the RetryPolicy interface.
+// Just proves that DefaultClientRetryPolicy implements the ClientRetryPolicy interface.
 var _ ClientRetryPolicy = &DefaultClientRetryPolicy{}
 
 func TestDefaultClientRetryPolicy_NextRetry(t *testing.T) {
