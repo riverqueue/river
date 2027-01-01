@@ -281,7 +281,7 @@ results = client.insert_many([
 
 ### [Scheduled jobs](https://riverqueue.com/docs/scheduled-jobs)
 
-Set `scheduled_at` to keep a job from becoming available before a future UTC time. River's maintenance leader promotes it when due:
+Set `scheduled_at` to keep a job from running before a future UTC time. River's maintenance leader makes it available shortly before then, and workers start it once it's due:
 
 ```ruby
 client.insert args, scheduled_at: Time.now.utc + 3600
@@ -808,11 +808,12 @@ should own database-wide maintenance. Both options default to `false`.
 
 ### [Maintenance services and retention](https://riverqueue.com/docs/maintenance-services)
 
-The leader promotes scheduled jobs every five seconds. Every 30 seconds, it
-rescues stuck jobs and deletes finalized ones. Every hour, it deletes queues
-that no client has used for a day. Each service works in batches, on a thread of
-its own, so a slow one doesn't hold up the others. Retention is configured in
-seconds; use `nil` or `-1` to retain a state indefinitely.
+Every five seconds, the leader makes scheduled jobs available that are due before
+the next time; workers start them once they're due. Every 30 seconds, it rescues
+stuck jobs and deletes finalized ones. Every hour, it deletes queues that no
+client has used for a day. Each service works in batches, on a thread of its own,
+so a slow one doesn't hold up the others. Retention is configured in seconds; use
+`nil` or `-1` to retain a state indefinitely.
 
 ```ruby
 config = River::Config.new(
@@ -869,8 +870,10 @@ more connections than your workers use.
 Started clients receive job insertion, queue control, cancellation, and
 leadership notifications. Postgres uses one dedicated LISTEN connection per
 started client, separate from the application's connection pool. SQLite polls
-the notification outbox with an independent cursor for each client. Inserts,
-scheduled jobs becoming available, and manual retries wake workers promptly.
+the notification outbox with an independent cursor for each client. Inserts and
+manual retries wake workers promptly. Scheduled jobs only do so if they're due
+when the leader makes them available. Idle workers otherwise find them at their
+next poll, so a long `fetch_poll_interval` can delay them.
 
 The receiver starts before workers and stays active during graceful shutdown.
 Startup fails if the initial subscription fails; an established receiver retries
