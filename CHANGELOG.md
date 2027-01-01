@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed jobs starting late on Postgres when they were inserted from a host whose clock was ahead of the database's. Jobs inserted without a `ScheduledAt` now get the database's time as `created_at` and `scheduled_at`, like on SQLite. In a transaction, that's the time at which the transaction started. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Fixed finished jobs staying `running`, and later being worked again, because the database rejected another job's result. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 
   River saves results in batches, so one result that couldn't be saved held up every job that finished around the same time. For example, Postgres can't store a null character (`\u0000`) in an error message or in output recorded with `RecordOutput`. Now only that result is dropped, and an error is logged. Its job stays `running` until it's rescued. Likewise, if a locked row makes Postgres reach `statement_timeout` or `lock_timeout`, only that job's result has to wait.

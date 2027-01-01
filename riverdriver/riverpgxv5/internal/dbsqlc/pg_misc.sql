@@ -1,6 +1,9 @@
 -- name: PGAdvisoryXactLock :exec
 SELECT pg_advisory_xact_lock(@key);
 
+-- name: PGGetNow :one
+SELECT now()::timestamptz;
+
 -- name: PGGetProductAndVersion :one
 SELECT
     version()::text AS product,
