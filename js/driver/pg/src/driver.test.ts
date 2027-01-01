@@ -354,18 +354,16 @@ describe("PgDriver", () => {
     const config = pgClient.state.configs[0]!;
     expect(config.types).toBe(PG_EXACT_TYPES);
     expect(config.text).toContain('INSERT INTO "river_job"');
-    expect(config.text).toContain(
-      "inserted_jobs.conflicted AS unique_skipped_as_duplicate"
-    );
-    expect(config.text).toContain("FROM unnest(");
+    expect(config.text).toContain("(xmax != 0) AS unique_skipped_as_duplicate");
+    // A join of the inputs and the inserted rows takes quadratic time.
+    expect(config.text).not.toMatch(/\bjoin\b/i);
     // Insertion notifies nobody; the client notifies producers afterward.
     expect(config.text).not.toContain("pg_notify");
-    expect(config.values).toHaveLength(13);
-    expect(config.values![3]).toEqual(['{"source":"test"}']);
-    expect(config.values![6]).toEqual(["2026-08-30T13:00:00.654321Z"]);
-    expect(config.values![11]).toBe('"river_job_id_seq"');
+    expect(config.values).toHaveLength(12);
     // No creation time: the database's current time is used.
-    expect(config.values![12]).toEqual([null]);
+    expect(config.values![1]).toEqual([null]);
+    expect(config.values![4]).toEqual(['{"source":"test"}']);
+    expect(config.values![7]).toEqual(["2026-08-30T13:00:00.654321Z"]);
   });
 
   it("preserves batch input order and duplicate status", async () => {
@@ -395,9 +393,9 @@ describe("PgDriver", () => {
       "inserted",
     ]);
     const values = pgClient.state.configs[0]!.values!;
-    expect(values).toHaveLength(13);
-    expect(values[1]).toEqual(["first", "second", "third"]);
-    expect(values[12]).toEqual([null, "2026-08-01T00:00:00.123456Z", null]);
+    expect(values).toHaveLength(12);
+    expect(values[1]).toEqual([null, "2026-08-01T00:00:00.123456Z", null]);
+    expect(values[2]).toEqual(["first", "second", "third"]);
   });
 
   it("maps nullable database arrays to empty arrays", async () => {
@@ -435,7 +433,7 @@ describe("PgDriver", () => {
     expect(result.job.uniqueStates).toEqual(["available", "scheduled"]);
   });
 
-  it("uses a portable schema and parameterizes the sequence name", async () => {
+  it("uses a portable schema", async () => {
     const schema = "river_custom";
     driver = testPgDriver(asPool(pgClient), { schema });
     pgClient.state.rows = [fakePgRow()];
@@ -444,8 +442,6 @@ describe("PgDriver", () => {
 
     const config = pgClient.state.configs[0]!;
     expect(config.text).toContain('"river_custom"."river_job"');
-    expect(config.text).not.toContain("river_job_id_seq'::regclass");
-    expect(config.values![11]).toBe('"river_custom"."river_job_id_seq"');
   });
 
   it("rejects invalid schema identifiers before querying", () => {

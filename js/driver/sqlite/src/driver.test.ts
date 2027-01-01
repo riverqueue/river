@@ -241,6 +241,48 @@ describe("SqliteDriver", () => {
     ]);
   });
 
+  test("inserts a batch with one statement, like Go", async () => {
+    const { driver } = await setup();
+
+    const inserted = await driver.jobInsertMany(
+      Array.from({ length: 2_000 }, () => ({ args: {}, kind: "batch" }))
+    );
+
+    // The database's clock stands still during a statement.
+    expect(
+      new Set(inserted.map(({ job }) => job.createdAt.toString())).size
+    ).toBe(1);
+  });
+
+  test("returns a batch's jobs in order, with an existing one among them", async () => {
+    const { driver } = await setup();
+    const unique = (byte: number) => ({
+      uniqueKey: new Uint8Array(32).fill(byte),
+      uniqueStates: ["available" as const],
+    });
+    const existing = await driver.jobInsert({
+      args: "existing",
+      kind: "batch",
+      ...unique(1),
+    });
+
+    const inserted = await driver.jobInsertMany([
+      { args: 0, kind: "batch" },
+      { args: 1, kind: "batch", ...unique(1) },
+      { args: 2, kind: "batch", ...unique(2) },
+      // Not a duplicate, because it isn't in one of its unique states.
+      { args: 3, kind: "batch", state: "retryable", ...unique(1) },
+    ]);
+
+    expect(inserted.map(({ job, status }) => [job.args, status])).toEqual([
+      [0, "inserted"],
+      ["existing", "duplicate"],
+      [2, "inserted"],
+      [3, "inserted"],
+    ]);
+    expect(inserted[1]!.job.id).toBe(existing.job.id);
+  });
+
   test("writes insert notifications only for the queues it's given", async () => {
     const { database, driver } = await setup();
     const insertPayloads = () =>

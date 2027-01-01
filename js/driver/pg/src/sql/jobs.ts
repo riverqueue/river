@@ -690,77 +690,53 @@ export async function jobInsertMany(
     uniqueInsertMode === "metadata_nonce"
       ? params.map(() => randomBytes(8).toString("hex"))
       : null;
-  const jobTable = db.table("river_job");
-  const stateInBitmask = db.function("river_job_state_in_bitmask");
+  // Like Go's JobInsertFastMany. Each input returns one row, in the order of the
+  // input, because the client rejects a unique key that appears twice in a batch.
   const sql = {
     with: `
     WITH raw_job_data AS (
       SELECT
-        input_order, args, coalesce(created_at, now()) AS created_at, kind,
-        max_attempts, metadata, priority, queue,
-        coalesce(scheduled_at, now()) AS scheduled_at,
-        state_text AS state,
-        ARRAY(SELECT jsonb_array_elements_text(tags_json)) AS tags,
-        CASE WHEN unique_key_hex IS NULL THEN NULL
-          ELSE decode(unique_key_hex, 'hex') END AS unique_key,
-        unique_states_text::bit(8) AS unique_states
-      FROM unnest(
-        $1::jsonb[], $2::text[], $3::smallint[], $4::jsonb[],
-        $5::smallint[], $6::text[], $7::timestamptz[], $8::text[],
-        $9::jsonb[], $10::text[], $11::text[], $13::timestamptz[]
-      ) WITH ORDINALITY AS input(
-        args, kind, max_attempts, metadata, priority, queue,
-        scheduled_at, state_text, tags_json, unique_key_hex,
-        unique_states_text, created_at, input_order
-      )
-    ),
-    normalized_job_data AS (
-      SELECT
-        *,
-        unique_key IS NOT NULL
-          AND unique_states IS NOT NULL
-          AND ${stateInBitmask}(unique_states, state::${db.type("river_job_state")})
-          AS is_unique
-      FROM raw_job_data
-    ),
-    prepared_job_data AS (
-      SELECT
-        *,
-        nextval($12::regclass) AS proposed_id
-      FROM normalized_job_data
-    ),
-    inserted_jobs AS (
-      INSERT INTO ${jobTable} (
-        id, args, created_at, kind, max_attempts, metadata, priority,
-        queue, scheduled_at, state, tags, unique_key, unique_states
-      )
-      SELECT
-        proposed_id, args, created_at, kind, max_attempts, metadata,
-        priority, queue, scheduled_at, state::${db.type("river_job_state")},
-        tags, unique_key, unique_states
-      FROM prepared_job_data
-      ORDER BY input_order
-      ON CONFLICT (unique_key)
-        WHERE unique_key IS NOT NULL
-          AND unique_states IS NOT NULL
-          AND ${stateInBitmask}(unique_states, state)
-      DO UPDATE SET kind = river_job.kind
-      RETURNING *, ${uniqueInsertConflictSql(uniqueInsertMode)} AS conflicted
+        unnest($1::text[])::jsonb AS args,
+        unnest($2::timestamptz[]) AS created_at,
+        unnest($3::text[]) AS kind,
+        unnest($4::smallint[]) AS max_attempts,
+        unnest($5::text[])::jsonb AS metadata,
+        unnest($6::smallint[]) AS priority,
+        unnest($7::text[]) AS queue,
+        unnest($8::timestamptz[]) AS scheduled_at,
+        unnest($9::text[]) AS state,
+        unnest($10::text[]) AS tags,
+        unnest($11::text[]) AS unique_key,
+        unnest($12::text[]) AS unique_states
     )
     `,
     text: `
+    INSERT INTO ${db.table("river_job")} (
+      args, created_at, kind, max_attempts, metadata, priority, queue,
+      scheduled_at, state, tags, unique_key, unique_states
+    )
     SELECT
-      inserted_jobs.*,
-      inserted_jobs.conflicted AS unique_skipped_as_duplicate
-    FROM prepared_job_data
-    JOIN inserted_jobs ON CASE
-      WHEN prepared_job_data.is_unique THEN
-        inserted_jobs.unique_key = prepared_job_data.unique_key
-        AND inserted_jobs.unique_states IS NOT NULL
-        AND ${stateInBitmask}(inserted_jobs.unique_states, inserted_jobs.state)
-      ELSE inserted_jobs.id = prepared_job_data.proposed_id
-    END
-    ORDER BY prepared_job_data.input_order
+      args,
+      coalesce(created_at, now()) AS created_at,
+      kind,
+      max_attempts,
+      metadata,
+      priority,
+      queue,
+      coalesce(scheduled_at, now()) AS scheduled_at,
+      state::${db.type("river_job_state")},
+      string_to_array(tags, ',')::varchar(255)[],
+      decode(unique_key, 'hex'),
+      unique_states::bit(8)
+    FROM raw_job_data
+    ON CONFLICT (unique_key)
+      WHERE unique_key IS NOT NULL
+        AND unique_states IS NOT NULL
+        AND ${db.function("river_job_state_in_bitmask")}(unique_states, state)
+      DO UPDATE SET kind = river_job.kind
+    RETURNING
+      *,
+      ${uniqueInsertConflictSql(uniqueInsertMode)} AS unique_skipped_as_duplicate
     `,
   };
 
@@ -769,6 +745,7 @@ export async function jobInsertMany(
     sql,
     [
       params.map(({ encodedArgs }) => encodedArgs),
+      params.map(({ createdAt }) => instantParameter(createdAt)),
       params.map(({ kind }) => kind),
       params.map(({ maxAttempts }) => clampSmallint(maxAttempts)),
       params.map(({ metadata }, index) =>
@@ -782,15 +759,13 @@ export async function jobInsertMany(
       params.map(({ queue }) => queue),
       params.map(({ scheduledAt }) => instantParameter(scheduledAt)),
       params.map(({ state }) => state),
-      params.map(({ tags }) => JSON.stringify(tags)),
+      params.map(({ tags }) => tags.join(",")),
       params.map(({ uniqueKey }) =>
         uniqueKey === null ? null : Buffer.from(uniqueKey).toString("hex")
       ),
       params.map(({ uniqueStates }) =>
         uniqueStates === null ? null : uniqueBitmaskFromStates(uniqueStates)
       ),
-      db.qualifiedJobSequence,
-      params.map(({ createdAt }) => instantParameter(createdAt)),
     ],
     options
   );
