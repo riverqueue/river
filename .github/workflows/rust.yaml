@@ -180,7 +180,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres-version: [14, 15, 16, 17, 18]
+        postgres-version: [15, 16, 17, 18]
     env:
       RIVER_RUST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/river_rust_test?sslmode=disable
 

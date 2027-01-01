@@ -101,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres-version: [14, 15, 16, 17, 18]
+        postgres-version: [15, 16, 17, 18]
     env:
       RIVER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/river_test?sslmode=disable
 

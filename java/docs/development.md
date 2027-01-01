@@ -290,7 +290,7 @@ discovery. The Make targets invoke the Go tools by file from the root workspace;
 the module is not part of `go.work` and must not be tagged as a Go module.
 
 The Java CI workflow follows the Rust and JavaScript layout: a quality/package
-job, a JDK 21/25 matrix running unit and SQLite tests, and a Postgres 14–18
+job, a JDK 21/25 matrix running unit and SQLite tests, and a Postgres 15–18
 matrix running client, worker, and migration tests on JDK 25. All jobs use the
 shared Java setup action and Maven dependency caching. The whole workflow is
 filtered to changes in Java, its build configuration, fixtures, and canonical

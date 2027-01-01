@@ -73,8 +73,6 @@ jobs:
             postgres: 16
           - ruby: "4.0"
             postgres: 15
-          - ruby: "4.0"
-            postgres: 14
 
           # Older Ruby versions against the latest Postgres only.
           - ruby: "3.4"

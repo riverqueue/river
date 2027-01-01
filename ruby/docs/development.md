@@ -47,7 +47,7 @@ Package suites run in separate processes, four at a time by default. Set
 `TEST_JOBS=1` for serial execution, or choose another concurrency with
 `make test TEST_JOBS=2`. Each package retains its own coverage checks.
 
-CI runs Ruby 4.0 against Postgres 14–18, and Ruby 3.2–3.4 against Postgres 18.
+CI runs Ruby 4.0 against Postgres 15–18, and Ruby 3.2–3.4 against Postgres 18.
 SQLite and conformance checks run separately on Ruby 4.0. One Rails job tests
 Rails 7.2, 8.0, and 8.1 on Ruby 4.0, reusing its Postgres service and gems.
 

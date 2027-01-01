@@ -143,7 +143,7 @@ metadata: Go counts `true` as one before incrementing. Cron cases with no next
 occurrence explicitly assert that the schedule is exhausted.
 
 The CI layout separates quality/package checks, a JDK 21/25 SQLite matrix, and a
-Postgres 14–18 matrix on JDK 25. Client and worker tests share assertions across
+Postgres 15–18 matrix on JDK 25. Client and worker tests share assertions across
 backends. Postgres tests create and remove a schema per case; the version
 matrix left no test schemas behind. The SQLite runs used an unreachable
 Postgres URL to verify that the explicit SQLite target remains independent.
