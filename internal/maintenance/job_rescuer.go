@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river/internal/jobexecutor"
+	"github.com/riverqueue/river/internal/retrypolicy"
 	"github.com/riverqueue/river/internal/workunit"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivershared/baseservice"
@@ -237,9 +238,24 @@ func (s *JobRescuer) runOnce(ctx context.Context) (*rescuerRunOnceResult, error)
 		}
 
 		for _, job := range stuckJobs {
+			// SQLite allows timestamps that aren't valid. The job's row can't be
+			// read, so leave it alone.
+			if job.AttemptedAt == nil || job.CreatedAt.IsZero() || job.ScheduledAt.IsZero() {
+				s.Logger.ErrorContext(ctx, s.Name+": Stuck job has an invalid timestamp; skipping",
+					slog.String("job_kind", job.Kind), slog.Int64("job_id", job.ID))
+				continue
+			}
+
+			// Metadata may be any JSON value, and it may have been changed by
+			// something other than River.
 			var metadata metadataWithCancelAttemptedAt
 			if err := json.Unmarshal(job.Metadata, &metadata); err != nil {
-				return nil, fmt.Errorf("error unmarshaling job metadata: %w", err)
+				s.Logger.WarnContext(ctx, s.Name+": Error unmarshaling stuck job's metadata; treating it as not cancelled",
+					slog.String("error", err.Error()),
+					slog.String("job_kind", job.Kind),
+					slog.Int64("job_id", job.ID),
+				)
+				metadata = metadataWithCancelAttemptedAt{} // may be partly decoded
 			}
 
 			errorData, err := json.Marshal(rivertype.AttemptError{
@@ -336,6 +352,10 @@ const (
 // makeRetryDecision decides whether or not a rescued job should be retried, and if so,
 // when.
 func (s *JobRescuer) makeRetryDecision(ctx context.Context, job *rivertype.JobRow, now time.Time) (jobRetryDecision, time.Time) {
+	nextRetry := func(workUnit workunit.WorkUnit) time.Time {
+		return jobexecutor.NextRetry(ctx, &s.BaseService, workUnit, s.Config.ClientRetryPolicy, retrypolicy.NewDefault(s.Time), job)
+	}
+
 	workUnitFactory := s.Config.WorkUnitFactoryFunc(job.Kind)
 	if workUnitFactory == nil {
 		s.Logger.ErrorContext(ctx, s.Name+": Attempted to rescue unhandled job kind, discarding",
@@ -352,24 +372,19 @@ func (s *JobRescuer) makeRetryDecision(ctx context.Context, job *rivertype.JobRo
 		)
 
 		if job.Attempt < max(job.MaxAttempts, 0) {
-			return jobRetryDecisionRetry, s.Config.ClientRetryPolicy.NextRetry(job)
+			return jobRetryDecisionRetry, nextRetry(nil)
 		}
 
 		return jobRetryDecisionDiscard, time.Time{}
 	}
 
-	timeout := cmp.Or(workUnit.Timeout(), s.Config.ClientJobTimeout)
+	timeout := cmp.Or(s.workerTimeout(ctx, job, workUnit), s.Config.ClientJobTimeout)
 	if timeout < 0 || timeout > 0 && now.Sub(*job.AttemptedAt) < timeout {
 		return jobRetryDecisionIgnore, time.Time{}
 	}
 
-	nextRetry := workUnit.NextRetry()
-	if nextRetry.IsZero() {
-		nextRetry = s.Config.ClientRetryPolicy.NextRetry(job)
-	}
-
 	if job.Attempt < max(job.MaxAttempts, 0) {
-		return jobRetryDecisionRetry, nextRetry
+		return jobRetryDecisionRetry, nextRetry(workUnit)
 	}
 
 	return jobRetryDecisionDiscard, time.Time{}
@@ -384,4 +399,22 @@ func (s *JobRescuer) rescueMany(ctx context.Context, params *riverdriver.JobResc
 	// PilotJobRescuer. Once Pilot embeds PilotJobRescuer, replace the assertion
 	// above and this fallback with a direct call to s.Config.Pilot.JobRescueMany.
 	return s.exec.JobRescueMany(ctx, params)
+}
+
+// workerTimeout returns a worker's timeout for a job, or zero for the client's
+// default if the worker doesn't have one or panics.
+//
+//nolint:nonamedreturns
+func (s *JobRescuer) workerTimeout(ctx context.Context, job *rivertype.JobRow, workUnit workunit.WorkUnit) (timeout time.Duration) {
+	defer func() {
+		if panicVal := recover(); panicVal != nil {
+			s.Logger.ErrorContext(ctx, s.Name+": Worker's Timeout panicked; using the client's job timeout instead",
+				slog.String("job_kind", job.Kind),
+				slog.Int64("job_id", job.ID),
+				slog.String("panic_val", fmt.Sprintf("%v", panicVal)),
+			)
+		}
+	}()
+
+	return workUnit.Timeout()
 }

@@ -9,7 +9,6 @@ import (
 	"context"
 	"database/sql"
 	"strings"
-	"time"
 )
 
 const jobCancel = `-- name: JobCancel :one
@@ -379,18 +378,18 @@ type JobGetAvailableRow struct {
 	ID           int64
 	Column2      []byte
 	Attempt      int64
-	AttemptedAt  *time.Time
+	AttemptedAt  *Timestamp
 	Column5      []byte
-	CreatedAt    time.Time
+	CreatedAt    Timestamp
 	Column7      []byte
-	FinalizedAt  *time.Time
+	FinalizedAt  *Timestamp
 	Kind         string
 	MaxAttempts  int64
 	Column11     []byte
 	Priority     int64
 	Queue        string
 	State        string
-	ScheduledAt  time.Time
+	ScheduledAt  Timestamp
 	Column16     []byte
 	UniqueKey    []byte
 	UniqueStates *int64
@@ -699,18 +698,18 @@ type JobGetStuckRow struct {
 	ID           int64
 	Args         []byte
 	Attempt      int64
-	AttemptedAt  *time.Time
+	AttemptedAt  *Timestamp
 	AttemptedBy  []byte
-	CreatedAt    time.Time
+	CreatedAt    Timestamp
 	Errors       []byte
-	FinalizedAt  *time.Time
+	FinalizedAt  *Timestamp
 	Kind         string
 	MaxAttempts  int64
 	Metadata     []byte
 	Priority     int64
 	Queue        string
 	State        string
-	ScheduledAt  time.Time
+	ScheduledAt  Timestamp
 	Tags         []byte
 	UniqueKey    []byte
 	UniqueStates *int64
@@ -1413,6 +1412,8 @@ SET
     scheduled_at = cast(?3 AS text),
     metadata = CASE WHEN typeof(metadata) = 'text' AND NOT json_valid(metadata)
                     THEN metadata
+                    WHEN json_type(metadata) <> 'object'
+                    THEN metadata
                     ELSE jsonb_set(
                         metadata,
                         '$."river:rescue_count"',
@@ -1452,7 +1453,8 @@ type JobRescueParams struct {
 //
 // As in JobSetStateIfRunning, an errors value that's been changed out of band
 // is wrapped in an array so the rescue error is still appended, and metadata
-// that isn't valid JSON is left in place.
+// that isn't a JSON object is left in place. `jsonb_set` does the latter by itself
+// in SQLite, but can return null in Turso.
 //
 // Rescue a job.
 func (q *Queries) JobRescue(ctx context.Context, db DBTX, arg *JobRescueParams) error {
@@ -1642,18 +1644,18 @@ type JobScheduleSetAvailableRow struct {
 	ID           int64
 	Column2      []byte
 	Attempt      int64
-	AttemptedAt  *time.Time
+	AttemptedAt  *Timestamp
 	Column5      []byte
-	CreatedAt    time.Time
+	CreatedAt    Timestamp
 	Column7      []byte
-	FinalizedAt  *time.Time
+	FinalizedAt  *Timestamp
 	Kind         string
 	MaxAttempts  int64
 	Column11     []byte
 	Priority     int64
 	Queue        string
 	State        string
-	ScheduledAt  time.Time
+	ScheduledAt  Timestamp
 	Column16     []byte
 	UniqueKey    []byte
 	UniqueStates *int64
@@ -1754,18 +1756,18 @@ type JobScheduleSetDiscardedRow struct {
 	ID           int64
 	Column2      []byte
 	Attempt      int64
-	AttemptedAt  *time.Time
+	AttemptedAt  *Timestamp
 	Column5      []byte
-	CreatedAt    time.Time
+	CreatedAt    Timestamp
 	Column7      []byte
-	FinalizedAt  *time.Time
+	FinalizedAt  *Timestamp
 	Kind         string
 	MaxAttempts  int64
 	Column11     []byte
 	Priority     int64
 	Queue        string
 	State        string
-	ScheduledAt  time.Time
+	ScheduledAt  Timestamp
 	Column16     []byte
 	UniqueKey    []byte
 	UniqueStates *int64
@@ -1875,18 +1877,18 @@ type JobSetMetadataIfNotRunningRow struct {
 	ID           int64
 	Column2      []byte
 	Attempt      int64
-	AttemptedAt  *time.Time
+	AttemptedAt  *Timestamp
 	Column5      []byte
-	CreatedAt    time.Time
+	CreatedAt    Timestamp
 	Column7      []byte
-	FinalizedAt  *time.Time
+	FinalizedAt  *Timestamp
 	Kind         string
 	MaxAttempts  int64
 	Column11     []byte
 	Priority     int64
 	Queue        string
 	State        string
-	ScheduledAt  time.Time
+	ScheduledAt  Timestamp
 	Column16     []byte
 	UniqueKey    []byte
 	UniqueStates *int64
@@ -2009,18 +2011,18 @@ type JobSetStateIfRunningRow struct {
 	ID           int64
 	Column2      []byte
 	Attempt      int64
-	AttemptedAt  *time.Time
+	AttemptedAt  *Timestamp
 	Column5      []byte
-	CreatedAt    time.Time
+	CreatedAt    Timestamp
 	Column7      []byte
-	FinalizedAt  *time.Time
+	FinalizedAt  *Timestamp
 	Kind         string
 	MaxAttempts  int64
 	Column11     []byte
 	Priority     int64
 	Queue        string
 	State        string
-	ScheduledAt  time.Time
+	ScheduledAt  Timestamp
 	Column16     []byte
 	UniqueKey    []byte
 	UniqueStates *int64

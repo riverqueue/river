@@ -164,9 +164,9 @@ func requireMissingRelation(t *testing.T, err error, schema, missingRelation str
 //nolint:gochecknoglobals
 var sqliteJobJSONColumns = []string{"args", "attempted_by", "errors", "metadata", "tags"}
 
-// sqliteMalformedValue is text that isn't valid JSON. Stored in one of a SQLite
-// job row's JSON columns, it's rejected with a "malformed JSON" error by any of
-// SQLite's JSON functions that touch it.
+// sqliteMalformedValue is text that isn't valid JSON, and not a timestamp either.
+// Stored in one of a SQLite job row's JSON columns, it's rejected with a
+// "malformed JSON" error by any of SQLite's JSON functions that touch it.
 const sqliteMalformedValue = "not json"
 
 // sqliteJobColumnText returns a column of a SQLite job row cast to text, which
@@ -181,8 +181,8 @@ func sqliteJobColumnText(ctx context.Context, t *testing.T, exec riverdriver.Exe
 }
 
 // sqliteSetJobColumnMalformed overwrites a column of a SQLite job row with
-// sqliteMalformedValue as text, simulating a JSON column changed out of band to
-// a value that isn't valid JSON. Postgres' column types don't allow the
+// sqliteMalformedValue as text, simulating a JSON or timestamp column changed out
+// of band to a value that isn't valid. Postgres' column types don't allow the
 // equivalent.
 func sqliteSetJobColumnMalformed(ctx context.Context, t *testing.T, exec riverdriver.Executor, jobID int64, column string) {
 	t.Helper()

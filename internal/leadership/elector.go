@@ -490,7 +490,6 @@ func (e *Elector) handleLeadershipNotification(ctx context.Context, topic notifi
 // either a reelection interval, a forced resignation, or shutdown.
 func (e *Elector) runLeaderState(ctx context.Context, term leadershipTerm) error {
 	defer e.clearPendingRequestResign()
-	defer e.publishLeadershipState(false)
 
 	shouldResign := true
 
@@ -505,6 +504,12 @@ func (e *Elector) runLeaderState(ctx context.Context, term leadershipTerm) error
 			e.attemptResignLoop(ctx, term) // will resign using WithoutCancel context, but ctx sent for logging
 		}
 	}()
+
+	// Tell maintenance to stop before trying to resign. A leader that steps down
+	// because it couldn't renew its lease in time probably can't resign either,
+	// and retries for several seconds. The lease runs out meanwhile, so another
+	// client may become leader.
+	defer e.publishLeadershipState(false)
 
 	timer := time.NewTimer(0)
 	defer timer.Stop()
