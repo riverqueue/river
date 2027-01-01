@@ -71,6 +71,41 @@ describe("SqliteDriver runtime", () => {
     await run.stop();
   });
 
+  test("keeps inserting periodic jobs due with one that can't be inserted", async () => {
+    const { driver } = await setup();
+    const healthy = defineJob({ kind: "periodic_healthy" });
+    const rejected = defineJob({ kind: "periodic_rejected" });
+    const schedule = {
+      every: { milliseconds: 200 },
+      runOnStart: true,
+    } as const;
+    const client = new Client(driver, {
+      logger: false,
+      periodicJobs: [
+        periodicJob({
+          ...schedule,
+          args: {},
+          job: rejected,
+          options: { queue: "not a valid queue" },
+        }),
+        periodicJob({ ...schedule, args: {}, job: healthy }),
+      ],
+      queues: { default: { maxWorkers: 1 } },
+      workers: new Workers()
+        .add(healthy, () => undefined)
+        .add(rejected, () => undefined),
+    });
+    const count = async (kind: string) =>
+      (await client.jobs.list({ kinds: [kind] })).jobs.length;
+    const running = await client.start();
+    try {
+      await waitUntilAsync(async () => (await count("periodic_healthy")) >= 3);
+    } finally {
+      await running.stop();
+    }
+    expect(await count("periodic_rejected")).toBe(0);
+  });
+
   test("keeps args that are any JSON value through every operation", async () => {
     const { database, driver } = await setup();
     const definition = defineJob({ kind: "any_json" });

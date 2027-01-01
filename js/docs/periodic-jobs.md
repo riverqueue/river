@@ -141,7 +141,8 @@ Only the leader inserts periodic jobs, so a fleet of clients inserts each
 occurrence once. When a client becomes leader it computes every job's next
 run from the current time and, with `runOnStart`, inserts one occurrence
 immediately. Occurrences due within 100 milliseconds are inserted together
-in one transaction.
+in one transaction. If one of them can't be inserted, River inserts each one
+separately, so that the others still run.
 
 A failed occurrence (a constructor that throws, or an insert that fails) is
 logged and skipped; the schedule moves on to the next occurrence rather than

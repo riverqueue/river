@@ -168,9 +168,11 @@ func TestPeriodicJobEnqueuer_TransactionErrorLogging(t *testing.T) {
 						}, exec)
 						require.NoError(t, err)
 						svc.TestSignals.Init(t)
-						svc.insertBatch(ctx, []*rivertype.JobInsertParams{{}}, &riverpilot.PeriodicJobUpsertManyParams{
-							Jobs: []*riverpilot.PeriodicJobUpsertParams{{ID: "periodic"}},
-						}, nil)
+						svc.insertRuns(ctx, []*periodicJobRun{{
+							insertParams: &rivertype.JobInsertParams{},
+							periodicJob:  &PeriodicJob{ID: "periodic"},
+							upsertParams: &riverpilot.PeriodicJobUpsertParams{ID: "periodic"},
+						}})
 						switch outcome {
 						case "DatabaseError":
 							require.Contains(t, logOutput.String(), dbErr.Error())
