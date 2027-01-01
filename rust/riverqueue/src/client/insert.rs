@@ -12,8 +12,6 @@
 //!    per queue that gained available jobs.
 //! 4. Decode hooks run on returned rows.
 
-#[cfg(feature = "postgres")]
-use std::borrow::Cow;
 use std::{
     fmt,
     future::{Future, IntoFuture},
@@ -26,8 +24,6 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 #[cfg(feature = "postgres")]
 use sqlx::AssertSqlSafe;
-#[cfg(feature = "postgres")]
-use sqlx::types::Json;
 
 use crate::__private::{
     DatabaseConnection as PilotDatabaseConnection, JobInsertParams as PilotJobInsertParams,
@@ -36,21 +32,19 @@ use crate::client::RuntimeNotification;
 use crate::client::request::Target;
 #[cfg(feature = "sqlite")]
 use crate::client::sqlite_backend_error;
-use crate::client::validate::validate_insert_parts;
+use crate::client::validate::{validate_insert_parts, validate_tags};
 #[cfg(feature = "postgres")]
 use crate::client::{JobRecord, job_projection};
-#[cfg(feature = "postgres")]
-use crate::database::postgres_capabilities::UniqueInsertMode;
 use crate::database::{DatabasePool, DatabaseTransactionExecutor};
+#[cfg(feature = "postgres")]
+use crate::database::{SchemaName, postgres_capabilities::UniqueInsertMode};
 use crate::extension::{InsertEndpoint, InsertNext, InsertedJob};
 use crate::periodic::PeriodicInsert;
 use crate::unique::build_unique_key_parts;
 use crate::{
     Client, Error, InsertBatch, InsertBatchResult, InsertContext, InsertOpts, InsertParams,
-    InsertResult, Job, JobArgs, JobRow, JobState,
+    InsertResult, Job, JobArgs, JobRow, JobState, METADATA_KEY_UNIQUE_NONCE,
 };
-#[cfg(feature = "postgres")]
-use crate::{JobMetadata, METADATA_KEY_UNIQUE_NONCE};
 
 /// One job of a homogeneous [`Client::insert_many`] batch: arguments plus
 /// options that override the job type's defaults.
@@ -697,6 +691,9 @@ impl Client {
                     job.state.as_str()
                 )));
             }
+            // Middleware and hooks can change a job's tags after they're first
+            // validated.
+            validate_tags(&job.opts.tags)?;
         }
 
         // A unique key may appear only once among the batch's jobs whose
@@ -727,10 +724,7 @@ impl Client {
                 .map(|job| job.opts.metadata.clone())
                 .collect::<Vec<_>>()
         });
-        let mut rows = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            rows.push(self.insert_row(connection.reborrow(), job).await?);
-        }
+        let rows = self.insert_rows(connection.reborrow(), jobs).await?;
         if let Some(input_metadata) = input_metadata {
             self.after_jobs_inserted(connection.reborrow(), &rows, &input_metadata)
                 .await?;
@@ -833,113 +827,197 @@ impl Client {
         Ok(())
     }
 
-    /// Writes one job, returning it or the existing unique job it matched.
-    async fn insert_row(
+    /// Writes jobs with one statement, returning each or the existing unique
+    /// job it matched, in order.
+    async fn insert_rows(
         &self,
         connection: PilotDatabaseConnection<'_>,
-        job: InsertContext,
-    ) -> Result<InsertedJob, Error> {
-        let InsertContext {
-            encoded_args,
-            kind,
-            opts,
-            state,
-            created_at,
-            unique_key,
-            unique_states,
-        } = job;
-        match connection {
+        jobs: Vec<InsertContext>,
+    ) -> Result<Vec<InsertedJob>, Error> {
+        let count = jobs.len();
+        let rows = match connection {
             #[cfg(feature = "postgres")]
             PilotDatabaseConnection::Postgres(connection) => {
-                let table = self.inner.schema.qualify("river_job");
-                let state_type = self.inner.schema.qualify("river_job_state");
-                let state_function = self.inner.schema.qualify("river_job_state_in_bitmask");
-                let mode = self
-                    .inner
-                    .postgres_capabilities(&mut *connection)
-                    .await?
-                    .unique_insert_mode;
-                let (metadata, nonce) = with_unique_nonce(mode, &opts.metadata)?;
-                // The no-op update is intentional and matches River Go. `DO
-                // NOTHING` followed by a select cannot see a conflicting row
-                // that committed after the statement's snapshot was taken.
-                // It keeps the existing kind, which may differ under
-                // `exclude_kind`.
-                let sql = format!(
-                    "WITH inserted AS (\
-                        INSERT INTO {table} (args, created_at, kind, max_attempts, metadata, priority, queue, scheduled_at, state, tags, unique_key, unique_states) \
-                        VALUES ($1, coalesce($2, now()), $3, $4, $5, $6, $7, coalesce($8, now()), $9::text::{state_type}, $10, $11, $12::integer::bit(8)) \
-                        ON CONFLICT (unique_key) WHERE unique_key IS NOT NULL AND unique_states IS NOT NULL AND {state_function}(unique_states, state) \
-                        DO UPDATE SET kind = river_job.kind \
-                        RETURNING *, {} AS unique_skipped_as_duplicate\
-                     ) \
-                     SELECT {}, job.unique_skipped_as_duplicate FROM inserted AS job",
-                    mode.sql(),
-                    job_projection("job")
-                );
-                let record = sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
-                    .bind(Json(&encoded_args))
-                    .bind(created_at.map(jiff_sqlx::Timestamp::from))
-                    .bind(&kind)
-                    // Like River Go's Postgres drivers, a value wider than
-                    // the `smallint` column is clamped rather than failing.
-                    .bind(opts.max_attempts.min(i32::from(i16::MAX)))
-                    .bind(Json(&*metadata))
-                    .bind(opts.priority)
-                    .bind(&opts.queue)
-                    .bind(opts.scheduled_at.map(jiff_sqlx::Timestamp::from))
-                    .bind(state.as_str())
-                    .bind(&opts.tags)
-                    .bind(unique_key)
-                    .bind(unique_states.map(i32::from))
-                    .fetch_optional(connection)
-                    .await?
-                    .ok_or_else(|| {
-                        Error::invalid_job("unique insert found no conflicting row".to_owned())
-                    })?;
-                let duplicate = record.unique_skipped_as_duplicate;
-                let row = record.into_job_row()?;
-                let duplicate = nonce.map_or(duplicate, |nonce| lacks_nonce(&row, &nonce));
-                Ok(InsertedJob::new(row, duplicate))
+                self.insert_rows_postgres(connection, jobs).await?
             }
             #[cfg(feature = "sqlite")]
             PilotDatabaseConnection::Sqlite(connection) => {
-                // Like Go's SQLite driver, every inserted row carries a nonce,
-                // and times left unset are filled in by SQLite's own clock.
-                let nonce = unique_insert_nonce();
-                let inserted = crate::database::sqlite::insert(
-                    connection,
-                    &crate::database::sqlite::InsertJob {
-                        attempt: 0,
-                        attempted_at: None,
-                        attempted_by: &[],
-                        created_at,
-                        encoded_args: &encoded_args,
-                        errors: &[],
-                        finalized_at: None,
-                        id: None,
-                        kind: &kind,
-                        max_attempts: opts.max_attempts,
-                        metadata: &opts.metadata,
-                        priority: opts.priority,
-                        queue: &opts.queue,
-                        scheduled_at: opts.scheduled_at,
-                        state,
-                        tags: &opts.tags,
-                        unique_key: unique_key.as_deref(),
-                        unique_nonce: Some(&nonce),
-                        unique_states,
-                    },
-                )
-                .await
-                .map_err(sqlite_backend_error)?;
-                Ok(InsertedJob::new(
-                    inserted.job,
-                    inserted.unique_skipped_as_duplicate,
-                ))
+                crate::database::sqlite::insert_many(connection, jobs, &unique_insert_nonce())
+                    .await
+                    .map_err(sqlite_backend_error)?
+            }
+        };
+        // Rows are matched to jobs by their position.
+        if rows.len() != count {
+            return Err(Error::invalid_job(format!(
+                "inserting {count} jobs returned {} rows",
+                rows.len()
+            )));
+        }
+        Ok(rows)
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn insert_rows_postgres(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        mut jobs: Vec<InsertContext>,
+    ) -> Result<Vec<InsertedJob>, Error> {
+        let mode = self
+            .inner
+            .postgres_capabilities(&mut *connection)
+            .await?
+            .unique_insert_mode;
+        // Without `xmax`, as on YugabyteDB, a row carries a nonce like
+        // SQLite's, and a returned row without it existed already.
+        let nonce = (mode == UniqueInsertMode::MetadataNonce).then(unique_insert_nonce);
+        if let Some(nonce) = &nonce {
+            for job in &mut jobs {
+                job.opts
+                    .metadata
+                    .insert(METADATA_KEY_UNIQUE_NONCE, Value::String(nonce.clone()))?;
             }
         }
+        let args = jobs
+            .iter()
+            .map(|job| job.encoded_args.get())
+            .collect::<Vec<_>>();
+        let created_at = jobs
+            .iter()
+            .map(|job| job.created_at.map(jiff_sqlx::Timestamp::from))
+            .collect::<Vec<_>>();
+        let kinds = jobs.iter().map(|job| job.kind.as_str()).collect::<Vec<_>>();
+        // Like River Go's Postgres drivers, a value wider than the `smallint`
+        // column is clamped rather than failing.
+        let max_attempts = jobs
+            .iter()
+            .map(|job| i16::try_from(job.opts.max_attempts).unwrap_or(i16::MAX))
+            .collect::<Vec<_>>();
+        let metadata = jobs
+            .iter()
+            .map(|job| serde_json::to_string(&job.opts.metadata))
+            .collect::<Result<Vec<_>, _>>()?;
+        let priorities = jobs.iter().map(|job| job.opts.priority).collect::<Vec<_>>();
+        let queues = jobs
+            .iter()
+            .map(|job| job.opts.queue.as_str())
+            .collect::<Vec<_>>();
+        let scheduled_at = jobs
+            .iter()
+            .map(|job| job.opts.scheduled_at.map(jiff_sqlx::Timestamp::from))
+            .collect::<Vec<_>>();
+        let states = jobs
+            .iter()
+            .map(|job| job.state.as_str())
+            .collect::<Vec<_>>();
+        let tags = jobs
+            .iter()
+            .map(|job| job.opts.tags.join(","))
+            .collect::<Vec<_>>();
+        let unique_keys = jobs
+            .iter()
+            .map(|job| job.unique_key.as_deref())
+            .collect::<Vec<_>>();
+        let unique_states = jobs
+            .iter()
+            .map(|job| job.unique_states.map(i32::from))
+            .collect::<Vec<_>>();
+        sqlx::query_as::<_, JobRecord>(AssertSqlSafe(insert_many_sql(&self.inner.schema, mode)))
+            .bind(args)
+            .bind(created_at)
+            .bind(kinds)
+            .bind(max_attempts)
+            .bind(metadata)
+            .bind(priorities)
+            .bind(queues)
+            .bind(scheduled_at)
+            .bind(states)
+            .bind(tags)
+            .bind(unique_keys)
+            .bind(unique_states)
+            .fetch_all(connection)
+            .await?
+            .into_iter()
+            .map(|record| {
+                let existed = record.unique_skipped_as_duplicate;
+                let row = record.into_job_row()?;
+                let existed = nonce
+                    .as_deref()
+                    .map_or(existed, |nonce| lacks_nonce(&row, nonce));
+                Ok(InsertedJob::new(row, existed))
+            })
+            .collect()
     }
+}
+
+/// Returns the statement that inserts a batch of jobs.
+///
+/// This is River Go's `JobInsertFastMany`, except that it has no `id`,
+/// which River never sets, and that unset values are null.
+///
+/// The no-op update is intentional. `DO NOTHING` followed by a select
+/// can't see a conflicting row that committed after the statement's
+/// snapshot was taken. It keeps the existing kind, which may differ
+/// under `exclude_kind`.
+#[cfg(feature = "postgres")]
+fn insert_many_sql(schema: &SchemaName, mode: UniqueInsertMode) -> String {
+    format!(
+        r"
+        WITH raw_job_data AS (
+            SELECT
+                unnest($1::text[])::jsonb AS args,
+                unnest($2::timestamptz[]) AS created_at,
+                unnest($3::text[]) AS kind,
+                unnest($4::smallint[]) AS max_attempts,
+                unnest($5::text[])::jsonb AS metadata,
+                unnest($6::smallint[]) AS priority,
+                unnest($7::text[]) AS queue,
+                unnest($8::timestamptz[]) AS scheduled_at,
+                unnest($9::text[]) AS state,
+                unnest($10::text[]) AS tags,
+                unnest($11::bytea[]) AS unique_key,
+                unnest($12::integer[]) AS unique_states
+        )
+        INSERT INTO {table} (
+            args,
+            created_at,
+            kind,
+            max_attempts,
+            metadata,
+            priority,
+            queue,
+            scheduled_at,
+            state,
+            tags,
+            unique_key,
+            unique_states
+        ) SELECT
+            args,
+            coalesce(created_at, now()) AS created_at,
+            kind,
+            max_attempts,
+            metadata,
+            priority,
+            queue,
+            coalesce(scheduled_at, now()) AS scheduled_at,
+            state::{state_type},
+            string_to_array(tags, ',')::varchar(255)[],
+            unique_key,
+            unique_states::bit(8)
+        FROM raw_job_data
+        ON CONFLICT (unique_key)
+            WHERE unique_key IS NOT NULL
+                AND unique_states IS NOT NULL
+                AND {state_function}(unique_states, state)
+            DO UPDATE SET kind = river_job.kind
+        RETURNING {columns}, {existed} AS unique_skipped_as_duplicate
+        ",
+        table = schema.qualify("river_job"),
+        state_type = schema.qualify("river_job_state"),
+        state_function = schema.qualify("river_job_state_in_bitmask"),
+        columns = job_projection("river_job"),
+        existed = mode.sql(),
+    )
 }
 
 /// Exposes the mutable fields of each job to an extension's insert hook.
@@ -965,7 +1043,7 @@ fn extension_insert_params(jobs: &mut [InsertContext]) -> Vec<PilotJobInsertPara
         .collect()
 }
 
-/// Returns a nonce that marks an insert as this call's own.
+/// Returns a nonce that marks the rows of an insert as its own.
 ///
 /// A database without `xmax`, like SQLite or YugabyteDB, reports a skipped
 /// unique duplicate by checking whether the returned row carries the nonce
@@ -973,33 +1051,13 @@ fn extension_insert_params(jobs: &mut [InsertContext]) -> Vec<PilotJobInsertPara
 /// repeat across processes: client IDs and counters can (a restarted
 /// container keeps its hostname and PID), so it's eight random bytes in
 /// lowercase hex, the format of River Go's `randutil.Hex(8)`.
-///
-/// Like Go, every row gets its own nonce.
 fn unique_insert_nonce() -> String {
     format!("{:016x}", rand::random::<u64>())
 }
 
-/// Returns `metadata` with a new unique insert nonce, and the nonce, when
-/// `mode` detects duplicates by one. Without `xmax`, as on YugabyteDB, a row
-/// carries a nonce like SQLite's, and a returned row without it existed.
-#[cfg(feature = "postgres")]
-fn with_unique_nonce(
-    mode: UniqueInsertMode,
-    metadata: &JobMetadata,
-) -> Result<(Cow<'_, JobMetadata>, Option<String>), Error> {
-    if mode != UniqueInsertMode::MetadataNonce {
-        return Ok((Cow::Borrowed(metadata), None));
-    }
-    let nonce = unique_insert_nonce();
-    let mut metadata = metadata.clone();
-    metadata.insert(METADATA_KEY_UNIQUE_NONCE, Value::String(nonce.clone()))?;
-    Ok((Cow::Owned(metadata), Some(nonce)))
-}
-
 /// Whether a row returned by a unique insert lacks the nonce the insert
 /// wrote, so it existed already.
-#[cfg(feature = "postgres")]
-fn lacks_nonce(row: &JobRow, nonce: &str) -> bool {
+pub(crate) fn lacks_nonce(row: &JobRow, nonce: &str) -> bool {
     row.metadata
         .get::<String>(METADATA_KEY_UNIQUE_NONCE)
         .ok()

@@ -16,18 +16,21 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::Write as _,
     time::Duration,
 };
 
 use jiff::Timestamp;
+use serde::Serialize;
 use serde_json::{Map, Value, value::RawValue};
 use sqlx::{AssertSqlSafe, FromRow, QueryBuilder, Row, Sqlite, SqliteConnection};
 
 use sqlx::sqlite::SqliteRow;
 
 use crate::{
-    AttemptError, JobMetadata, JobRow, JobState, METADATA_KEY_UNIQUE_NONCE, Queue,
-    client::{DecodedJob, FieldErrors, UndecodableJob, go_time_json, tolerant_row},
+    AttemptError, InsertContext, InsertedJob, JobMetadata, JobRow, JobState,
+    METADATA_KEY_UNIQUE_NONCE, Queue,
+    client::{DecodedJob, FieldErrors, UndecodableJob, go_time_json, lacks_nonce, tolerant_row},
     query::{JobListKeyset, JobListSqlPart},
     storage::AttemptIdentity,
 };
@@ -156,8 +159,9 @@ impl From<BackendError> for sqlx::Error {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
-pub(crate) struct InsertJob<'a> {
+struct InsertJob<'a> {
     pub attempted_at: Option<Timestamp>,
     pub attempted_by: &'a [String],
     pub attempt: i32,
@@ -177,14 +181,7 @@ pub(crate) struct InsertJob<'a> {
     pub state: JobState,
     pub tags: &'a [String],
     pub unique_key: Option<&'a [u8]>,
-    pub unique_nonce: Option<&'a str>,
     pub unique_states: Option<u8>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct InsertedJob {
-    pub job: JobRow,
-    pub unique_skipped_as_duplicate: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -586,32 +583,95 @@ fn sqlite_ttl(ttl: Duration) -> String {
     format!("{:.3} seconds", ttl.as_secs_f64())
 }
 
-pub(crate) async fn insert(
+/// Encodes bytes for SQLite's `unhex`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        // Writing to a string can't fail.
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+/// A job to insert, as [`insert_many`] sends it to SQLite.
+#[derive(Serialize)]
+struct InsertRecord<'a> {
+    args: &'a RawValue,
+    created_at: Option<String>,
+    kind: &'a str,
+    max_attempts: i32,
+    metadata: &'a JobMetadata,
+    priority: i16,
+    queue: &'a str,
+    scheduled_at: Option<String>,
+    state: &'static str,
+    tags: &'a [String],
+    /// Lowercase hex.
+    unique_key: Option<String>,
+    unique_states: Option<u8>,
+}
+
+/// Inserts jobs with one statement, returning each or the existing unique job
+/// it matched, in order.
+///
+/// SQLite can't say whether a returned row existed already, so like River Go,
+/// every inserted row's metadata carries `nonce`.
+pub(crate) async fn insert_many(
     connection: &mut SqliteConnection,
-    params: &InsertJob<'_>,
-) -> Result<InsertedJob, BackendError> {
-    let mut metadata = params.metadata.clone();
-    if let Some(nonce) = params.unique_nonce {
-        metadata.insert(METADATA_KEY_UNIQUE_NONCE, Value::String(nonce.to_owned()))?;
+    mut jobs: Vec<InsertContext>,
+    nonce: &str,
+) -> Result<Vec<InsertedJob>, BackendError> {
+    for job in &mut jobs {
+        job.opts
+            .metadata
+            .insert(METADATA_KEY_UNIQUE_NONCE, Value::String(nonce.to_owned()))?;
     }
-    let attempted_by = serde_json::to_string(params.attempted_by)?;
-    let encoded_args = params.encoded_args.get();
-    let errors = serde_json::to_string(params.errors)?;
-    let metadata = serde_json::to_string(&metadata)?;
-    let tags = serde_json::to_string(params.tags)?;
-    // On a conflict, keep the existing kind, which may differ under `exclude_kind`.
+    let records = jobs
+        .iter()
+        .map(|job| InsertRecord {
+            args: &job.encoded_args,
+            created_at: sqlite_time_optional(job.created_at),
+            kind: &job.kind,
+            max_attempts: job.opts.max_attempts,
+            metadata: &job.opts.metadata,
+            priority: job.opts.priority,
+            queue: &job.opts.queue,
+            scheduled_at: sqlite_time_optional(job.opts.scheduled_at),
+            state: job.state.as_str(),
+            tags: &job.opts.tags,
+            unique_key: job.unique_key.as_deref().map(hex),
+            unique_states: job.unique_states,
+        })
+        .collect::<Vec<_>>();
+    // This is River Go's `JobInsertFastMany`, except that it has no `id`, which
+    // River never sets, and that unset values are null.
+    //
+    // Args may be any JSON value, so they're read with `->`. `json_extract`
+    // converts scalars to SQL values, losing their JSON type.
+    //
+    // On a conflict, keep the existing kind, which may differ under
+    // `exclude_kind`. Without `WHERE true`, SQLite would parse `ON CONFLICT` as
+    // part of a join.
     let sql = format!(
         r#"
         INSERT INTO river_job (
-            id, args, attempt, attempted_at, attempted_by, created_at, errors,
-            finalized_at, kind, max_attempts, metadata, priority, queue,
+            args, created_at, kind, max_attempts, metadata, priority, queue,
             scheduled_at, state, tags, unique_key, unique_states
-        ) VALUES (
-            ?, jsonb(?), ?, ?, CASE WHEN ? = '[]' THEN NULL ELSE jsonb(?) END,
-            coalesce(?, datetime('now', 'subsec')),
-            CASE WHEN ? = '[]' THEN NULL ELSE jsonb(?) END, ?, ?, ?,
-            jsonb(?), ?, ?, coalesce(?, datetime('now', 'subsec')), ?, jsonb(?), ?, ?
         )
+        SELECT
+            jsonb(value -> '$.args'),
+            coalesce(cast(json_extract(value, '$.created_at') AS text), datetime('now', 'subsec')),
+            cast(json_extract(value, '$.kind') AS text),
+            cast(json_extract(value, '$.max_attempts') AS integer),
+            jsonb(json_extract(value, '$.metadata')),
+            cast(json_extract(value, '$.priority') AS integer),
+            cast(json_extract(value, '$.queue') AS text),
+            coalesce(cast(json_extract(value, '$.scheduled_at') AS text), datetime('now', 'subsec')),
+            cast(json_extract(value, '$.state') AS text),
+            jsonb(json_extract(value, '$.tags')),
+            unhex(json_extract(value, '$.unique_key')),
+            cast(json_extract(value, '$.unique_states') AS integer)
+        FROM json_each(?)
+        WHERE true
         ON CONFLICT (unique_key)
             WHERE unique_key IS NOT NULL
                 AND unique_states IS NOT NULL
@@ -630,7 +690,46 @@ pub(crate) async fn insert(
         RETURNING {JOB_COLUMNS}
         "#
     );
-    let record = sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
+    sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
+        .bind(serde_json::to_string(&records)?)
+        .fetch_all(&mut *connection)
+        .await?
+        .into_iter()
+        .map(|record| {
+            let job = record.into_job()?;
+            let existed = lacks_nonce(&job, nonce);
+            Ok(InsertedJob::new(job, existed))
+        })
+        .collect()
+}
+
+/// Inserts a job with any of its columns set, like River Go's `JobInsertFull`.
+#[cfg(test)]
+async fn insert_full(
+    connection: &mut SqliteConnection,
+    params: &InsertJob<'_>,
+) -> Result<JobRow, BackendError> {
+    let attempted_by = serde_json::to_string(params.attempted_by)?;
+    let encoded_args = params.encoded_args.get();
+    let errors = serde_json::to_string(params.errors)?;
+    let metadata = serde_json::to_string(params.metadata)?;
+    let tags = serde_json::to_string(params.tags)?;
+    let sql = format!(
+        r#"
+        INSERT INTO river_job (
+            id, args, attempt, attempted_at, attempted_by, created_at, errors,
+            finalized_at, kind, max_attempts, metadata, priority, queue,
+            scheduled_at, state, tags, unique_key, unique_states
+        ) VALUES (
+            ?, jsonb(?), ?, ?, CASE WHEN ? = '[]' THEN NULL ELSE jsonb(?) END,
+            coalesce(?, datetime('now', 'subsec')),
+            CASE WHEN ? = '[]' THEN NULL ELSE jsonb(?) END, ?, ?, ?,
+            jsonb(?), ?, ?, coalesce(?, datetime('now', 'subsec')), ?, jsonb(?), ?, ?
+        )
+        RETURNING {JOB_COLUMNS}
+        "#
+    );
+    sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
         .bind(params.id)
         .bind(encoded_args)
         .bind(params.attempt)
@@ -652,20 +751,8 @@ pub(crate) async fn insert(
         .bind(params.unique_key)
         .bind(params.unique_states.map(i64::from))
         .fetch_one(&mut *connection)
-        .await?;
-    let job = record.into_job()?;
-    let unique_skipped_as_duplicate = params.unique_nonce.is_some_and(|nonce| {
-        job.metadata
-            .get::<String>(METADATA_KEY_UNIQUE_NONCE)
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(nonce)
-    });
-    Ok(InsertedJob {
-        job,
-        unique_skipped_as_duplicate,
-    })
+        .await?
+        .into_job()
 }
 
 /// Claims due jobs. The claim commits even when a row cannot be decoded, so
@@ -2091,7 +2178,7 @@ mod tests {
         reason = "one scenario verifies the complete persisted SQLite job lifecycle"
     )]
     #[tokio::test]
-    async fn job_lifecycle_and_unique_insert() {
+    async fn job_lifecycle() {
         let pool = setup().await;
         let mut connection = pool.acquire().await.unwrap();
         let now = "2026-01-02T03:04:05.123800000Z"
@@ -2119,7 +2206,6 @@ mod tests {
             state: JobState::Available,
             tags: &tags,
             unique_key: Some(&unique_key),
-            unique_nonce: Some("first"),
             unique_states: Some(
                 JobState::UNIQUE_DEFAULT
                     .iter()
@@ -2127,26 +2213,17 @@ mod tests {
             ),
         };
 
-        let inserted = insert(&mut connection, &insert_params).await.unwrap();
-        assert!(!inserted.unique_skipped_as_duplicate);
-        assert_eq!(inserted.job.encoded_args.get(), args.get());
-        assert_eq!(inserted.job.tags, tags);
+        let inserted = insert_full(&mut connection, &insert_params).await.unwrap();
+        assert_eq!(inserted.encoded_args.get(), args.get());
+        assert_eq!(inserted.tags, tags);
         let (created_at, scheduled_at): (String, String) =
             sqlx::query_as("SELECT created_at, scheduled_at FROM river_job WHERE id = ?")
-                .bind(inserted.job.id)
+                .bind(inserted.id)
                 .fetch_one(&mut *connection)
                 .await
                 .unwrap();
         assert_eq!(created_at, "2026-01-02 03:04:05.124");
         assert_eq!(scheduled_at, "2026-01-02 03:04:05.124");
-
-        let duplicate = InsertJob {
-            unique_nonce: Some("second"),
-            ..insert_params
-        };
-        let duplicate = insert(&mut connection, &duplicate).await.unwrap();
-        assert!(duplicate.unique_skipped_as_duplicate);
-        assert_eq!(duplicate.job.id, inserted.job.id);
 
         queue_upsert(&mut connection, "default", &Map::new(), None, Some(now))
             .await
@@ -2240,7 +2317,7 @@ mod tests {
         let now = Timestamp::now();
         let args = serde_json::value::to_raw_value(&json!({})).unwrap();
         let metadata = JobMetadata::default();
-        let scheduled = insert(
+        let scheduled = insert_full(
             &mut connection,
             &InsertJob {
                 attempt: 0,
@@ -2260,13 +2337,11 @@ mod tests {
                 state: JobState::Scheduled,
                 tags: &[],
                 unique_key: None,
-                unique_nonce: None,
                 unique_states: None,
             },
         )
         .await
-        .unwrap()
-        .job;
+        .unwrap();
 
         let candidates = schedule_candidates(&mut connection, now, 10).await.unwrap();
         assert_eq!(candidates.len(), 1);
@@ -2682,7 +2757,7 @@ mod tests {
         let pool = setup().await;
         let mut connection = pool.acquire().await.unwrap();
         let now = "2026-01-02T03:04:05Z".parse::<jiff::Timestamp>().unwrap();
-        let inserted = insert(
+        let inserted = insert_full(
             &mut connection,
             &InsertJob {
                 attempt: 0,
@@ -2702,13 +2777,11 @@ mod tests {
                 state: JobState::Available,
                 tags: &[],
                 unique_key: None,
-                unique_nonce: None,
                 unique_states: None,
             },
         )
         .await
-        .unwrap()
-        .job;
+        .unwrap();
         for client_id in ["one", "two", "three", "four", "five"] {
             let claimed = claim(
                 &mut connection,
@@ -2741,7 +2814,7 @@ mod tests {
         now: Timestamp,
     ) -> JobRow {
         let running = state == JobState::Running;
-        insert(
+        insert_full(
             connection,
             &InsertJob {
                 attempt: i32::from(running),
@@ -2761,13 +2834,11 @@ mod tests {
                 state,
                 tags: &["tag".to_owned()],
                 unique_key: None,
-                unique_nonce: None,
                 unique_states: None,
             },
         )
         .await
         .unwrap()
-        .job
     }
 
     /// Overwrites a JSON column the way a row changed out of band would be,
@@ -3174,7 +3245,7 @@ mod tests {
         let pool = setup().await;
         let mut connection = pool.acquire().await.unwrap();
         let now = "2026-01-02T03:04:05Z".parse::<jiff::Timestamp>().unwrap();
-        let inserted = insert(
+        let inserted = insert_full(
             &mut connection,
             &InsertJob {
                 attempt: 1,
@@ -3194,13 +3265,11 @@ mod tests {
                 state: JobState::Running,
                 tags: &[],
                 unique_key: None,
-                unique_nonce: None,
                 unique_states: None,
             },
         )
         .await
-        .unwrap()
-        .job;
+        .unwrap();
         for terminal in [JobState::Completed, JobState::Discarded] {
             sqlx::query("UPDATE river_job SET state = ?, metadata = jsonb('{\"winner\":true}') WHERE id = ?")
                 .bind(terminal.as_str())

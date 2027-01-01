@@ -25,6 +25,8 @@ mod validate;
 pub(crate) use self::backoff::SERVICE_RESTART_RESET_AFTER;
 pub use self::builder::{ClientBuilder, MaintenanceConfig, QueueConfig, Retention};
 pub use self::extension::{ExtensionClient, PreparedInsertRequest, RawInsertRequest};
+#[cfg(feature = "sqlite")]
+pub(crate) use self::insert::lacks_nonce;
 pub use self::insert::{InsertBatchRequest, InsertManyItem, InsertManyRequest, InsertRequest};
 pub use self::jobs::{
     JobCancelRequest, JobCompleteRequest, JobCompleteTxRequest, JobDeleteManyRequest,
