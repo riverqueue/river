@@ -1790,6 +1790,29 @@ func jobRowFromInternal(internal *dbsqlc.RiverJob) (*rivertype.JobRow, error) {
 func jobRowFromInternalPartial(internal *dbsqlc.RiverJob) (*rivertype.JobRow, error) {
 	var decodeErrs []error
 
+	decodeTimestamp := func(column string, timestamp dbsqlc.Timestamp) time.Time {
+		if timestamp.Err != nil {
+			decodeErrs = append(decodeErrs, fmt.Errorf("error decoding `%s`: %w", column, timestamp.Err))
+		}
+		return timestamp.Time.UTC()
+	}
+	decodeTimestampNullable := func(column string, timestamp *dbsqlc.Timestamp) *time.Time {
+		if timestamp == nil {
+			return nil
+		}
+		if t := decodeTimestamp(column, *timestamp); timestamp.Err == nil {
+			return &t
+		}
+		return nil
+	}
+
+	var (
+		attemptedAt = decodeTimestampNullable("attempted_at", internal.AttemptedAt)
+		createdAt   = decodeTimestamp("created_at", internal.CreatedAt)
+		finalizedAt = decodeTimestampNullable("finalized_at", internal.FinalizedAt)
+		scheduledAt = decodeTimestamp("scheduled_at", internal.ScheduledAt)
+	)
+
 	// Args and metadata are passed through as raw JSON, but in case they've
 	// been changed out of band to something that isn't valid JSON, check that
 	// they are so the job isn't worked with them.
@@ -1797,12 +1820,6 @@ func jobRowFromInternalPartial(internal *dbsqlc.RiverJob) (*rivertype.JobRow, er
 	if err := validateJSON(encodedArgs); err != nil {
 		decodeErrs = append(decodeErrs, fmt.Errorf("error unmarshaling `args`: %w", err))
 		encodedArgs = nil
-	}
-
-	var attemptedAt *time.Time
-	if internal.AttemptedAt != nil {
-		t := internal.AttemptedAt.UTC()
-		attemptedAt = &t
 	}
 
 	var attemptedBy []string
@@ -1819,12 +1836,6 @@ func jobRowFromInternalPartial(internal *dbsqlc.RiverJob) (*rivertype.JobRow, er
 			decodeErrs = append(decodeErrs, fmt.Errorf("error unmarshaling `errors`: %w", err))
 			attemptErrors = nil
 		}
-	}
-
-	var finalizedAt *time.Time
-	if internal.FinalizedAt != nil {
-		t := internal.FinalizedAt.UTC()
-		finalizedAt = &t
 	}
 
 	metadata := internal.Metadata
@@ -1853,7 +1864,7 @@ func jobRowFromInternalPartial(internal *dbsqlc.RiverJob) (*rivertype.JobRow, er
 		Attempt:      max(int(internal.Attempt), 0),
 		AttemptedAt:  attemptedAt,
 		AttemptedBy:  attemptedBy,
-		CreatedAt:    internal.CreatedAt.UTC(),
+		CreatedAt:    createdAt,
 		EncodedArgs:  encodedArgs,
 		Errors:       attemptErrors,
 		FinalizedAt:  finalizedAt,
@@ -1862,7 +1873,7 @@ func jobRowFromInternalPartial(internal *dbsqlc.RiverJob) (*rivertype.JobRow, er
 		Metadata:     metadata,
 		Priority:     max(int(internal.Priority), 0),
 		Queue:        internal.Queue,
-		ScheduledAt:  internal.ScheduledAt.UTC(),
+		ScheduledAt:  scheduledAt,
 		State:        rivertype.JobState(internal.State),
 		Tags:         tags,
 		UniqueKey:    internal.UniqueKey,

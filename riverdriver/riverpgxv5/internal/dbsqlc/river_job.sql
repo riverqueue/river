@@ -550,18 +550,28 @@ WHERE /* TEMPLATE_BEGIN: where_clause */ true /* TEMPLATE_END */
 ORDER BY /* TEMPLATE_BEGIN: order_by_clause */ id /* TEMPLATE_END */
 LIMIT @max::int;
 
+-- Notes on JobRescueMany:
+--
+-- Anything but a small whole number counts as no previous rescues. Casting it
+-- would fail the whole batch.
+--
+-- A missing `finalized_at` is sent as Go's zero time, which `lib/pq` encodes as
+-- `-infinity` if it's been configured with `EnableInfinityTs`.
+;
+
 -- Run by the rescuer to queue for retry or discard depending on job state.
 -- name: JobRescueMany :exec
 UPDATE /* TEMPLATE: schema */river_job
 SET
     errors = array_append(errors, updated_job.error),
-    finalized_at = updated_job.finalized_at,
+    finalized_at = CASE WHEN updated_job.finalized_at > '0001-01-01 00:00:00 +0000' THEN updated_job.finalized_at END,
     scheduled_at = updated_job.scheduled_at,
     metadata = river_job.metadata || jsonb_build_object(
         'river:rescue_count',
         coalesce(
             CASE
                 WHEN jsonb_typeof(river_job.metadata -> 'river:rescue_count') = 'number'
+                    AND river_job.metadata ->> 'river:rescue_count' ~ '^[0-9]{1,9}$'
                     THEN (river_job.metadata ->> 'river:rescue_count')::int
             END,
             0
@@ -572,7 +582,7 @@ FROM (
     SELECT
         unnest(@id::bigint[]) AS id,
         unnest(@error::text[])::jsonb AS error,
-        nullif(unnest(@finalized_at::timestamptz[]), '0001-01-01 00:00:00 +0000') AS finalized_at,
+        unnest(@finalized_at::timestamptz[]) AS finalized_at,
         unnest(@scheduled_at::timestamptz[]) AS scheduled_at,
         unnest(@state::text[])::/* TEMPLATE: schema */river_job_state AS state
 ) AS updated_job

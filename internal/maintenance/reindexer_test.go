@@ -303,6 +303,36 @@ func TestReindexer(t *testing.T) {
 		svc.TestSignals.Reindexed.WaitOrTimeout()
 	})
 
+	// The context given to `Start` can be cancelled instead of calling `Stop`.
+	t.Run("ReindexDeletesArtifactsWhenStartContextCancelled", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setupWithOpts(t, &riverdbtest.TestSchemaOpts{DisableReuse: true})
+		svc.Config.ScheduleFunc = runImmediatelyThenOnceAnHour()
+
+		startCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		// Stands in for a build that's interrupted, and leaves an artifact.
+		artifactName := svc.Config.IndexNames[0] + "_ccnew"
+		mockExec := newReindexerExecutorMock(bundle.exec)
+		mockExec.indexReindexFunc = func(ctx context.Context, params *riverdriver.IndexReindexParams) error {
+			if err := bundle.exec.Exec(ctx, fmt.Sprintf("CREATE INDEX %s ON %s.river_job (id)", artifactName, bundle.schema)); err != nil {
+				return err
+			}
+			cancel()
+			return ctx.Err()
+		}
+		svc.exec = mockExec
+
+		require.NoError(t, svc.Start(startCtx))
+		riversharedtest.WaitOrTimeout(t, svc.Stopped())
+
+		artifactExists, err := bundle.exec.IndexExists(ctx, &riverdriver.IndexExistsParams{Index: artifactName, Schema: bundle.schema})
+		require.NoError(t, err)
+		require.False(t, artifactExists)
+	})
+
 	t.Run("ReindexDeletesArtifactsWhenCancelledWithStop", func(t *testing.T) {
 		t.Parallel()
 

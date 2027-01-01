@@ -1001,6 +1001,34 @@ func exerciseJobUpdate[TTx any](ctx context.Context, t *testing.T,
 			require.Equal(t, sqliteMalformedValue, sqliteJobColumnText(ctx, t, exec, blockingJob.ID, "metadata"))
 		})
 
+		// SQLite only: as above, for a timestamp column.
+		t.Run("InvalidTimestampJobScheduled", func(t *testing.T) {
+			t.Parallel()
+
+			exec, bundle := setup(ctx, t)
+			if bundle.driver.DatabaseName() != riverdriver.DatabaseNameSQLite {
+				t.Skip("only SQLite's timestamp columns can hold invalid timestamps")
+			}
+
+			var (
+				horizon       = time.Now()
+				beforeHorizon = horizon.Add(-1 * time.Minute)
+				goodJob       = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{ScheduledAt: &beforeHorizon, State: new(rivertype.JobStateRetryable)})
+				invalidJob    = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{ScheduledAt: &beforeHorizon, State: new(rivertype.JobStateRetryable)})
+			)
+			sqliteSetJobColumnMalformed(ctx, t, exec, invalidJob.ID, "created_at")
+
+			result, err := exec.JobSchedule(ctx, &riverdriver.JobScheduleParams{
+				Max: 100,
+				Now: &horizon,
+			})
+			require.NoError(t, err)
+			require.Equal(t, []int64{goodJob.ID, invalidJob.ID},
+				sliceutil.Map(result, func(r *riverdriver.JobScheduleResult) int64 { return r.Job.ID }))
+			require.Equal(t, []rivertype.JobState{rivertype.JobStateAvailable, rivertype.JobStateAvailable},
+				sliceutil.Map(result, func(r *riverdriver.JobScheduleResult) rivertype.JobState { return r.Job.State }))
+		})
+
 		// When several due jobs share a unique key, exactly one is made available
 		// unless a job outside the batch holds the key's unique slot. If one of
 		// the due jobs holds it, that's the one that's kept.

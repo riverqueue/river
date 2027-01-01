@@ -630,13 +630,11 @@ func (e *JobExecutor) reportError(ctx context.Context, jobRow, claimed *rivertyp
 		return
 	}
 
-	var nextRetryScheduledAt time.Time
-	if e.WorkUnit != nil && res.JobArgsUnmarshaled {
-		nextRetryScheduledAt = e.WorkUnit.NextRetry()
+	var workUnit workunit.WorkUnit
+	if res.JobArgsUnmarshaled {
+		workUnit = e.WorkUnit
 	}
-	if nextRetryScheduledAt.IsZero() {
-		nextRetryScheduledAt = e.ClientRetryPolicy.NextRetry(jobRow)
-	}
+	nextRetryScheduledAt := NextRetry(ctx, &e.BaseService, workUnit, e.ClientRetryPolicy, e.DefaultClientRetryPolicy, jobRow)
 	if nextRetryScheduledAt.Before(now) {
 		e.Logger.WarnContext(ctx,
 			e.Name+": Retry policy returned invalid next retry before current time; using default retry policy instead",

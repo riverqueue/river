@@ -12,18 +12,18 @@ type RiverJob struct {
 	ID           int64
 	Args         []byte
 	Attempt      int64
-	AttemptedAt  *time.Time
+	AttemptedAt  *Timestamp
 	AttemptedBy  []byte
-	CreatedAt    time.Time
+	CreatedAt    Timestamp
 	Errors       []byte
-	FinalizedAt  *time.Time
+	FinalizedAt  *Timestamp
 	Kind         string
 	MaxAttempts  int64
 	Metadata     []byte
 	Priority     int64
 	Queue        string
 	State        string
-	ScheduledAt  time.Time
+	ScheduledAt  Timestamp
 	Tags         []byte
 	UniqueKey    []byte
 	UniqueStates *int64
