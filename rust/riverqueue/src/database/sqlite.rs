@@ -28,10 +28,10 @@ use sqlx::{AssertSqlSafe, FromRow, QueryBuilder, Row, Sqlite, SqliteConnection};
 use sqlx::sqlite::SqliteRow;
 
 use crate::{
-    AttemptError, InsertContext, InsertedJob, JobMetadata, JobRow, JobState,
+    AttemptError, InsertContext, InsertedJob, JobListParams, JobMetadata, JobRow, JobState,
     METADATA_KEY_UNIQUE_NONCE, Queue,
     client::{DecodedJob, FieldErrors, UndecodableJob, go_time_json, lacks_nonce, tolerant_row},
-    query::{JobListKeyset, JobListSqlPart},
+    query::{JobListKeyset, JobListSqlPart, JobListTimeField},
     storage::AttemptIdentity,
 };
 
@@ -195,22 +195,6 @@ pub(crate) struct ClaimJobs<'a> {
     /// When unset, SQLite's `datetime('now', 'subsec')`, like Go's driver.
     pub now: Option<Timestamp>,
     pub queue: &'a str,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ListJobs<'a> {
-    /// Excludes running jobs before applying the limit, as bulk deletion does.
-    pub exclude_running: bool,
-    pub ids: &'a [i64],
-    pub keyset: JobListKeyset,
-    pub kinds: &'a [&'a str],
-    pub limit: i32,
-    pub metadata: Option<&'a Map<String, Value>>,
-    pub priorities: &'a [i16],
-    pub queues: &'a [&'a str],
-    pub states: &'a [JobState],
-    pub tags_all: &'a [&'a str],
-    pub tags_any: &'a [&'a str],
 }
 
 #[derive(Clone, Debug)]
@@ -913,31 +897,112 @@ pub(crate) async fn get(
         .transpose()
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "the bound-only query builder keeps all list filters and keyset ordering auditable"
-)]
 pub(crate) async fn list(
     connection: &mut SqliteConnection,
-    params: &ListJobs<'_>,
+    params: &JobListParams,
 ) -> Result<Vec<JobRow>, BackendError> {
-    if params.limit <= 0 {
-        return Ok(Vec::new());
-    }
-
+    let keyset = params.keyset();
     let mut query =
         QueryBuilder::<Sqlite>::new(format!("SELECT {JOB_COLUMNS} FROM river_job WHERE true"));
-    if let Some(after) = params.keyset.after_sql() {
+    push_list_conditions(&mut query, params, &keyset)?;
+    query.push(" ORDER BY ").push(keyset.order_sql());
+    query.push(" LIMIT ").push_bind(i64::from(params.limit));
+
+    let records = query
+        .build_query_as::<JobRecord>()
+        .fetch_all(&mut *connection)
+        .await?;
+    records.into_iter().map(JobRecord::into_job).collect()
+}
+
+/// Deletes the jobs that [`list`] would return, except for running ones, which
+/// are left out before the limit applies. Returns them in the list's order.
+pub(crate) async fn delete_many(
+    connection: &mut SqliteConnection,
+    params: &JobListParams,
+) -> Result<Vec<JobRow>, BackendError> {
+    let keyset = params.keyset();
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "DELETE FROM river_job WHERE id IN (SELECT id FROM river_job WHERE true",
+    );
+    push_list_conditions(&mut query, params, &keyset)?;
+    query.push(" AND state != 'running' ORDER BY ");
+    query.push(keyset.order_sql());
+    query.push(" LIMIT ").push_bind(i64::from(params.limit));
+    query.push(format!(") RETURNING {JOB_COLUMNS}"));
+
+    let mut jobs = query
+        .build_query_as::<JobRecord>()
+        .fetch_all(&mut *connection)
+        .await?
+        .into_iter()
+        .map(JobRecord::into_job)
+        .collect::<Result<Vec<_>, _>>()?;
+    keyset.sort(&mut jobs);
+    Ok(jobs)
+}
+
+/// Pushes the conditions of a job list's filters and cursor, each preceded by
+/// `AND`. Filters that aren't used are left out.
+fn push_list_conditions(
+    query: &mut QueryBuilder<Sqlite>,
+    params: &JobListParams,
+    keyset: &JobListKeyset,
+) -> Result<(), BackendError> {
+    // There can be more IDs than SQLite allows parameters, so like River Go,
+    // they're sent as one JSON array. River Go does the same for the other
+    // filters, but SQLite then doesn't know how few values there are, and may
+    // scan the whole table instead of using an index.
+    if !params.ids.is_empty() {
+        query
+            .push(" AND id IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(&params.ids)?)
+            .push("))");
+    }
+    push_in(query, "kind", &params.kinds);
+    push_in(query, "priority", &params.priorities);
+    push_in(query, "queue", &params.queues);
+    let states = params
+        .states
+        .iter()
+        .map(|state| state.as_str())
+        .collect::<Vec<_>>();
+    push_in(query, "state", &states);
+    // Lets SQLite use the partial index on finalized jobs.
+    if states.len() == 1 && keyset.time_field == Some(JobListTimeField::Finalized) {
+        query.push(" AND finalized_at IS NOT NULL");
+    }
+    if !params.tags_all.is_empty() {
+        query
+            .push(" AND NOT EXISTS (SELECT 1 FROM json_each(")
+            .push_bind(serde_json::to_string(&params.tags_all)?)
+            .push(
+                ") AS filter_value WHERE NOT EXISTS (\
+                     SELECT 1 FROM json_each(tags) AS column_value \
+                     WHERE column_value.value = filter_value.value))",
+            );
+    }
+    if !params.tags_any.is_empty() {
+        query
+            .push(
+                " AND EXISTS (SELECT 1 FROM json_each(tags) AS column_value \
+                     INNER JOIN json_each(",
+            )
+            .push_bind(serde_json::to_string(&params.tags_any)?)
+            .push(") AS filter_value ON column_value.value = filter_value.value)");
+    }
+    if let Some(metadata) = &params.metadata {
+        push_contains_object(query, "metadata", metadata, &mut 0);
+    }
+    if let Some(after) = keyset.after_sql() {
         query.push(" AND ");
         for part in after {
             match part {
                 JobListSqlPart::AfterId => {
-                    query.push_bind(params.keyset.after_id().expect("cursor has an ID"));
+                    query.push_bind(keyset.after_id().expect("cursor has an ID"));
                 }
                 JobListSqlPart::AfterTime => {
-                    query.push_bind(sqlite_time(
-                        params.keyset.after_time().expect("cursor has a time"),
-                    ));
+                    query.push_bind(sqlite_time(keyset.after_time().expect("cursor has a time")));
                 }
                 JobListSqlPart::Sql(sql) => {
                     query.push(sql);
@@ -945,74 +1010,24 @@ pub(crate) async fn list(
             }
         }
     }
-    if params.exclude_running {
-        query.push(" AND state != 'running'");
-    }
-    if !params.ids.is_empty() {
-        query.push(" AND id IN (");
-        let mut separated = query.separated(", ");
-        for id in params.ids {
-            separated.push_bind(id);
-        }
-        separated.push_unseparated(")");
-    }
-    if !params.kinds.is_empty() {
-        query.push(" AND kind IN (");
-        let mut separated = query.separated(", ");
-        for kind in params.kinds {
-            separated.push_bind(kind);
-        }
-        separated.push_unseparated(")");
-    }
-    if !params.priorities.is_empty() {
-        query.push(" AND priority IN (");
-        let mut separated = query.separated(", ");
-        for priority in params.priorities {
-            separated.push_bind(priority);
-        }
-        separated.push_unseparated(")");
-    }
-    if !params.queues.is_empty() {
-        query.push(" AND queue IN (");
-        let mut separated = query.separated(", ");
-        for queue in params.queues {
-            separated.push_bind(queue);
-        }
-        separated.push_unseparated(")");
-    }
-    if !params.states.is_empty() {
-        query.push(" AND state IN (");
-        let mut separated = query.separated(", ");
-        for state in params.states {
-            separated.push_bind(state.as_str());
-        }
-        separated.push_unseparated(")");
-    }
-    if let Some(metadata) = params.metadata {
-        push_contains_object(&mut query, "metadata", metadata, &mut 0);
-    }
-    for tag in params.tags_all {
-        query
-            .push(" AND EXISTS (SELECT 1 FROM json_each(json(tags)) WHERE value = ")
-            .push_bind(tag)
-            .push(")");
-    }
-    if !params.tags_any.is_empty() {
-        query.push(" AND EXISTS (SELECT 1 FROM json_each(json(tags)) WHERE value IN (");
-        let mut separated = query.separated(", ");
-        for tag in params.tags_any {
-            separated.push_bind(tag);
-        }
-        separated.push_unseparated("))");
-    }
-    query.push(" ORDER BY ").push(params.keyset.order_sql());
-    query.push(" LIMIT ").push_bind(params.limit);
+    Ok(())
+}
 
-    let records = query
-        .build_query_as::<JobRecord>()
-        .fetch_all(&mut *connection)
-        .await?;
-    records.into_iter().map(JobRecord::into_job).collect()
+/// Pushes a condition that `column` is one of `values`, or nothing if there
+/// are none.
+fn push_in<'values, T>(query: &mut QueryBuilder<Sqlite>, column: &str, values: &'values [T])
+where
+    &'values T: sqlx::Encode<'values, Sqlite> + sqlx::Type<Sqlite>,
+{
+    if values.is_empty() {
+        return;
+    }
+    query.push(format!(" AND {column} IN ("));
+    let mut separated = query.separated(", ");
+    for value in values {
+        separated.push_bind(value);
+    }
+    separated.push_unseparated(")");
 }
 
 /// Pushes conditions that the JSON object `source` (an SQL expression)
@@ -2287,12 +2302,9 @@ mod tests {
 
         let listed = list(
             &mut connection,
-            &ListJobs {
-                states: &[JobState::Completed],
-                tags_all: &["mail"],
-                limit: 10,
-                ..ListJobs::default()
-            },
+            &JobListParams::default()
+                .states([JobState::Completed])
+                .tags_all(["mail"]),
         )
         .await
         .unwrap();
