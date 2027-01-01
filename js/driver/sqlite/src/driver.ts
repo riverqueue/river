@@ -84,6 +84,7 @@ import {
   leaderAttemptReelect,
   leaderGet,
   leaderResign,
+  deleteJobs,
   listJobs,
   listJobsMetadataPage,
   loadClaimedJobs,
@@ -133,15 +134,6 @@ const NOTIFICATION_BATCH_SIZE = 256;
 const NOTIFICATION_TOPIC_CONTROL = "river_control";
 const NOTIFICATION_TOPIC_INSERT = "river_insert";
 const UNIQUE_NONCE_KEY = "river:unique_nonce";
-const NON_RUNNING_JOB_STATES = Object.freeze([
-  "available",
-  "cancelled",
-  "completed",
-  "discarded",
-  "pending",
-  "retryable",
-  "scheduled",
-] as const);
 const UNIQUE_STATE_MATCH_SQL = `
   CASE state
     WHEN 'available' THEN unique_states & (1 << 0)
@@ -705,43 +697,9 @@ export class SqliteRuntime implements RuntimeDriver<
       );
     }
 
-    const requestedStates = params.all
-      ? NON_RUNNING_JOB_STATES
-      : params.states.length === 0
-        ? NON_RUNNING_JOB_STATES
-        : params.states.filter((state) => state !== "running");
-    if (requestedStates.length === 0) return [];
-
-    return this.#write("job_delete_many", options, (database) => {
-      const jobs = listJobs(database, {
-        after: null,
-        ids: params.ids,
-        kinds: params.kinds,
-        limit: params.limit,
-        metadata: null,
-        priorities: params.priorities,
-        queues: params.queues,
-        sortDirection: "asc",
-        sortField: "id",
-        states: requestedStates,
-        tagsAll: [],
-        tagsAny: [],
-      });
-      if (jobs.length === 0) return [];
-
-      const statement = resultStatement(
-        database,
-        `DELETE FROM river_job
-         WHERE id = ? AND state != 'running'
-         RETURNING ${JOB_COLUMNS}`
-      );
-      const deleted: SqliteJobRow[] = [];
-      for (const job of jobs) {
-        const raw = statement.get(job.id);
-        if (raw !== undefined) deleted.push(decodeJobRowPartial(raw).job);
-      }
-      return deleted;
-    });
+    return this.#write("job_delete_many", options, (database) =>
+      deleteJobs(database, params)
+    );
   }
 
   /** @internal */

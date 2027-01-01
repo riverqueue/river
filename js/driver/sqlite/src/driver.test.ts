@@ -1025,6 +1025,50 @@ describe("SqliteDriver", () => {
     ).rejects.toThrow("requires a filter");
   });
 
+  test("deletes a batch with one statement, like Go", async () => {
+    const { database, driver } = await setup();
+    const jobs = (
+      await driver.jobInsertMany(
+        Array.from({ length: 10 }, (_, index) => ({
+          args: {},
+          finalizedAt: Temporal.Now.instant(),
+          kind: "delete_batch",
+          state: index % 2 === 0 ? "completed" : "discarded",
+        }))
+      )
+    ).map(({ job }) => job.id);
+    await transaction(database, async (tx) => {
+      const prepare = vi.spyOn(database, "prepare");
+      try {
+        const deleted = await driver.jobDeleteMany(
+          {
+            all: false,
+            ids: [],
+            kinds: [],
+            limit: 3,
+            priorities: [],
+            queues: [],
+            states: ["discarded", "running"],
+          },
+          { tx }
+        );
+        expect(deleted.map(({ id }) => id)).toEqual([
+          jobs[1],
+          jobs[3],
+          jobs[5],
+        ]);
+        expect(
+          prepare.mock.calls.filter(([sql]) => sql.includes("river_job"))
+        ).toHaveLength(1);
+      } finally {
+        prepare.mockRestore();
+      }
+    });
+    expect(
+      database.prepare("SELECT count(*) AS count FROM river_job").get()
+    ).toEqual({ count: 7 });
+  });
+
   test("claims due jobs atomically in priority order and honors queue pause", async () => {
     const { database, driver } = await setup();
     const now = Temporal.Now.instant().subtract({ seconds: 1 });

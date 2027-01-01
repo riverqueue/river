@@ -39,6 +39,12 @@ On SQLite, the kinds to claim are bound one by one rather than as a JSON array,
 and the query leaves out Go's `priority >= 0`, which every job meets. SQLite
 finds the jobs through the same index without it.
 
+## Changing jobs by hand
+
+On Postgres, an update has no CTE that locks the job first, because its one
+`UPDATE` checks the attempt again after it waits for a lock. It sets the output
+with `jsonb_set` after it merges metadata. The effects are the same.
+
 ## Job completion
 
 The queries are Go's `JobSetStateIfRunningMany` on Postgres, and

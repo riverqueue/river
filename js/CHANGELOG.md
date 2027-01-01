@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Postgres, deleting or retrying a job by ID while it starts, finishes, or is deleted now acts on the job's latest state. Previously, deleting a job that had just finished threw `JobRunningError`, and retrying it did nothing. [PR #1658](https://github.com/riverqueue/river/pull/1658).
+- Deleting a few jobs by state from a large Postgres table no longer reads the whole table. [PR #1658](https://github.com/riverqueue/river/pull/1658).
 - Inserting many jobs at once on Postgres no longer takes disproportionately longer with more jobs, including through the Prisma and Knex drivers. 10,000 jobs took six seconds, and now take half a second. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Fixed one stuck job with unusual data keeping every other stuck job from being rescued. This could happen with a rescue count in its metadata that wasn't a small whole number, a timestamp that SQLite couldn't read, or a retry date past the year 9999 on Postgres. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - The reindexer now goes on to the other indexes when it can't rebuild one, such as when a large index takes longer than `reindexerTimeout`. It also logs a warning when it skips an index because an earlier attempt left artifacts behind, which previously stopped that index from being rebuilt without any notice. [PR #1655](https://github.com/riverqueue/river/pull/1655).
