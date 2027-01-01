@@ -1410,6 +1410,14 @@ describe("PgDriver", () => {
     ).rejects.toThrow(/cannot be combined with filters/);
   });
 
+  it("schedules with every column of the fetching index, like Go", async () => {
+    await driver.jobSchedule({ max: 10 });
+
+    expect(pgClient.state.configs[0]!.text).toMatch(
+      /state IN \('retryable', 'scheduled'\)\s+AND priority >= 0\s+AND queue IS NOT NULL\s+AND scheduled_at <= /
+    );
+  });
+
   it("retries with an exact optional now value", async () => {
     pgClient.state.rows = [fakePgRow()];
     const now = Temporal.Instant.from("2026-08-30T12:01:00.000001Z");
