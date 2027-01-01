@@ -251,6 +251,9 @@ export async function jobSchedule(
   // claim the key again and conflict with the job that holds the unique slot.
   // That state's bit is cleared to prevent this. The key and its other states are
   // kept so that the job is still unique if it's retried.
+  //
+  // Every job meets the conditions on priority and queue, which let Postgres use
+  // the columns of the fetching index up to scheduled_at.
   const result = await db.query<PgScheduleRow>(
     "jobSchedule",
     {
@@ -259,6 +262,8 @@ export async function jobSchedule(
         SELECT id, state, unique_key, unique_states, priority, scheduled_at
         FROM ${jobTable}
         WHERE state IN ('retryable', 'scheduled')
+          AND priority >= 0
+          AND queue IS NOT NULL
           AND scheduled_at <= coalesce($1::timestamptz, now())
         ORDER BY priority ASC, scheduled_at ASC, id ASC
         LIMIT $3::int
