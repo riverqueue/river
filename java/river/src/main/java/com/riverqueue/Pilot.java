@@ -59,6 +59,15 @@ public interface Pilot {
     return insert;
   }
 
+  /**
+   * Returns services that River runs while this client leads, each on its own thread, so that a
+   * slow one doesn't delay the others. Called once when the client starts, unless its leadership is
+   * disabled.
+   */
+  default List<MaintenanceService> maintenanceServices(Client river) {
+    return List.of();
+  }
+
   default void producer(Connection connection, Client.Driver driver, Producer producer)
       throws Exception {}
 
@@ -95,6 +104,31 @@ public interface Pilot {
       Set<String> kinds,
       java.util.function.Function<Job<JsonNode>, java.time.Duration> timeout,
       RetryPolicy retryPolicy) {}
+
+  /** A service that runs for as long as its client leads. */
+  interface MaintenanceService {
+    /** Identifies the service in reported errors. */
+    String name();
+
+    /**
+     * Runs until the term ends. River reports a service that fails or returns before then, and
+     * starts it again at the next leadership check.
+     *
+     * <p>When the client leads again, none of its leader's work starts until all of the last term's
+     * services have returned. {@link RunHandle#stop()} waits for them too, so a service must return
+     * soon after its term ends.
+     */
+    void run(Term term) throws Exception;
+  }
+
+  /** One continuous period in which a client leads. */
+  interface Term {
+    /** Returns false for good once the client loses leadership or starts to stop. */
+    boolean active();
+
+    /** Waits for the duration or until the term ends, and returns whether it's still active. */
+    boolean sleep(java.time.Duration duration) throws InterruptedException;
+  }
 
   record Claim(
       String clientId,
