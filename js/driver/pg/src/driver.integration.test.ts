@@ -3779,16 +3779,16 @@ describe("PgDriver integration", () => {
       );
       if (timeoutMs === undefined) {
         abort.abort(new Error("client is stopping"));
-      } else {
-        await vi.waitFor(async () => {
-          const running = await pool.query(
-            `SELECT 1 FROM pg_stat_activity
-             WHERE state = 'active' AND query LIKE $1`,
-            [`/* river:reindex */%${table}_index%`]
-          );
-          expect(running.rowCount).toBe(0);
-        }, 4_000);
       }
+      // Once this transaction ends, the rebuild could still finish.
+      await vi.waitFor(async () => {
+        const running = await pool.query(
+          `SELECT 1 FROM pg_stat_activity
+           WHERE state = 'active' AND query LIKE $1`,
+          [`/* river:reindex */%${table}_index%`]
+        );
+        expect(running.rowCount).toBe(0);
+      }, 4_000);
       await writer.query("ROLLBACK");
       expect(await reindex).toBeInstanceOf(Error);
       expect(await artifacts()).toEqual([]);
