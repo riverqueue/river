@@ -28,22 +28,15 @@ type DefaultClientRetryPolicy struct {
 	timeNowFunc func() time.Time
 }
 
-// NextRetry gets the next retry given for the given job, accounting for when it
-// was last attempted and what attempt number that was. Reschedules using a
-// basic exponential backoff of `ATTEMPT^4`, so after the first failure a new
-// try will be scheduled in 1 seconds, 16 seconds after the second, 1 minute and
-// 21 seconds after the third, etc.
+// NextRetry gets the next retry for the given job. The base delay is
+// failureCount^4 seconds, where failureCount is one more than the number of
+// recorded errors (len(job.Errors)+1), so snoozes do not affect the schedule.
+// The actual delay includes up to 10% jitter in either direction. For example,
+// after the second failure (failureCount 2, base 16 seconds) the delay is
+// approximately 14.4 to 17.6 seconds.
 //
-// Snoozes do not count as attempts and do not influence retry behavior.
-// Earlier versions of River would allow the attempt to increment each time a
-// job was snoozed. Although this has been changed and snoozes now decrement the
-// attempt count, we can maintain the same retry schedule even for pre-existing
-// jobs by using the number of errors instead of the attempt count. This ensures
-// consistent behavior across River versions.
-//
-// At degenerately high retry counts (>= 310) the policy starts adding the
-// equivalent of the maximum of time.Duration to each retry, about 292 years.
-// The schedule is no longer exponential past this point.
+// The delay is capped at the maximum Go time.Duration (about 292 years). Once
+// the base delay reaches the cap, the scheduled delay stays at the cap.
 func (p *DefaultClientRetryPolicy) NextRetry(job *rivertype.JobRow) time.Time {
 	return retrypolicy.NextRetryAt(p.timeNowUTC(), job)
 }

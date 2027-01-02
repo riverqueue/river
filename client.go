@@ -398,7 +398,7 @@ type Config struct {
 
 	// RetryPolicy is a configurable retry policy for the client.
 	//
-	// Defaults to DefaultRetryPolicy.
+	// Defaults to [DefaultClientRetryPolicy].
 	RetryPolicy ClientRetryPolicy
 
 	// Schema is a non-standard Schema where River tables are located. All table
