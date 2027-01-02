@@ -1030,11 +1030,11 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 							continue
 						}
 
-						return fmt.Errorf("error setting job metadata: %w", err)
+						return fmt.Errorf("error setting job metadata: %w", interpretError(err))
 					}
 					row = (*dbsqlc.JobSetStateIfRunningRow)(metadataRow)
 				} else {
-					return fmt.Errorf("error setting job state: %w", err)
+					return fmt.Errorf("error setting job state: %w", interpretError(err))
 				}
 			}
 			// A job whose row can't be fully decoded is still returned (with
@@ -1530,7 +1530,7 @@ func (t *ExecutorTx) Commit(ctx context.Context) error {
 		defer t.releaseConnFunc()
 	}
 	// unfortunately, `database/sql` does not take a context ...
-	return t.tx.Commit()
+	return interpretError(t.tx.Commit())
 }
 
 func (t *ExecutorTx) Rollback(ctx context.Context) error {
@@ -1605,7 +1605,7 @@ func interpretError(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return rivertype.ErrNotFound
 	}
-	return err
+	return riverdriver.InterpretSQLiteError(err)
 }
 
 type templateReplaceWrapper struct {

@@ -47,6 +47,7 @@ func Exercise[TTx any](ctx context.Context, t *testing.T,
 	exerciseJobDelete(ctx, t, driverWithSchema, executorWithTx)
 	exerciseLeader(ctx, t, executorWithTx)
 	exerciseQueue(ctx, t, driverWithSchema, executorWithTx)
+	exerciseStatementError(ctx, t, driverWithSchema)
 }
 
 const testClientID = "test-client-id"

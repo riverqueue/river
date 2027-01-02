@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { Client } from "./client.js";
 import type {
+  DatabaseFailure,
   DriverInsertResult,
   JobCompletionCommand,
   JobCompletionResult,
@@ -51,6 +52,13 @@ import type { QueueRuntimeDiagnostics } from "./runtime.js";
 import { cancel, snooze, Workers } from "./worker.js";
 import type { WorkExecutor } from "./worker.js";
 
+/** A failure to complete jobs, and how the fake driver classifies it. */
+class CompletionError extends Error {
+  constructor(readonly failure?: DatabaseFailure) {
+    super("completion failed");
+  }
+}
+
 class FakeRuntimeDriver implements RuntimeDriver {
   declare readonly "~river"?: {
     readonly capability: "runtime";
@@ -67,8 +75,12 @@ class FakeRuntimeDriver implements RuntimeDriver {
 
   readonly completions: JobCompletionCommand[] = [];
   readonly completionBatches: JobCompletionCommand[][] = [];
+  /** The jobs of each completion call, whether or not it failed. */
+  readonly completionAttempts: bigint[][] = [];
   completionCalls = 0;
   completionError: Error | undefined;
+  /** Limits `completionError` to calls with this job. */
+  completionErrorJob: bigint | undefined;
   completionGate: Promise<void> | undefined;
   completionOverride:
     ((command: JobCompletionCommand) => JobCompletionResult) | undefined;
@@ -105,6 +117,10 @@ class FakeRuntimeDriver implements RuntimeDriver {
   notificationReadyGate: Promise<void> | undefined;
   leadershipResignRequests = 0;
   leadershipResignTransaction: unknown;
+
+  databaseFailure(error: unknown): DatabaseFailure | undefined {
+    return error instanceof CompletionError ? error.failure : undefined;
+  }
 
   jobCancel(): JobRow | null {
     return this.cancelled;
@@ -149,6 +165,7 @@ class FakeRuntimeDriver implements RuntimeDriver {
     options?: { readonly signal?: AbortSignal }
   ): Promise<readonly JobCompletionResult[]> {
     this.completionCalls += 1;
+    this.completionAttempts.push(commands.map(({ id }) => id));
     this.completionSignals.push(options?.signal);
     if (this.completionFailures > 0) {
       this.completionFailures -= 1;
@@ -159,7 +176,13 @@ class FakeRuntimeDriver implements RuntimeDriver {
       });
     }
     await this.completionGate;
-    if (this.completionError !== undefined) throw this.completionError;
+    if (
+      this.completionError !== undefined &&
+      (this.completionErrorJob === undefined ||
+        commands.some(({ id }) => id === this.completionErrorJob))
+    ) {
+      throw this.completionError;
+    }
     this.completionBatches.push([...commands]);
     this.completions.push(...commands);
     return commands.map(
@@ -436,6 +459,38 @@ function fakeJob(kind = "test", id = 101n): JobRow {
     uniqueKey: null,
     uniqueStates: null,
   };
+}
+
+/** Start a client that works the driver's jobs and completes them together. */
+async function startCompleting(
+  driver: FakeRuntimeDriver,
+  work: (context: { readonly job: JobRow }) => Promise<void> | void = () =>
+    undefined
+) {
+  const metrics: RiverMetric[] = [];
+  const timer = new FakeTimer();
+  const client = new Client(driver, {
+    clientId: "runtime-test",
+    completionBatchSize: driver.claim.length,
+    completionFlushInterval: { milliseconds: 1 },
+    hooks: {
+      onMetric: (metric) => {
+        if (metric.name.startsWith("job_completion_")) metrics.push(metric);
+      },
+    },
+    leaderElectionDisabled: true,
+    logger: false,
+    queues: {
+      default: {
+        fetchCooldown: { milliseconds: 1 },
+        maxWorkers: driver.claim.length,
+        pollInterval: { milliseconds: 5 },
+      },
+    },
+    workers: new Workers().add(defineJob({ kind: "test" }), work),
+  });
+  overrideRuntimeTiming(client, { random: () => 0.5, timer });
+  return { metrics, run: await client.start(), timer };
 }
 
 describe("Client runtime", () => {
@@ -792,13 +847,10 @@ describe("Client runtime", () => {
     await run.stop();
   });
 
-  it("drops a non-retryable completion batch and keeps working", async () => {
+  it("drops a rejected completion and keeps working", async () => {
     const driver = new FakeRuntimeDriver();
     driver.claim = [fakeJob("test", 1n)];
-    driver.completionError = new DatabaseOperationError("constraint failed", {
-      backend: "fake",
-      operation: "jobCompleteMany",
-    });
+    driver.completionError = new CompletionError("rejected_value");
     const logs: LogEntry[] = [];
     const metrics: RiverMetric[] = [];
     const timer = new FakeTimer();
@@ -824,13 +876,12 @@ describe("Client runtime", () => {
     await waitUntil(() =>
       metrics.some(({ name }) => name === "job_completion_dropped")
     );
-    // Go's completer makes three bounded attempts before giving up.
-    expect(driver.completionCalls).toBe(3);
+    expect(driver.completionCalls).toBe(1);
     expect(run.state).toBe("running");
     expect(run.diagnostics.pendingCompletions).toBe(0);
     expect(logs.filter(({ level }) => level === "error")).toEqual([
       expect.objectContaining({
-        attributes: { error: "constraint failed", jobs: 1 },
+        attributes: { error: "completion failed", jobId: "1", jobs: 1 },
         message: expect.stringContaining("dropped completions"),
       }),
     ]);
@@ -845,6 +896,122 @@ describe("Client runtime", () => {
       count: 1,
       name: "job_completion_dropped",
     });
+  });
+
+  it("saves the other completions of a batch with a rejected one", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [1n, 2n, 3n, 4n].map((id) => fakeJob("test", id));
+    driver.completionError = new CompletionError("rejected_value");
+    driver.completionErrorJob = 3n;
+    const { metrics, run, timer } = await startCompleting(driver);
+
+    await waitUntil(() => driver.completions.length === 3);
+    await run.stop();
+
+    expect(driver.completions.map(({ id }) => id)).toEqual([1n, 2n, 4n]);
+    // Waiting wouldn't help the rejected one, and would hold up the others.
+    expect(timer.delays).toEqual([]);
+    expect(metrics).toContainEqual({
+      count: 1,
+      name: "job_completion_dropped",
+    });
+  });
+
+  it("keeps a batch whole until the database is available again", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob("test", 1n), fakeJob("test", 2n)];
+    driver.completionError = new CompletionError();
+    const { metrics, run } = await startCompleting(driver);
+
+    await waitUntil(
+      () =>
+        metrics.filter(({ name }) => name === "job_completion_requeued")
+          .length >= 2
+    );
+    driver.completionError = undefined;
+    await waitUntil(() => driver.completions.length === 2);
+    await run.stop();
+
+    for (const ids of driver.completionAttempts) expect(ids).toEqual([1n, 2n]);
+    expect(metrics).not.toContainEqual(
+      expect.objectContaining({ name: "job_completion_dropped" })
+    );
+  });
+
+  it("saves other completions while one job's row is locked", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [1n, 2n, 3n, 4n].map((id) => fakeJob("test", id));
+    driver.completionError = new CompletionError("timed_out");
+    driver.completionErrorJob = 2n;
+    const { run } = await startCompleting(driver);
+
+    await waitUntil(() => driver.completions.length === 3);
+    expect(driver.completions.map(({ id }) => id)).toEqual([1n, 3n, 4n]);
+    driver.completionError = undefined;
+    await waitUntil(() => driver.completions.length === 4);
+    await run.stop();
+  });
+
+  it("retries a locked job's completion on its own, once each time", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [1n, 2n].map((id) => fakeJob("test", id));
+    driver.completionError = new CompletionError("timed_out");
+    driver.completionErrorJob = 1n;
+    const { metrics, run } = await startCompleting(driver);
+
+    await waitUntil(() => metrics.length > 0);
+    driver.claim = [3n, 4n].map((id) => fakeJob("test", id));
+    await waitUntil(() => driver.completions.length === 3);
+    driver.completionError = undefined;
+    await waitUntil(() => driver.completions.length === 4);
+    await run.stop();
+
+    const [, ...retries] = driver.completionAttempts.filter((ids) =>
+      ids.includes(1n)
+    );
+    // It's requeued after each retry but the last.
+    expect(retries).toEqual(Array(metrics.length + 1).fill([1n]));
+  });
+
+  it("drops a locked job's completion after three attempts when it stops", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [1n, 2n].map((id) => fakeJob("test", id));
+    driver.completionError = new CompletionError("timed_out");
+    driver.completionErrorJob = 2n;
+    const { metrics, run, timer } = await startCompleting(driver);
+
+    await waitUntil(() => metrics.length > 0);
+    await run.stop();
+
+    expect(driver.completions.map(({ id }) => id)).toEqual([1n]);
+    expect(timer.delays).toEqual([1_000, 2_000]);
+    expect(metrics.at(-1)).toEqual({
+      count: 1,
+      name: "job_completion_dropped",
+    });
+  });
+
+  it("saves completions that arrive while it stops with a locked job", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [1n, 2n].map((id) => fakeJob("test", id));
+    driver.completionError = new CompletionError("timed_out");
+    driver.completionErrorJob = 1n;
+    const work = Promise.withResolvers<undefined>();
+    const { metrics, run } = await startCompleting(driver, ({ job }) =>
+      job.id === 2n ? work.promise : undefined
+    );
+
+    await waitUntil(() => metrics.length > 0);
+    const attempt = Promise.withResolvers<undefined>();
+    driver.completionGate = attempt.promise;
+    await waitUntil(() => run.diagnostics.completionQueries === 1);
+    const stopping = run.stop();
+    work.resolve(undefined);
+    await waitUntil(() => run.diagnostics.pendingCompletions === 2);
+    attempt.resolve(undefined);
+    await stopping;
+
+    expect(driver.completions.map(({ id }) => id)).toEqual([2n]);
   });
 
   it("requeues retryable completion failures until persistence recovers", async () => {
@@ -1047,7 +1214,7 @@ describe("Client runtime", () => {
     driver.claim = Array.from({ length: 6 }, (_, index) =>
       fakeJob("test", BigInt(index + 1))
     );
-    driver.completionError = new Error("driver invariant broke");
+    driver.completionError = new CompletionError("rejected_value");
     const timer = new FakeTimer();
     const definition = defineJob({ kind: "test" });
     const client = new Client(driver, {
@@ -1065,7 +1232,7 @@ describe("Client runtime", () => {
 
     // Six attempts through a two-item completion capacity can only finish if
     // every dropped batch releases its ownership.
-    await waitUntil(() => driver.completionCalls === 18);
+    await waitUntil(() => driver.completionCalls === 6);
     await waitUntil(
       () =>
         run.diagnostics.activeAttempts === 0 &&

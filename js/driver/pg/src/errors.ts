@@ -2,8 +2,11 @@ import {
   BackendMismatchError,
   ConfigurationError,
   DatabaseOperationError,
+  LifecycleError,
   UnsupportedCapabilityError,
 } from "riverqueue";
+import type { DatabaseFailure } from "riverqueue/unstable-driver";
+import type { Pool } from "pg";
 
 /** Backend name recorded on Postgres errors. */
 const POSTGRES_BACKEND = "postgres";
@@ -20,6 +23,28 @@ export function databaseError(
     operation,
     retryable: cause !== undefined && isRetryablePostgresError(cause),
   });
+}
+
+/**
+ * A failure to get a connection from `pool` for an operation, or to keep it: a
+ * {@link LifecycleError} once the application has closed the pool, and
+ * otherwise retryable, whatever the connection failed with.
+ */
+export function connectionError(
+  operation: string,
+  pool: Pick<Pool, "ending">,
+  cause: unknown
+): DatabaseOperationError | LifecycleError {
+  const details = { backend: POSTGRES_BACKEND, operation };
+  return pool.ending
+    ? new LifecycleError(`the pool was closed while ${operation} ran`, {
+        cause,
+        details,
+      })
+    : new DatabaseOperationError(
+        `Postgres operation ${operation} could not reach the database`,
+        { ...details, cause, retryable: true }
+      );
 }
 
 /** What went wrong, as Postgres described it when it did. */
@@ -100,19 +125,62 @@ const TRANSIENT_SQLSTATES: ReadonlySet<string> = new Set([
 /**
  * Whether Postgres itself reported a failure, which means that the statement
  * has ended. Otherwise it may still be running, such as after node-postgres's
- * `query_timeout`, which ends only the client's wait. Socket errors have codes
- * such as `EPIPE`, and no SQLSTATE starts with an E.
+ * `query_timeout`, which ends only the client's wait.
  */
 export function isServerError(value: unknown): boolean {
-  let current = value;
-  for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
-    const { code } = current as { readonly code?: unknown };
+  return sqlState(value) !== undefined;
+}
+
+/**
+ * The SQLSTATE that Postgres reported a failure with. Socket errors have codes
+ * such as `EPIPE`, and no SQLSTATE starts with an E.
+ */
+function sqlState(value: unknown): string | undefined {
+  for (const error of causeChain(value)) {
+    const { code } = error as { readonly code?: unknown };
     if (typeof code === "string" && /^(?!E)[0-9A-Z]{5}$/.test(code)) {
-      return true;
+      return code;
     }
+  }
+  return undefined;
+}
+
+/** An error and its causes, outermost first. */
+function causeChain(value: unknown): Error[] {
+  const errors: Error[] = [];
+  let current = value;
+  while (errors.length < 8 && current instanceof Error) {
+    errors.push(current);
     current = current.cause;
   }
-  return false;
+  return errors;
+}
+
+/**
+ * SQLSTATE classes of errors that can be the fault of one value: 22 (data
+ * exception), 23 (constraint violation), 44 (check option violation), 54
+ * (program limit, such as JSON that's too deep), and P0 (raised by a trigger
+ * or function).
+ */
+const REJECTED_VALUE_SQLSTATE = /^(?:22|23|44|54|P0)/;
+
+/** SQLSTATEs of `lock_timeout` and `statement_timeout`. */
+const TIMED_OUT_SQLSTATE = /^(?:55P03|57014)$/;
+
+/** What Postgres's error, if there's one in `error`, says about its statement. */
+export function databaseFailure(error: unknown): DatabaseFailure | undefined {
+  const code = sqlState(error);
+  if (code === undefined) {
+    // node-postgres joins an array parameter's values to one string, which V8
+    // limits to about 512 MB.
+    const tooLong = causeChain(error).some(
+      (cause) =>
+        cause instanceof RangeError && cause.message === "Invalid string length"
+    );
+    return tooLong ? "rejected_value" : undefined;
+  }
+  if (REJECTED_VALUE_SQLSTATE.test(code)) return "rejected_value";
+  return TIMED_OUT_SQLSTATE.test(code) ? "timed_out" : undefined;
 }
 
 /**

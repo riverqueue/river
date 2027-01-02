@@ -128,6 +128,7 @@ export {
 } from "./unique-bitmask.js";
 export type {
   BackendResult,
+  DatabaseFailure,
   DriverAttemptError,
   DriverInsertResult,
   InsertDriver,

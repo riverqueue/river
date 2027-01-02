@@ -15,6 +15,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.Properties;
+import java.util.stream.Stream;
 import javax.sql.DataSource;
 
 /** JDBC integration; applications may supply their existing connection pool. */
@@ -182,6 +183,38 @@ public final class Database {
       statement.setQueryTimeout((int) timeout.toSeconds());
   }
 
+  /** Classifies the error of a failed statement, which may be wrapped in others. */
+  Failure failure(Throwable error) {
+    for (; error != null; error = error.getCause())
+      if (error instanceof SQLException sql)
+        return dialect == Dialect.POSTGRES ? postgresFailure(sql) : sqliteFailure(sql);
+    return Failure.OTHER;
+  }
+
+  private static Failure postgresFailure(SQLException error) {
+    String state = error.getSQLState();
+    if (state == null) return Failure.OTHER;
+    // Lock not available, and query canceled.
+    if (state.equals("55P03") || state.equals("57014")) return Failure.TIMED_OUT;
+    // Classes for data, constraints, check options, program limits such as the depth of JSON, and
+    // errors that a trigger or function raised.
+    return Stream.of("22", "23", "44", "54", "P0").anyMatch(state::startsWith)
+        ? Failure.REJECTED
+        : Failure.OTHER;
+  }
+
+  private static Failure sqliteFailure(SQLException error) {
+    return switch (error.getErrorCode() & 0xff) {
+      // ERROR is the code for malformed JSON, but also for a missing table or column.
+      case 1 ->
+          error.getMessage() != null && error.getMessage().contains("no such ")
+              ? Failure.OTHER
+              : Failure.REJECTED;
+      case 18, 19, 20 -> Failure.REJECTED; // TOOBIG, CONSTRAINT, and MISMATCH.
+      default -> Failure.OTHER;
+    };
+  }
+
   /** Formats a duration the way each dialect's queries expect it. */
   Object interval(Duration value) {
     double seconds = value.toNanos() / 1e9;
@@ -220,5 +253,15 @@ public final class Database {
   public enum Dialect {
     POSTGRES,
     SQLITE
+  }
+
+  /** What made a statement fail. */
+  enum Failure {
+    /** The database rejected a value, such as a null character, and would do so again. */
+    REJECTED,
+    /** A statement or lock timeout, which may be due to one locked row, and is temporary. */
+    TIMED_OUT,
+    /** Anything else would affect other statements too, such as a lost connection. */
+    OTHER
   }
 }

@@ -414,7 +414,7 @@ RSpec.shared_examples "superseded attempt results" do
 
     expect(@driver.job_complete(id: row.id, expected_job: claimed, finalized_at: Time.now.utc)).to be_nil
     expect(@driver.job_delete_if_running(row.id, expected_job: claimed)).to be(false)
-    expect(@driver.job_complete(id: row.id, expected_job: current, finalized_at: Time.now.utc)).to eq(:cancelled)
     expect(@driver.job_delete_if_running(row.id, expected_job: current)).to eq(:cancelled)
+    expect(@driver.job_complete(id: row.id, expected_job: current, finalized_at: Time.now.utc).state).to eq("completed")
   end
 end

@@ -9,8 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ⚠️ River no longer supports Postgres 14, which the Postgres project [stopped supporting](https://www.postgresql.org/support/versioning/) on November 12, 2026. The minimum version is now Postgres 15. Upgrade to it or a newer version, because River is no longer tested on Postgres 14. [PR #1674](https://github.com/riverqueue/river/pull/1674).
 
+### Changed
+
+- Database errors that River returns may now be wrapped. If you check for one such as `*pgconn.PgError`, use `errors.As` instead of a type assertion. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+
 ### Fixed
 
+- Fixed finished jobs staying `running`, and later being worked again, because the database rejected another job's result. [PR #1656](https://github.com/riverqueue/river/pull/1656).
+
+  River saves results in batches, so one result that couldn't be saved held up every job that finished around the same time. For example, Postgres can't store a null character (`\u0000`) in an error message or in output recorded with `RecordOutput`. Now only that result is dropped, and an error is logged. Its job stays `running` until it's rescued. Likewise, if a locked row makes Postgres reach `statement_timeout` or `lock_timeout`, only that job's result has to wait.
+- Fixed the client not stopping while the database was unavailable if 100 or more jobs' results were waiting to be saved. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - Fixed a stuck job with unusual values preventing every stuck job from being rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 
   This affected jobs whose metadata isn't a JSON object, or contains a `cancel_attempted_at` that isn't a time. On Postgres, it also affected jobs whose `river:rescue_count` was changed to a number that isn't an integer or is too large, and on SQLite, jobs with a timestamp that isn't valid. The rescuer now treats a job whose metadata it can't read as not cancelled, and skips one whose timestamps it can't read. An invalid timestamp on SQLite no longer prevents other jobs from being fetched or scheduled either.

@@ -236,7 +236,7 @@ describe("CompletionBatcher properties", () => {
               flushIntervalMs: 0,
               maxPendingItems: batchSize * pendingFactor,
               onPersistFailure: () => real.failureAction,
-              persist: (items) => {
+              persist: (items, _signal, progress) => {
                 // A second concurrent query starts only for a full batch.
                 if (calls.length > 0 && items.length !== batchSize) {
                   violations.push(
@@ -250,9 +250,12 @@ describe("CompletionBatcher properties", () => {
                 if (items.length > batchSize) {
                   violations.push(`batch of ${items.length} exceeds its size`);
                 }
-                return new Promise((resolve, reject) => {
-                  calls.push({ items, reject, resolve });
-                });
+                const results = new Promise<ReadonlyMap<string, string>>(
+                  (resolve, reject) => {
+                    calls.push({ items, reject, resolve });
+                  }
+                );
+                return results.then(progress.persisted);
               },
             }),
             calls,

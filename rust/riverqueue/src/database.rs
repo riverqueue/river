@@ -111,6 +111,7 @@ async fn run_to_completion<T: Send + 'static>(
 }
 
 pub(crate) mod erased;
+mod failure;
 #[cfg(feature = "postgres")]
 pub(crate) mod postgres_capabilities;
 #[cfg(feature = "sqlite")]
@@ -120,6 +121,7 @@ use crate::__private::DatabaseConnection;
 pub(crate) use erased::{
     Database, DatabaseInner, ErasedExecutor, ErasedTransaction, ExecutorInner,
 };
+pub(crate) use failure::FailureKind;
 pub(crate) use private::DatabaseExecutorSealed as DatabaseExecutor;
 
 /// The database a [`Client`](crate::Client) was built with, from

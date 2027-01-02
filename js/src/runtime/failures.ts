@@ -1,12 +1,15 @@
 /**
  * Encoding and classification of errors raised while running jobs.
  */
+import type { DatabaseFailure, RuntimeDriver } from "../driver.js";
 import {
   BackendMismatchError,
   ConfigurationError,
+  DatabaseOperationError,
   ExtensionError,
   RiverError,
   UnsupportedCapabilityError,
+  ValidationError,
 } from "../errors.js";
 
 /**
@@ -76,6 +79,25 @@ export function isPermanentRuntimeError(error: unknown): boolean {
 }
 
 /**
+ * Why saving results failed: what the driver says, or a rejected value for
+ * River's own error about one. Undefined for any other failure, which is taken
+ * to be an unavailable database.
+ */
+export function completionFailure(
+  driver: RuntimeDriver,
+  error: unknown
+): DatabaseFailure | undefined {
+  let current = error;
+  for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
+    if (current instanceof ValidationError) return "rejected_value";
+    // A driver's error has one as its cause when a stored row is invalid.
+    if (current instanceof DatabaseOperationError) break;
+    current = current.cause;
+  }
+  return driver.databaseFailure?.(error);
+}
+
+/**
  * One-line operator description of an error and its `cause` chain, including
  * backend codes such as a Postgres SQLSTATE, for background-failure logs.
  */
@@ -108,9 +130,12 @@ export function describeError(error: unknown): string {
   return truncate(parts.join(": "), 4_096);
 }
 
-/** Cut `value` to at most `length` UTF-16 code units. */
+/**
+ * Cut `value` to at most `length` UTF-16 code units. Half of a surrogate pair,
+ * which neither database stores, becomes U+FFFD, as Go writes invalid text.
+ */
 export function truncate(value: string, length: number): string {
-  return value.length <= length ? value : value.slice(0, length);
+  return value.slice(0, length).toWellFormed();
 }
 
 /** Run a lifecycle hook, wrapping any failure in an `ExtensionError`. */

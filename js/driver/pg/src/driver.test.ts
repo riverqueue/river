@@ -7,6 +7,7 @@ import {
   Client as RiverClient,
   ConfigurationError,
   defineJob,
+  ExtensionError,
   isExactJsonNumber,
   type Client as RiverClientType,
   Workers,
@@ -775,12 +776,97 @@ describe("PgDriver", () => {
     await vi.waitFor(() => expect(releaseQuery).toBeTypeOf("function"));
     leased.emit("error", failure);
 
-    await expect(operation).rejects.toBe(failure);
+    await expect(operation).rejects.toMatchObject({
+      cause: failure,
+      retryable: true,
+    });
     expect(leased.release).toHaveBeenCalledWith(true);
     expect(leased.listenerCount("error")).toBe(1);
     leased.emit("end");
     expect(leased.listenerCount("error")).toBe(0);
     releaseQuery();
+  });
+
+  it.each([
+    { expected: { name: "DatabaseOperationError", retryable: true } },
+    { ending: true, expected: { name: "LifecycleError", retryable: false } },
+  ])(
+    "reports that it can't connect to save a result (pool closed: $ending)",
+    async ({ ending = false, expected }) => {
+      const failure = new Error("no connection");
+      const pool = {
+        ...mockPgClient(),
+        connect: () => Promise.reject(failure),
+        ending,
+        idleCount: 0,
+        options: { max: 4 },
+        totalCount: 0,
+      } as unknown as Pool;
+      await expect(
+        testPgDriver(pool).jobCompleteMany(
+          [
+            {
+              attempt: 1,
+              attemptedBy: "worker",
+              error: null,
+              finalizedAt: CREATED_AT,
+              id: 1n,
+              kind: "complete",
+              metadata: {},
+              output: null,
+              outputSet: false,
+              scheduledAt: null,
+            },
+          ],
+          { signal: new AbortController().signal }
+        )
+      ).rejects.toMatchObject({ ...expected, cause: failure });
+    }
+  );
+
+  it.each([
+    ["22P05", "rejected_value"],
+    ["23514", "rejected_value"],
+    ["44000", "rejected_value"],
+    ["54001", "rejected_value"],
+    ["P0001", "rejected_value"],
+    ["55P03", "timed_out"],
+    ["57014", "timed_out"],
+    ["08006", undefined],
+    ["25006", undefined],
+    ["40P01", undefined],
+    ["42P01", undefined],
+    ["53300", undefined],
+    ["57P01", undefined],
+    ["EPIPE", undefined],
+  ])("classifies an error with code %s as %s", (code, expected) => {
+    const driver = testPgDriver(asPoolClient(mockPgClient()));
+    const error = Object.assign(new Error("failed"), { code });
+    expect(driver.databaseFailure(error)).toBe(expected);
+  });
+
+  it("classifies an error that a pilot wrapped", () => {
+    const driver = testPgDriver(asPoolClient(mockPgClient()));
+    const cause = Object.assign(new Error("failed"), { code: "22P05" });
+    const error = new ExtensionError("pilot failed", { cause });
+    expect(driver.databaseFailure(error)).toBe("rejected_value");
+  });
+
+  it("classifies values that are too long together as rejected", () => {
+    const driver = testPgDriver(asPoolClient(mockPgClient()));
+    let error: unknown;
+    try {
+      "x".repeat(2 ** 30);
+    } catch (thrown: unknown) {
+      error = thrown;
+    }
+    expect(driver.databaseFailure(error)).toBe("rejected_value");
+  });
+
+  it("doesn't know why node-postgres itself stopped waiting", () => {
+    const driver = testPgDriver(asPoolClient(mockPgClient()));
+    const error = new Error("Query read timeout");
+    expect(driver.databaseFailure(error)).toBeUndefined();
   });
 
   it("cancels an aborted completion statement on another connection", async () => {

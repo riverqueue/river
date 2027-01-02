@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Job operations obtained from {@link Client#jobs()}. Connection-first overloads use the caller's
@@ -51,43 +52,44 @@ public final class Jobs {
         });
   }
 
-  /** Completes a running attempt in the caller's transaction, preserving its argument type. */
+  /**
+   * Completes a running attempt in the caller's transaction, preserving its argument type. Throws
+   * {@link RiverException} with code {@code REJECTED} if another attempt has started since.
+   */
   public <A> Job<A> complete(Connection connection, Job<A> job) {
     return complete(connection, job, java.util.Map.of());
   }
 
-  /** Completes a running attempt and merges metadata in the caller's transaction. */
+  /**
+   * Completes a running attempt and merges metadata in the caller's transaction. Throws {@link
+   * RiverException} with code {@code REJECTED} if another attempt has started since.
+   */
   public <A> Job<A> complete(Connection connection, Job<A> job, Object metadata) {
     Objects.requireNonNull(job, "job");
     if (job.state() != Job.State.RUNNING) throw new IllegalArgumentException("Job must be running");
-    var updates = metadata == null ? Json.object() : Json.tree(metadata);
-    if (!updates.isObject()) throw new IllegalArgumentException("Metadata must be a JSON object");
+    var tree = metadata == null ? Json.object() : Json.tree(metadata);
+    if (!(tree instanceof ObjectNode updates))
+      throw new IllegalArgumentException("Metadata must be a JSON object");
     return river.transaction(
         connection,
         c -> {
-          try (var statement =
-                  Sql.prepare(
-                      c,
-                      Sql.query(river.database(), "complete"),
-                      "completed",
-                      river.database().timestamp(clock.instant()),
-                      null,
-                      "{}",
-                      Json.encode(updates),
-                      null,
-                      "completed",
-                      river.database().timestamp(clock.instant()),
-                      river.database().timestamp(job.scheduledAt()),
-                      job.attempt(),
-                      job.id(),
-                      job.attempt(),
-                      river.database().timestamp(job.attemptedAt()));
-              var rows = statement.executeQuery()) {
-            if (!rows.next()) return get(c, job.id()).mapArgs(ignored -> job.args());
-            var completed = river.read(rows);
-            river.pilot().afterStateChange(c, river.driver(), completed);
-            return completed.mapArgs(ignored -> job.args());
-          }
+          var outcome = JobSetState.completed(job, clock.instant(), updates);
+          var updated =
+              JobSetState.applyMany(river, c, List.of(outcome), river.queryTime(), null)
+                  .get(job.id());
+          if (updated == null)
+            throw new RiverException(
+                RiverException.Code.NOT_FOUND, "Job " + job.id() + " not found");
+          if (updated.failure() != null) throw updated.failure();
+          // A job on the expected attempt can't still be running. One that was never claimed isn't
+          // on another attempt either, and is returned like any other job that isn't running.
+          boolean superseded = outcome.isSuperseded(updated.job());
+          boolean claimed = updated.job().attempt() > 0 || updated.job().attemptedAt() != null;
+          if (updated.job().state() == Job.State.RUNNING || claimed && superseded)
+            throw new RiverException(
+                RiverException.Code.REJECTED, "Job attempt is no longer current");
+          if (!superseded) river.pilot().afterStateChange(c, river.driver(), updated.job());
+          return updated.job().mapArgs(ignored -> job.args());
         });
   }
 
@@ -180,7 +182,9 @@ public final class Jobs {
     return river.transaction(
         connection,
         transaction -> {
-          try (var statement = Sql.prepare(transaction, Sql.query(river.database(), "get"), id);
+          try (var statement =
+                  Sql.prepareNamed(
+                      transaction, Sql.query(river.database(), "JobGetByID"), Sql.param("id", id));
               var rows = statement.executeQuery()) {
             if (!rows.next())
               throw new RiverException(RiverException.Code.NOT_FOUND, "Job " + id + " not found");

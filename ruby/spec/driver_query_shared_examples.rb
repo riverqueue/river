@@ -18,6 +18,19 @@ RSpec.shared_examples "driver query efficiency" do
     expect(claimed).to all(have_attributes(attempt: 1, attempted_by: ["test"], state: "running"))
   end
 
+  it "claims no more than the limit, whatever the plan" do
+    jobs = client.insert_many(Array.new(6) { River::InsertManyParams.new(args) }).map(&:job)
+    claimed = @driver.transaction do
+      if @driver.send(:runtime_postgres?)
+        # Leaves only a nested loop, which runs its inner side for each row.
+        %w[hashagg hashjoin material mergejoin sort].each { |node| @driver.send(:runtime_execute, "SET LOCAL enable_#{node} = off") }
+      end
+      @driver.job_get_available(queue: "default", max: 2, attempted_by: "test")
+    end
+
+    expect(claimed.map(&:id)).to match_array(jobs.first(2).map(&:id))
+  end
+
   it "claims each job once across concurrent batches" do
     jobs = client.insert_many(Array.new(20) { River::InsertManyParams.new(args) }).map(&:job)
     start = Queue.new

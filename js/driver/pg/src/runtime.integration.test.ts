@@ -587,6 +587,80 @@ describe("Postgres runtime resilience", () => {
     }
   });
 
+  it("saves the results batched with one that Postgres rejects", async () => {
+    const queue = `${filePrefix}_rejected`;
+    const job = defineJob({ kind: `${filePrefix}_rejected` });
+    const logs: LogEntry[] = [];
+    const client = new Client(new PgDriver(admin), {
+      completionBatchSize: 10,
+      completionFlushInterval: { milliseconds: 60_000 },
+      leaderElectionDisabled: true,
+      logger: recordingLogger(logs),
+      queues: { [queue]: { maxWorkers: 10 } },
+      workers: new Workers().add(job, ({ job: row }) => {
+        // Postgres can't store a NUL character.
+        if ((row.args as { bad: boolean }).bad)
+          throw new Error("bad \0 output");
+      }),
+    });
+    const inserted = await client.insertMany(
+      Array.from({ length: 10 }, (_, index) => ({
+        args: { bad: index === 6 },
+        job,
+        options: { queue },
+      }))
+    );
+    const run = await client.start();
+    try {
+      await waitFor(() => logs.some(({ level }) => level === "error"));
+    } finally {
+      await run.stop();
+    }
+
+    const states = await Promise.all(
+      inserted.map(({ job: { id } }) => jobState(admin, id))
+    );
+    expect(states).toEqual(
+      states.map((_, index) => (index === 6 ? "running" : "completed"))
+    );
+    expect(logs.filter(({ level }) => level === "error")).toEqual([
+      {
+        attributes: {
+          error: expect.stringContaining("unsupported Unicode escape sequence"),
+          jobId: inserted[6]!.job.id.toString(10),
+          jobs: 1,
+        },
+        level: "error",
+        message: expect.stringContaining("dropped completions"),
+      },
+    ]);
+  });
+
+  it("stores an error cut in the middle of an emoji", async () => {
+    const queue = `${filePrefix}_emoji`;
+    const job = defineJob({ kind: `${filePrefix}_emoji` });
+    const client = new Client(new PgDriver(admin), {
+      defaultInsertOptions: { maxAttempts: 1, queue },
+      leaderElectionDisabled: true,
+      queues: { [queue]: { maxWorkers: 1 } },
+      workers: new Workers().add(job, () => {
+        throw new Error(`${"x".repeat(32_767)}\u{1f600}`);
+      }),
+    });
+    const { job: inserted } = await client.insert(job, {});
+    const run = await client.start();
+    try {
+      await waitFor(
+        async () => (await jobState(admin, inserted.id)) === "discarded"
+      );
+    } finally {
+      await run.stop();
+    }
+    expect((await client.jobs.get(inserted.id))?.errors[0]?.error).toBe(
+      `${"x".repeat(32_767)}\ufffd`
+    );
+  });
+
   it("keeps working when a row lock outlasts the statement timeout", async () => {
     // A DBA guardrail such as `ALTER ROLE ... SET statement_timeout` plus a
     // row lock held by another session (an admin transaction, a UI, or

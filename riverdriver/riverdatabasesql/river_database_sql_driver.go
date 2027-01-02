@@ -789,6 +789,9 @@ func (e *Executor) JobSetStateIfRunningMany(ctx context.Context, params *riverdr
 
 	jobs, err := dbsqlc.New().JobSetStateIfRunningMany(schemaTemplateParam(ctx, params.Schema), e.dbtx, setStateParams)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err() // lib/pq's error would look like a statement timeout
+		}
 		return nil, interpretError(err)
 	}
 	return jobRowsFromInternalPartial(jobs), nil
@@ -1234,7 +1237,7 @@ func (t *ExecutorTx) Begin(ctx context.Context) (riverdriver.ExecutorTx, error) 
 
 func (t *ExecutorTx) Commit(ctx context.Context) error {
 	// unfortunately, `database/sql` does not take a context ...
-	return t.tx.Commit()
+	return interpretError(t.tx.Commit())
 }
 
 func (t *ExecutorTx) Rollback(ctx context.Context) error {
@@ -1299,7 +1302,7 @@ func interpretError(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return rivertype.ErrNotFound
 	}
-	return err
+	return riverdriver.InterpretPostgresError(err)
 }
 
 type templateReplaceWrapper struct {

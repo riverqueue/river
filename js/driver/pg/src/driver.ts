@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import type { Client as PgClient, ClientBase, Pool, PoolClient } from "pg";
 import type { JobRow } from "riverqueue";
 import type {
+  DatabaseFailure,
   DriverInsertResult,
   DriverRecord,
   InsertDriverOptions,
@@ -31,7 +32,11 @@ import type {
 } from "riverqueue/unstable-driver";
 import { registerDriver } from "riverqueue/unstable-driver";
 import { isQueryable, PgDatabase } from "./database.js";
-import { configurationError, unsupportedError } from "./errors.js";
+import {
+  configurationError,
+  databaseFailure,
+  unsupportedError,
+} from "./errors.js";
 import { PgPilotDatabase } from "./pilot.js";
 import type {
   PgDriverOptions,
@@ -171,6 +176,10 @@ export class PgRuntime<Transaction = never> implements RuntimeDriver<
    */
   get schema(): string | undefined {
     return this.#db.schemaName ?? undefined;
+  }
+
+  databaseFailure(error: unknown): DatabaseFailure | undefined {
+    return databaseFailure(error);
   }
 
   /**

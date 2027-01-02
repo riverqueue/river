@@ -163,6 +163,34 @@ describe("PgDriver integration", () => {
     expect(fetched!.scheduledAt.toString()).toBe("2026-08-30T12:00:00.123456Z");
   });
 
+  it("reports a value that Postgres can't store as rejected", async () => {
+    const error = await driver
+      .jobInsert(insertParams(`${filePrefix}_nul`, { metadata: { nul: "\0" } }))
+      .catch((thrown: unknown) => thrown);
+    expect(driver.databaseFailure(error)).toBe("rejected_value");
+  });
+
+  it("reports a wait for a lock that takes too long as timed out", async () => {
+    const { job } = await driver.jobInsert(insertParams(`${filePrefix}_lock`));
+    const [holder, waiter] = await Promise.all([
+      pool.connect(),
+      pool.connect(),
+    ]);
+    try {
+      await holder.query("BEGIN");
+      await driver.jobUpdate(job.id, { metadata: {} }, { tx: holder });
+      await waiter.query("BEGIN; SET LOCAL lock_timeout = '10ms'");
+      const error = await driver
+        .jobUpdate(job.id, { metadata: {} }, { tx: waiter })
+        .catch((thrown: unknown) => thrown);
+      expect(driver.databaseFailure(error)).toBe("timed_out");
+    } finally {
+      await Promise.all([holder.query("ROLLBACK"), waiter.query("ROLLBACK")]);
+      holder.release();
+      waiter.release();
+    }
+  });
+
   it("leaves an unscheduled job's times to the database like Go", async () => {
     const { scheduledAt: _unused, ...unscheduled } = insertParams(
       `${filePrefix}_db_time`
@@ -3751,16 +3779,16 @@ describe("PgDriver integration", () => {
       );
       if (timeoutMs === undefined) {
         abort.abort(new Error("client is stopping"));
-      } else {
-        await vi.waitFor(async () => {
-          const running = await pool.query(
-            `SELECT 1 FROM pg_stat_activity
-             WHERE state = 'active' AND query LIKE $1`,
-            [`/* river:reindex */%${table}_index%`]
-          );
-          expect(running.rowCount).toBe(0);
-        }, 4_000);
       }
+      // Once this transaction ends, the rebuild could still finish.
+      await vi.waitFor(async () => {
+        const running = await pool.query(
+          `SELECT 1 FROM pg_stat_activity
+           WHERE state = 'active' AND query LIKE $1`,
+          [`/* river:reindex */%${table}_index%`]
+        );
+        expect(running.rowCount).toBe(0);
+      }, 4_000);
       await writer.query("ROLLBACK");
       expect(await reindex).toBeInstanceOf(Error);
       expect(await artifacts()).toEqual([]);

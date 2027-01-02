@@ -8,6 +8,7 @@ import {
   TransactionScopeError,
 } from "riverqueue";
 import type {
+  DatabaseFailure,
   DriverInsertResult,
   DriverRecord,
   InsertDriver,
@@ -68,6 +69,7 @@ import {
   backendMismatchError,
   configurationError,
   databaseError,
+  databaseFailure,
   invalidInputError,
   invalidRowError,
   isRetryableSqliteError,
@@ -585,6 +587,11 @@ export class SqliteRuntime implements RuntimeDriver<
   /** Same as {@link close}, for `using` declarations. */
   [Symbol.dispose](): void {
     this.close();
+  }
+
+  /** @internal */
+  databaseFailure(error: unknown): DatabaseFailure | undefined {
+    return databaseFailure(error);
   }
 
   /** @internal */

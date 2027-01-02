@@ -1,15 +1,20 @@
 /**
  * The completion pipeline: batches attempt completions, persists them with
- * River's bounded retry policy, requeues or drops batches that keep failing,
- * and emits each job's event once its transition commits.
+ * River's bounded retry policy, requeues batches while the database is
+ * unavailable and drops completions that it rejects, and emits each job's
+ * event once its transition commits.
  */
-import type { JobCompletionCommand, JobCompletionResult } from "../driver.js";
+import type {
+  DatabaseFailure,
+  JobCompletionCommand,
+  JobCompletionResult,
+} from "../driver.js";
 import { jobCompletionKey } from "../driver.js";
 import {
   DatabaseOperationError,
-  isRetryableError,
   JobCancelledError,
   JobTimeoutError,
+  LifecycleError,
 } from "../errors.js";
 import { jobEvent } from "../events.js";
 import type { WorkAttemptResult } from "../extensions.js";
@@ -18,6 +23,8 @@ import { exponentialBackoffMs } from "../internal/backoff.js";
 import {
   CompletionBatcher,
   CompletionDroppedError,
+  type CompletionFailureAction,
+  type CompletionProgress,
 } from "../internal/completion-batcher.js";
 import type { JobRow } from "../job.js";
 import {
@@ -27,7 +34,7 @@ import {
   isSuperseded,
 } from "./completion-command.js";
 import type { RuntimeContext } from "./context.js";
-import { describeError } from "./failures.js";
+import { completionFailure, describeError } from "./failures.js";
 import type { RetryPolicy } from "./settings.js";
 
 /**
@@ -37,7 +44,7 @@ import type { RetryPolicy } from "./settings.js";
  */
 const LATEST_RETRY = Temporal.Instant.from("9999-12-30T22:00:00Z");
 
-/** Persistence attempts per completion batch before requeueing or dropping. */
+/** Attempts to persist a batch before it's requeued, or dropped while draining. */
 const COMPLETION_ATTEMPTS = 3;
 /** Retry delays between completion attempts: 1 s, 2 s, then 4 s. */
 const COMPLETION_BACKOFF = Object.freeze({ baseMs: 1_000, maxMs: 4_000 });
@@ -74,6 +81,12 @@ export interface CompletionTracking {
   persisted?(): void;
 }
 
+/** A completion whose statement timed out on its own. */
+interface TimedOutCompletion {
+  readonly command: JobCompletionCommand;
+  readonly error: unknown;
+}
+
 /** Owns the completion batcher and the work that follows each commit. */
 export class CompletionPipeline {
   readonly #batcher: CompletionBatcher<
@@ -88,6 +101,8 @@ export class CompletionPipeline {
   readonly #schedulerIntervalMs: number;
   /** Post-commit work (events) not yet finished. */
   readonly #tasks = new Set<Promise<void>>();
+  /** Completions that timed out on their own, and so may do it again. */
+  readonly #timedOut = new WeakSet<JobCompletionCommand>();
 
   constructor(context: RuntimeContext, options: CompletionPipelineOptions) {
     this.#context = context;
@@ -101,10 +116,12 @@ export class CompletionPipeline {
       batchSize: options.batchSize,
       flushIntervalMs: options.flushIntervalMs,
       maxPendingItems: options.batchSize * 2,
-      onDrop: (error, count) => this.#reportDroppedCompletions(error, count),
+      onDrop: (error, commands) =>
+        this.#reportDroppedCompletions(error, commands),
       onPersistFailure: (error, count) =>
         this.#completionFailureAction(error, count),
-      persist: (commands, signal) => this.#persistCompletions(commands, signal),
+      persist: (commands, signal, progress) =>
+        this.#persistCompletions(commands, signal, progress),
     });
   }
 
@@ -304,13 +321,21 @@ export class CompletionPipeline {
     await this.#persistCommand(row, command, result.error, tracking);
   }
 
-  #completionFailureAction(error: unknown, count: number): "drop" | "requeue" {
-    if (!isRetryableError(error)) return "drop";
+  /**
+   * Like River for Go's completer, keep a batch until it's saved, however long
+   * the database is unavailable. Only a closed driver never recovers.
+   */
+  #completionFailureAction(
+    error: unknown,
+    count: number
+  ): CompletionFailureAction {
+    if (error instanceof LifecycleError) return "drop";
+    this.#context.emitMetric({ count, name: "job_completion_requeued" });
+    if (this.#classify(error) === "timed_out") return "requeue_last";
     this.#context.logger.error(
       "River completion persistence failed repeatedly; requeueing batch",
       { error: describeError(error), jobs: count }
     );
-    this.#context.emitMetric({ count, name: "job_completion_requeued" });
     return "requeue";
   }
 
@@ -320,7 +345,6 @@ export class CompletionPipeline {
     localError?: unknown,
     tracking?: CompletionTracking
   ): Promise<void> {
-    const awaitPersistence = tracking !== undefined;
     const submission = this.#batcher.submit(
       jobCompletionKey(command),
       command,
@@ -332,10 +356,11 @@ export class CompletionPipeline {
       // A completion abandoned while waiting for capacity was reported when
       // it was dropped; its row stays running until the rescuer recovers it.
       if (!(error instanceof CompletionDroppedError)) throw error;
-      if (awaitPersistence) throw error.cause;
+      if (tracking !== undefined) throw error.cause;
       return;
     }
     tracking?.accepted?.();
+    let dropped: CompletionDroppedError | undefined;
     const persistence = this.#context.guard(
       submission.result
         .then(
@@ -365,103 +390,228 @@ export class CompletionPipeline {
           },
           (error: unknown) => {
             if (!(error instanceof CompletionDroppedError)) throw error;
-            if (awaitPersistence) throw error.cause;
+            dropped = error;
           }
         )
         .finally(submission.acknowledge)
     );
     this.#trackTask(persistence);
-    if (awaitPersistence) await persistence;
+    if (tracking === undefined) return;
+    await persistence;
+    // Only the caller learns of a drop, which isn't a failure of the runtime.
+    if (dropped !== undefined) throw dropped.cause;
   }
 
   /**
-   * Persist one completion batch with River's bounded retry policy: each
-   * attempt is limited to {@link COMPLETION_TIMEOUT_MS}, and up to
-   * {@link COMPLETION_ATTEMPTS} attempts run with exponential backoff before
-   * the batcher requeues or drops the batch.
+   * Persist one batch. Completions that time out on their own, such as because
+   * another transaction locks their jobs, fail the returned promise so that
+   * they're requeued. While draining they're instead tried again like in an
+   * outage, but all together so that the pauses don't add up, and then dropped.
    */
   async #persistCompletions(
     commands: readonly JobCompletionCommand[],
-    batcherSignal: AbortSignal
-  ): Promise<ReadonlyMap<string, JobCompletionResult>> {
-    for (let attempt = 1; ; attempt++) {
-      batcherSignal.throwIfAborted();
-      // The permit comes before a database connection, so a batch never
-      // holds a connection while it waits for a permit, and before the
-      // attempt's deadline, so waiting spends neither it nor a retry.
-      const release = await this.#permits?.acquire(batcherSignal);
-      const timeout = this.#context.timer.timeout(
-        COMPLETION_TIMEOUT_MS,
-        () =>
-          new DatabaseOperationError(
-            `River completion persistence timed out after ${COMPLETION_TIMEOUT_MS} ms`,
-            {
-              backend: this.#context.backend,
-              operation: "jobCompleteMany",
-              retryable: true,
-            }
-          )
-      );
-      const link = new LinkedAbortSignal([batcherSignal, timeout.signal]);
-      const signal = link.signal;
-      try {
-        const operation = (async () =>
-          this.#context.operations.complete(this.#context.driver, commands, {
-            signal,
-          }))();
-        // The query keeps its signal until it settles, even past a timeout.
-        const unlink = () => {
-          link[Symbol.dispose]();
-        };
-        void operation.then(unlink, unlink);
-        // The permit bounds queries, not attempts: one that outlives its
-        // deadline keeps the permit until it settles.
-        if (release !== undefined) void operation.then(release, release);
-        const results = await raceWithAbort(operation, signal);
-        const byKey = new Map<string, JobCompletionResult>();
-        for (const result of results) byKey.set(result.key, result);
-        return byKey;
-      } catch (thrown: unknown) {
-        if (batcherSignal.aborted) throw thrown;
-        const error: unknown = timeout.signal.aborted
-          ? timeout.signal.reason
-          : thrown;
-        const lastAttempt = attempt >= COMPLETION_ATTEMPTS;
-        // Mirror River's completer: back off after every failed attempt,
-        // including the last one before a requeue, but never delay a
-        // shutdown that will abandon the batch anyway.
-        const delayMs =
-          lastAttempt && this.#draining
-            ? 0
-            : exponentialBackoffMs(
-                attempt,
-                COMPLETION_BACKOFF,
-                this.#context.random
-              );
-        this.#context.logger.warn(
-          "River completion persistence attempt failed",
-          {
-            attempt,
-            attempts: COMPLETION_ATTEMPTS,
-            delayMs,
-            error: describeError(error),
-            jobs: commands.length,
-            retryable: isRetryableError(error),
-          }
-        );
-        if (delayMs > 0)
-          await this.#context.timer.delay(delayMs, batcherSignal);
-        if (lastAttempt) throw error;
-      } finally {
-        timeout.dispose();
+    batcherSignal: AbortSignal,
+    progress: CompletionProgress<JobCompletionResult>
+  ): Promise<void> {
+    const persist = (batch: readonly JobCompletionCommand[]) =>
+      this.#persistOrSplit(batch, batcherSignal, progress);
+    // Those that timed out before go last, apart from those they'd hold up.
+    const others = commands.filter((command) => !this.#timedOut.has(command));
+    const before = commands.filter((command) => this.#timedOut.has(command));
+    let timedOut = [...(await persist(others)), ...(await persist(before))];
+    let attempt = 1;
+    while (
+      this.#draining &&
+      attempt < COMPLETION_ATTEMPTS &&
+      timedOut[0] !== undefined
+    ) {
+      const { error } = timedOut[0];
+      await this.#backOff(error, attempt, timedOut.length, batcherSignal);
+      timedOut = await persist(timedOut.map(({ command }) => command));
+      attempt += 1;
+    }
+    const [first] = timedOut;
+    if (first !== undefined) {
+      this.#logFailedAttempt(first.error, attempt, timedOut.length, 0);
+      if (!this.#draining) throw first.error;
+      for (const { command, error } of timedOut) {
+        progress.drop(jobCompletionKey(command), error);
       }
     }
   }
 
-  #reportDroppedCompletions(error: unknown, count: number): void {
+  /**
+   * Persist a batch. When one of its completions may have failed it, split it
+   * in half until that one is alone, so that the others are persisted. One that
+   * the database rejects is dropped, because it would fail every later batch
+   * too. Returns those that timed out.
+   */
+  async #persistOrSplit(
+    commands: readonly JobCompletionCommand[],
+    batcherSignal: AbortSignal,
+    progress: CompletionProgress<JobCompletionResult>
+  ): Promise<TimedOutCompletion[]> {
+    const [command] = commands;
+    if (command === undefined) return [];
+    try {
+      progress.persisted(
+        await this.#persistWithRetries(commands, batcherSignal)
+      );
+      return [];
+    } catch (error: unknown) {
+      const failure = this.#classify(error);
+      if (batcherSignal.aborted || failure === undefined) throw error;
+      if (commands.length > 1) {
+        const middle = Math.floor(commands.length / 2);
+        const split = (half: readonly JobCompletionCommand[]) =>
+          this.#persistOrSplit(half, batcherSignal, progress);
+        return [
+          ...(await split(commands.slice(0, middle))),
+          ...(await split(commands.slice(middle))),
+        ];
+      }
+      if (failure === "timed_out") {
+        this.#timedOut.add(command);
+        return [{ command, error }];
+      }
+      progress.drop(jobCompletionKey(command), error);
+      return [];
+    }
+  }
+
+  /**
+   * Persist a batch with up to {@link COMPLETION_ATTEMPTS} attempts while the
+   * database is unavailable. A failure that one of the batch's completions may
+   * have caused is thrown at once.
+   */
+  async #persistWithRetries(
+    commands: readonly JobCompletionCommand[],
+    batcherSignal: AbortSignal
+  ): Promise<ReadonlyMap<string, JobCompletionResult>> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.#persistBatch(commands, batcherSignal);
+      } catch (error: unknown) {
+        if (
+          batcherSignal.aborted ||
+          error instanceof LifecycleError ||
+          this.#classify(error) !== undefined
+        ) {
+          throw error;
+        }
+        const last = attempt >= COMPLETION_ATTEMPTS;
+        // Mirror River's completer: back off after every failed attempt,
+        // including the last one before a requeue, but never delay a
+        // shutdown that will abandon the batch anyway.
+        if (last && this.#draining) {
+          this.#logFailedAttempt(error, attempt, commands.length, 0);
+          throw error;
+        }
+        await this.#backOff(error, attempt, commands.length, batcherSignal);
+        if (last) throw error;
+      }
+    }
+  }
+
+  #classify(error: unknown): DatabaseFailure | undefined {
+    return completionFailure(this.#context.driver, error);
+  }
+
+  /** Log a failed attempt, then wait before the next one. */
+  async #backOff(
+    error: unknown,
+    attempt: number,
+    jobs: number,
+    signal: AbortSignal
+  ): Promise<void> {
+    const delayMs = exponentialBackoffMs(
+      attempt,
+      COMPLETION_BACKOFF,
+      this.#context.random
+    );
+    this.#logFailedAttempt(error, attempt, jobs, delayMs);
+    await this.#context.timer.delay(delayMs, signal);
+  }
+
+  #logFailedAttempt(
+    error: unknown,
+    attempt: number,
+    jobs: number,
+    delayMs: number
+  ): void {
+    this.#context.logger.warn("River completion persistence attempt failed", {
+      attempt,
+      attempts: COMPLETION_ATTEMPTS,
+      delayMs,
+      error: describeError(error),
+      jobs,
+      retryable: true,
+    });
+  }
+
+  /** Persist a batch in one query limited to {@link COMPLETION_TIMEOUT_MS}. */
+  async #persistBatch(
+    commands: readonly JobCompletionCommand[],
+    batcherSignal: AbortSignal
+  ): Promise<ReadonlyMap<string, JobCompletionResult>> {
+    batcherSignal.throwIfAborted();
+    // The permit comes before a database connection, so a batch never
+    // holds a connection while it waits for a permit, and before the
+    // attempt's deadline, so waiting spends neither it nor a retry.
+    const release = await this.#permits?.acquire(batcherSignal);
+    const timeout = this.#context.timer.timeout(
+      COMPLETION_TIMEOUT_MS,
+      () =>
+        new DatabaseOperationError(
+          `River completion persistence timed out after ${COMPLETION_TIMEOUT_MS} ms`,
+          {
+            backend: this.#context.backend,
+            operation: "jobCompleteMany",
+            retryable: true,
+          }
+        )
+    );
+    const link = new LinkedAbortSignal([batcherSignal, timeout.signal]);
+    const signal = link.signal;
+    try {
+      const operation = (async () =>
+        this.#context.operations.complete(this.#context.driver, commands, {
+          signal,
+        }))();
+      // The query keeps its signal until it settles, even past a timeout.
+      const unlink = () => {
+        link[Symbol.dispose]();
+      };
+      void operation.then(unlink, unlink);
+      // The permit bounds queries, not attempts: one that outlives its
+      // deadline keeps the permit until it settles.
+      if (release !== undefined) void operation.then(release, release);
+      const results = await raceWithAbort(operation, signal);
+      const byKey = new Map<string, JobCompletionResult>();
+      for (const result of results) byKey.set(result.key, result);
+      return byKey;
+    } catch (thrown: unknown) {
+      if (timeout.signal.aborted && !batcherSignal.aborted) {
+        throw timeout.signal.reason;
+      }
+      throw thrown;
+    } finally {
+      timeout.dispose();
+    }
+  }
+
+  #reportDroppedCompletions(
+    error: unknown,
+    commands: readonly JobCompletionCommand[]
+  ): void {
+    const count = commands.length;
     this.#context.logger.error(
       "River dropped completions after persistence failed; the jobs stay running until the rescuer recovers them",
-      { error: describeError(error), jobs: count }
+      {
+        error: describeError(error),
+        jobs: count,
+        ...(count === 1 ? { jobId: commands[0]?.id.toString(10) } : {}),
+      }
     );
     this.#context.emitMetric({ count, name: "job_completion_dropped" });
   }

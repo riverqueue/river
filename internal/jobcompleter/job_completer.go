@@ -17,6 +17,7 @@ import (
 	"github.com/riverqueue/river/rivershared/riverpilot"
 	"github.com/riverqueue/river/rivershared/startstop"
 	"github.com/riverqueue/river/rivershared/util/serviceutil"
+	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivershared/util/timeoututil"
 	"github.com/riverqueue/river/rivertype"
 )
@@ -158,7 +159,7 @@ func (c *InlineCompleter) JobSetStateIfRunning(ctx context.Context, stats *jobst
 
 	start := c.Time.Now()
 
-	jobs, err := withRetries(ctx, &c.BaseService, c.disableSleep, func(ctx context.Context) ([]*rivertype.JobRow, error) {
+	jobs, err := withRetries(ctx, &c.BaseService, c.disableSleep, isNonRetryableCompleterError, func(ctx context.Context) ([]*rivertype.JobRow, error) {
 		jobs, err := c.pilot.JobSetStateIfRunningMany(ctx, c.exec, setStateParamsToMany(c.Time.NowOrNil(), c.schema, params))
 		if err != nil {
 			return nil, err
@@ -212,21 +213,34 @@ func (c *InlineCompleter) Start(ctx context.Context) error {
 	return nil
 }
 
-func setStateParamsToMany(now *time.Time, schema string, params *riverdriver.JobSetStateIfRunningParams) *riverdriver.JobSetStateIfRunningManyParams {
-	return &riverdriver.JobSetStateIfRunningManyParams{
-		Attempt:             []*int{params.Attempt},
-		ErrData:             [][]byte{params.ErrData},
-		ExpectedAttempt:     []*int{params.ExpectedAttempt},
-		ExpectedAttemptedAt: []*time.Time{params.ExpectedAttemptedAt},
-		FinalizedAt:         []*time.Time{params.FinalizedAt},
-		ID:                  []int64{params.ID},
-		MetadataDoMerge:     []bool{params.MetadataDoMerge},
-		MetadataUpdates:     [][]byte{params.MetadataUpdates},
+func setStateParamsToMany(now *time.Time, schema string, params ...*riverdriver.JobSetStateIfRunningParams) *riverdriver.JobSetStateIfRunningManyParams {
+	manyParams := &riverdriver.JobSetStateIfRunningManyParams{
+		Attempt:             make([]*int, len(params)),
+		ErrData:             make([][]byte, len(params)),
+		ExpectedAttempt:     make([]*int, len(params)),
+		ExpectedAttemptedAt: make([]*time.Time, len(params)),
+		FinalizedAt:         make([]*time.Time, len(params)),
+		ID:                  make([]int64, len(params)),
+		MetadataDoMerge:     make([]bool, len(params)),
+		MetadataUpdates:     make([][]byte, len(params)),
 		Now:                 now,
-		ScheduledAt:         []*time.Time{params.ScheduledAt},
+		ScheduledAt:         make([]*time.Time, len(params)),
 		Schema:              schema,
-		State:               []rivertype.JobState{params.State},
+		State:               make([]rivertype.JobState, len(params)),
 	}
+	for i, params := range params {
+		manyParams.Attempt[i] = params.Attempt
+		manyParams.ErrData[i] = params.ErrData
+		manyParams.ExpectedAttempt[i] = params.ExpectedAttempt
+		manyParams.ExpectedAttemptedAt[i] = params.ExpectedAttemptedAt
+		manyParams.FinalizedAt[i] = params.FinalizedAt
+		manyParams.ID[i] = params.ID
+		manyParams.MetadataDoMerge[i] = params.MetadataDoMerge
+		manyParams.MetadataUpdates[i] = params.MetadataUpdates
+		manyParams.ScheduledAt[i] = params.ScheduledAt
+		manyParams.State[i] = params.State
+	}
+	return manyParams
 }
 
 // A default concurrency of 100 seems to perform better a much smaller number
@@ -273,7 +287,7 @@ func (c *AsyncCompleter) JobSetStateIfRunning(ctx context.Context, stats *jobsta
 	start := c.Time.Now()
 
 	c.errGroup.Go(func() error {
-		jobs, err := withRetries(ctx, &c.BaseService, c.disableSleep, func(ctx context.Context) ([]*rivertype.JobRow, error) {
+		jobs, err := withRetries(ctx, &c.BaseService, c.disableSleep, isNonRetryableCompleterError, func(ctx context.Context) ([]*rivertype.JobRow, error) {
 			rows, err := c.pilot.JobSetStateIfRunningMany(ctx, c.exec, setStateParamsToMany(c.Time.NowOrNil(), c.schema, params))
 			if err != nil {
 				return nil, err
@@ -335,6 +349,7 @@ type batchCompleterSetState struct {
 	Params    *riverdriver.JobSetStateIfRunningParams
 	StartTime time.Time
 	Stats     *jobstats.JobStatistics
+	TimedOut  bool // whether storing it on its own timed out, probably because its job's row is locked
 }
 
 // BatchCompleter accumulates incoming completions, and instead of completing
@@ -410,27 +425,13 @@ func (c *BatchCompleter) Start(ctx context.Context) error {
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 
-		backlogSize := func() int {
-			c.setStateParamsMu.RLock()
-			defer c.setStateParamsMu.RUnlock()
-			return c.backlogSizeLocked()
-		}
-
 		for numTicks := 0; ; numTicks++ {
 			select {
 			case <-stopCtx.Done():
 				// Try to insert last batch before leaving. Note we use the
 				// original context so operations aren't immediately cancelled.
-				// Another batch is needed if two attempts of a job finished.
-				for {
-					if err := c.handleBatch(ctx); err != nil {
-						c.Logger.ErrorContext(ctx, c.Name+": Error completing batch", "err", err)
-						return
-					}
-					if backlogSize() < 1 {
-						return
-					}
-				}
+				c.handleRemainingBatches(ctx)
+				return
 
 			case <-c.batchReadyChan:
 			case <-ticker.C:
@@ -443,20 +444,21 @@ func (c *BatchCompleter) Start(ctx context.Context) error {
 			// multiple of 5. So, jobs will be completed every 250ms even if the
 			// threshold hasn't been met.
 			const batchCompleterStartThreshold = 100
-			if backlogSize() < min(c.backlogWaitThresholdEffective(), batchCompleterStartThreshold) && numTicks != 0 && numTicks%5 != 0 {
+			if c.backlogSize() < min(c.backlogWaitThresholdEffective(), batchCompleterStartThreshold) && numTicks != 0 && numTicks%5 != 0 {
 				continue
 			}
 
 			for {
 				if err := c.handleBatch(ctx); err != nil {
 					c.Logger.ErrorContext(ctx, c.Name+": Error completing batch", "err", err)
+					break // requeued results may be enough to loop on forever
 				}
 
 				// New jobs to complete may have come in while working the batch
 				// above. If enough have to bring us above the minimum complete
 				// threshold, loop again and do another batch. Otherwise, break
 				// and listen for a new tick.
-				if backlogSize() < batchCompleterStartThreshold {
+				if c.backlogSize() < batchCompleterStartThreshold {
 					break
 				}
 			}
@@ -464,6 +466,28 @@ func (c *BatchCompleter) Start(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+// handleRemainingBatches completes all batches that are left when stopping. There
+// are several if more than one attempt of a job finished. Results that time out
+// are tried again a few times, because their jobs would otherwise stay running.
+func (c *BatchCompleter) handleRemainingBatches(ctx context.Context) {
+	for numTimeouts := 0; ; {
+		err := c.handleBatch(ctx)
+		switch {
+		case errors.Is(err, riverdriver.ErrStatementTimeout) && numTimeouts < numRetries-1:
+			numTimeouts++
+			c.Logger.ErrorContext(ctx, c.Name+": Timed out completing batch while stopping (will retry after sleep)", "err", err, "num_jobs", c.backlogSize())
+			if !c.disableSleep {
+				serviceutil.CancellableSleep(ctx, serviceutil.ExponentialBackoff(numTimeouts, serviceutil.MaxAttemptsBeforeResetDefault))
+			}
+		case err != nil:
+			c.Logger.ErrorContext(ctx, c.Name+": Error completing batch", "err", err, "num_jobs", c.backlogSize())
+			return
+		case c.backlogSize() < 1:
+			return
+		}
+	}
 }
 
 func (c *BatchCompleter) handleBatch(ctx context.Context) error {
@@ -499,136 +523,119 @@ func (c *BatchCompleter) handleBatch(ctx context.Context) error {
 		return nil
 	}
 
-	handleBatchError := func(err error) error {
-		if isNonRetryableCompleterError(err) {
-			c.releaseBacklogWaitIfReady(ctx)
-			return err
-		}
+	c.Logger.DebugContext(ctx, c.Name+": Completing batch of job(s)", "num_jobs", len(setStateBatch))
 
+	// Tease apart enormous batches into sub-batches. Results that timed out before
+	// go in their own at the end, so that they don't hold up others again.
+	var jobIDs, jobIDsTimedOut []int64
+	for id, setState := range setStateBatch {
+		if setState.TimedOut {
+			jobIDsTimedOut = append(jobIDsTimedOut, id)
+		} else {
+			jobIDs = append(jobIDs, id)
+		}
+	}
+	subBatches := slices.Collect(slices.Chunk(jobIDs, c.completionMaxSize))
+	subBatches = slices.AppendSeq(subBatches, slices.Chunk(jobIDsTimedOut, c.completionMaxSize))
+
+	err := c.completeSubBatches(ctx, setStateBatch, subBatches...)
+	if err != nil && !isNonRetryableCompleterError(err) {
 		c.requeueBatch(ctx, setStateBatch)
 		return err
 	}
 
-	// Complete a sub-batch with retries. Also helps reduce visual noise and
-	// increase readability of loop below.
-	completeSubBatch := func(batchParams *riverdriver.JobSetStateIfRunningManyParams) ([]*rivertype.JobRow, error) {
-		start := time.Now()
-		defer func() {
-			c.Logger.DebugContext(ctx, c.Name+": Completed sub-batch of job(s)", "duration", time.Since(start), "num_jobs", len(batchParams.ID))
-		}()
+	c.releaseBacklogWaitIfReady(ctx)
+	return err
+}
 
-		return withRetries(ctx, &c.BaseService, c.disableSleep, func(ctx context.Context) ([]*rivertype.JobRow, error) {
-			rows, err := c.pilot.JobSetStateIfRunningMany(ctx, c.exec, batchParams)
-			if err != nil {
-				return nil, err
-			}
-
-			return rows, nil
-		})
-	}
-
-	// This could be written more simply using multiple map helpers, but it's
-	// done this way to allocate as few new slices as necessary.
-	mapBatch := func(setStateBatch map[int64]batchCompleterSetState) *riverdriver.JobSetStateIfRunningManyParams {
-		params := &riverdriver.JobSetStateIfRunningManyParams{
-			ID:                  make([]int64, len(setStateBatch)),
-			Attempt:             make([]*int, len(setStateBatch)),
-			ErrData:             make([][]byte, len(setStateBatch)),
-			ExpectedAttempt:     make([]*int, len(setStateBatch)),
-			ExpectedAttemptedAt: make([]*time.Time, len(setStateBatch)),
-			FinalizedAt:         make([]*time.Time, len(setStateBatch)),
-			MetadataDoMerge:     make([]bool, len(setStateBatch)),
-			MetadataUpdates:     make([][]byte, len(setStateBatch)),
-			ScheduledAt:         make([]*time.Time, len(setStateBatch)),
-			State:               make([]rivertype.JobState, len(setStateBatch)),
+// completeSubBatches completes sub-batches of job IDs in order, and removes what's
+// done from the batch, so that only results to requeue are left in case of an error.
+//
+// It goes on after a timeout, which may be due to a single job whose row is locked.
+// Any other error probably affects all sub-batches, so it stops there.
+func (c *BatchCompleter) completeSubBatches(ctx context.Context, setStateBatch map[int64]batchCompleterSetState, subBatches ...[]int64) error {
+	var timeoutErr error
+	for _, subBatch := range subBatches {
+		err := c.completeSubBatch(ctx, setStateBatch, subBatch)
+		if errors.Is(err, riverdriver.ErrStatementTimeout) {
+			timeoutErr = err
+			continue
 		}
-		var i int
-		for _, setState := range setStateBatch {
-			params.ID[i] = setState.Params.ID
-			params.Attempt[i] = setState.Params.Attempt
-			params.ErrData[i] = setState.Params.ErrData
-			params.ExpectedAttempt[i] = setState.Params.ExpectedAttempt
-			params.ExpectedAttemptedAt[i] = setState.Params.ExpectedAttemptedAt
-			params.FinalizedAt[i] = setState.Params.FinalizedAt
-			params.MetadataDoMerge[i] = setState.Params.MetadataDoMerge
-			params.MetadataUpdates[i] = setState.Params.MetadataUpdates
-			params.ScheduledAt[i] = setState.Params.ScheduledAt
-			params.State[i] = setState.Params.State
-			i++
-		}
-		params.Schema = c.schema
-		return params
-	}
-
-	// Tease apart enormous batches into sub-batches.
-	//
-	// All the code below is concerned with doing that, with a fast loop that
-	// doesn't allocate any additional memory in case the entire batch is
-	// smaller than the sub-batch maximum size (which will be the common case).
-	var (
-		params  = mapBatch(setStateBatch)
-		jobRows []*rivertype.JobRow
-	)
-	c.Logger.DebugContext(ctx, c.Name+": Completing batch of job(s)", "num_jobs", len(setStateBatch))
-	if len(setStateBatch) > c.completionMaxSize {
-		jobRows = make([]*rivertype.JobRow, 0, len(setStateBatch))
-		for i := 0; i < len(setStateBatch); i += c.completionMaxSize {
-			endIndex := min(i+c.completionMaxSize, len(params.ID)) // beginning of next sub-batch or end of slice
-			subBatch := &riverdriver.JobSetStateIfRunningManyParams{
-				ID:                  params.ID[i:endIndex],
-				Attempt:             params.Attempt[i:endIndex],
-				ErrData:             params.ErrData[i:endIndex],
-				ExpectedAttempt:     params.ExpectedAttempt[i:endIndex],
-				ExpectedAttemptedAt: params.ExpectedAttemptedAt[i:endIndex],
-				FinalizedAt:         params.FinalizedAt[i:endIndex],
-				MetadataDoMerge:     params.MetadataDoMerge[i:endIndex],
-				MetadataUpdates:     params.MetadataUpdates[i:endIndex],
-				ScheduledAt:         params.ScheduledAt[i:endIndex],
-				Schema:              params.Schema,
-				State:               params.State[i:endIndex],
-			}
-			jobRowsSubBatch, err := completeSubBatch(subBatch)
-			if err != nil {
-				return handleBatchError(err)
-			}
-			jobRows = append(jobRows, jobRowsSubBatch...)
-		}
-	} else {
-		var err error
-		jobRows, err = completeSubBatch(params)
 		if err != nil {
-			return handleBatchError(err)
+			return err
 		}
 	}
+	return timeoutErr
+}
 
+// completeSubBatch completes some of a batch's jobs with one statement, which is
+// retried, sends updates for them, and removes them from the batch.
+//
+// One result that the database rejects or times out on fails the whole statement. To
+// find it, the sub-batch is split in half until that result is on its own. If it was
+// rejected, it's then dropped, which leaves its job running until it's rescued.
+func (c *BatchCompleter) completeSubBatch(ctx context.Context, setStateBatch map[int64]batchCompleterSetState, jobIDs []int64) error {
+	start := time.Now()
+	defer func() {
+		c.Logger.DebugContext(ctx, c.Name+": Completed sub-batch of job(s)", "duration", time.Since(start), "num_jobs", len(jobIDs))
+	}()
+
+	params := setStateParamsToMany(c.Time.NowOrNil(), c.schema, sliceutil.Map(jobIDs, func(id int64) *riverdriver.JobSetStateIfRunningParams {
+		return setStateBatch[id].Params
+	})...)
+	jobRows, err := withRetries(ctx, &c.BaseService, c.disableSleep, isNonRetryableSubBatchError, func(ctx context.Context) ([]*rivertype.JobRow, error) {
+		return c.pilot.JobSetStateIfRunningMany(ctx, c.exec, params)
+	})
+
+	switch {
+	case err == nil:
+		c.sendUpdates(ctx, setStateBatch, jobRows)
+
+	case !isSingleResultError(err):
+		return err
+
+	case len(jobIDs) > 1:
+		c.Logger.DebugContext(ctx, c.Name+": Splitting sub-batch of job(s) after error", "err", err, "num_jobs", len(jobIDs))
+		middle := len(jobIDs) / 2
+		return c.completeSubBatches(ctx, setStateBatch, jobIDs[:middle], jobIDs[middle:])
+
+	case errors.Is(err, riverdriver.ErrStatementTimeout):
+		setState := setStateBatch[jobIDs[0]]
+		setState.TimedOut = true
+		setStateBatch[jobIDs[0]] = setState
+		return err
+
+	default:
+		c.Logger.ErrorContext(ctx, c.Name+": Dropped job's result because the database rejected it; the job stays running until it's rescued",
+			slog.String("err", err.Error()),
+			slog.Int64("job_id", jobIDs[0]),
+			slog.String("job_state", string(setStateBatch[jobIDs[0]].Params.State)),
+		)
+	}
+
+	for _, id := range jobIDs {
+		delete(setStateBatch, id)
+	}
+	return nil
+}
+
+// sendUpdates sends an update for each row that was returned for a stored result.
+func (c *BatchCompleter) sendUpdates(ctx context.Context, setStateBatch map[int64]batchCompleterSetState, jobRows []*rivertype.JobRow) {
 	var (
 		completeTime = c.Time.Now()
-		events       = make([]CompleterJobUpdated, 0, len(jobRows))
+		updates      = make([]CompleterJobUpdated, 0, len(jobRows))
 	)
 	for _, jobRow := range jobRows {
 		setState := setStateBatch[jobRow.ID]
 		setState.Stats.CompleteDuration = completeTime.Sub(setState.StartTime)
 		if update, ok := completerJobUpdated(ctx, &c.BaseService, jobRow, setState.Stats, setState.Params); ok {
-			events = append(events, update)
+			updates = append(updates, update)
 		}
 	}
 
-	if len(events) > 0 {
-		c.subscribeCh <- events
+	if len(updates) > 0 {
+		c.subscribeCh <- updates
 	}
-
-	func() {
-		c.setStateParamsMu.Lock()
-		defer c.setStateParamsMu.Unlock()
-
-		if c.waitOnBacklogWaiting && c.backlogSizeLocked() < c.backlogResumeThreshold() {
-			c.Logger.DebugContext(ctx, c.Name+": Disabling waitOnBacklog; ready to complete more jobs")
-			close(c.waitOnBacklogChan)
-			c.waitOnBacklogWaiting = false
-		}
-	}()
-
-	return nil
 }
 
 func (c *BatchCompleter) releaseBacklogWaitIfReady(ctx context.Context) {
@@ -743,6 +750,12 @@ func (c *BatchCompleter) addSetStateLocked(setState batchCompleterSetState) {
 	c.deferredSize++
 }
 
+func (c *BatchCompleter) backlogSize() int {
+	c.setStateParamsMu.RLock()
+	defer c.setStateParamsMu.RUnlock()
+	return c.backlogSizeLocked()
+}
+
 // backlogSizeLocked returns the number of results waiting to be stored. Must be
 // called with setStateParamsMu held.
 func (c *BatchCompleter) backlogSizeLocked() int {
@@ -802,8 +815,22 @@ func (c *BatchCompleter) initBacklogWaitLocked(ctx context.Context, backlogSize,
 	return c.waitOnBacklogChan
 }
 
+// isNonRetryableCompleterError returns true for a cancelled context or a closed
+// pool, which will never succeed.
 func isNonRetryableCompleterError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, riverdriver.ErrClosedPool)
+}
+
+// isNonRetryableSubBatchError returns true if a batch completer shouldn't try the
+// same sub-batch again right away.
+func isNonRetryableSubBatchError(err error) bool {
+	return isNonRetryableCompleterError(err) || isSingleResultError(err)
+}
+
+// isSingleResultError returns true if an error may be the fault of a single result
+// in a statement, in which case others may still be stored without it.
+func isSingleResultError(err error) bool {
+	return errors.Is(err, riverdriver.ErrStatementRejected) || errors.Is(err, riverdriver.ErrStatementTimeout)
 }
 
 // As configured, total time asleep from initial attempt is ~7 seconds (1 + 2 +
@@ -811,7 +838,7 @@ func isNonRetryableCompleterError(err error) bool {
 // ~37 seconds (7 seconds + 3 * 10 seconds).
 const numRetries = 3
 
-func withRetries[T any](logCtx context.Context, baseService *baseservice.BaseService, disableSleep bool, retryFunc func(ctx context.Context) (T, error)) (T, error) {
+func withRetries[T any](logCtx context.Context, baseService *baseservice.BaseService, disableSleep bool, isNonRetryable func(err error) bool, retryFunc func(ctx context.Context) (T, error)) (T, error) {
 	uncancelledCtx := context.WithoutCancel(logCtx)
 
 	var (
@@ -824,8 +851,7 @@ func withRetries[T any](logCtx context.Context, baseService *baseservice.BaseSer
 		// although it usually doesn't need that long.
 		retVal, err := timeoututil.WithTimeoutV(uncancelledCtx, rivercommon.HotOperationTimeout, baseService.Name+".withRetries", retryFunc)
 		if err != nil {
-			// A cancelled context or a closed pool will never succeed.
-			if isNonRetryableCompleterError(err) {
+			if isNonRetryable(err) {
 				return defaultVal, err
 			}
 

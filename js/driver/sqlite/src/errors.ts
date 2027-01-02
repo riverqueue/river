@@ -4,6 +4,7 @@ import {
   DatabaseOperationError,
   ValidationError,
 } from "riverqueue";
+import type { DatabaseFailure } from "riverqueue/unstable-driver";
 
 /** Backend name recorded on SQLite errors. */
 export const SQLITE_BACKEND = "sqlite";
@@ -11,6 +12,20 @@ export const SQLITE_BACKEND = "sqlite";
 /** SQLite result codes that mean another connection holds a lock. */
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
+
+/** The result code of most errors in a statement, such as malformed JSON. */
+const SQLITE_ERROR = 1;
+
+/**
+ * SQLite result codes of errors that can be the fault of one value: ERROR,
+ * TOOBIG, CONSTRAINT, and MISMATCH.
+ */
+const REJECTED_VALUE_CODES: ReadonlySet<number> = new Set([
+  SQLITE_ERROR,
+  18,
+  19,
+  20,
+]);
 
 /** A failed SQLite operation, retryable when the database is busy. */
 export function databaseError(
@@ -88,7 +103,31 @@ export function isSqliteError(value: unknown): value is Error & {
 
 /** Whether a SQLite failure is a transient busy or locked database. */
 export function isRetryableSqliteError(value: unknown): boolean {
-  if (!isSqliteError(value)) return false;
-  const primary = (value.errcode ?? -1) & 0xff;
-  return primary === SQLITE_BUSY || primary === SQLITE_LOCKED;
+  const code = primaryResultCode(value);
+  return code === SQLITE_BUSY || code === SQLITE_LOCKED;
+}
+
+/** What SQLite's error, if there's one in `error`, says about its statement. */
+export function databaseFailure(error: unknown): DatabaseFailure | undefined {
+  let current = error;
+  for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
+    const code = primaryResultCode(current);
+    if (code !== undefined) {
+      // A missing table or column has the same code as malformed JSON.
+      const missing =
+        code === SQLITE_ERROR && current.message.startsWith("no such ");
+      return REJECTED_VALUE_CODES.has(code) && !missing
+        ? "rejected_value"
+        : undefined;
+    }
+    current = current.cause;
+  }
+  return undefined;
+}
+
+/** The result code of a SQLite failure, without what extends it. */
+function primaryResultCode(value: unknown): number | undefined {
+  return isSqliteError(value) && value.errcode !== undefined
+    ? value.errcode & 0xff
+    : undefined;
 }

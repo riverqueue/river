@@ -1174,7 +1174,7 @@ type ExecutorTx struct {
 }
 
 func (t *ExecutorTx) Commit(ctx context.Context) error {
-	return t.tx.Commit(ctx)
+	return interpretError(t.tx.Commit(ctx))
 }
 
 func (t *ExecutorTx) Rollback(ctx context.Context) error {
@@ -1366,7 +1366,7 @@ func interpretError(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return rivertype.ErrNotFound
 	}
-	return err
+	return riverdriver.InterpretPostgresError(err)
 }
 
 // jobGetAvailableResultFromInternal decodes the job rows locked by

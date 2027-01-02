@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CompletionBatcher,
   CompletionDroppedError,
+  type CompletionProgress,
 } from "./completion-batcher.js";
 
 interface Item {
@@ -13,6 +14,19 @@ function results(items: readonly Item[]): ReadonlyMap<string, string> {
   return new Map(items.map((item) => [item.key, `persisted:${item.key}`]));
 }
 
+/** A `persist` that saves a whole batch, with the results `save` returns. */
+function saveAll(
+  save: (items: readonly Item[]) => Promise<ReadonlyMap<string, string>>
+) {
+  return async (
+    items: readonly Item[],
+    _signal: AbortSignal,
+    progress: CompletionProgress<string>
+  ) => {
+    progress.persisted(await save(items));
+  };
+}
+
 describe("CompletionBatcher", () => {
   it("applies bounded acceptance backpressure and promotes in FIFO order", async () => {
     const releases: (() => void)[] = [];
@@ -20,10 +34,10 @@ describe("CompletionBatcher", () => {
       batchSize: 1,
       flushIntervalMs: 1_000,
       maxPendingItems: 2,
-      persist: async (items) => {
+      persist: saveAll(async (items) => {
         await new Promise<void>((resolve) => releases.push(resolve));
         return results(items);
-      },
+      }),
     });
 
     const first = batcher.submit("1/1", { key: "1/1" });
@@ -84,8 +98,10 @@ describe("CompletionBatcher", () => {
     const batcher = new CompletionBatcher<Item, string>({
       batchSize: 2,
       flushIntervalMs: 10,
-      persist: async (items) =>
-        new Map([...items].reverse().map((item) => [item.key, item.key])),
+      persist: saveAll(
+        async (items) =>
+          new Map([...items].reverse().map((item) => [item.key, item.key]))
+      ),
     });
 
     const first = batcher.enqueue("10/1", { key: "10/1" });
@@ -102,10 +118,10 @@ describe("CompletionBatcher", () => {
       batchSize: 5_000,
       flushIntervalMs: 1_000,
       maxPendingItems: 10_000,
-      persist: async (items) => {
+      persist: saveAll(async (items) => {
         batches.push(items.map((item) => item.key));
         return results(items);
-      },
+      }),
     });
     const completions = Array.from({ length: 5_000 }, (_, index) => {
       const key = `${index + 1}/1`;
@@ -129,14 +145,14 @@ describe("CompletionBatcher", () => {
     const batcher = new CompletionBatcher<Item, string>({
       batchSize: 2,
       flushIntervalMs: 1_000,
-      persist: async (items) => {
+      persist: saveAll(async (items) => {
         batches.push(items.map((item) => item.key));
         active += 1;
         maximumActive = Math.max(maximumActive, active);
         await new Promise<void>((resolve) => releases.push(resolve));
         active -= 1;
         return results(items);
-      },
+      }),
     });
 
     const promises = [
@@ -175,11 +191,11 @@ describe("CompletionBatcher", () => {
       const batcher = new CompletionBatcher<Item, string>({
         batchSize: 2,
         flushIntervalMs: 10,
-        persist: async (items) => {
+        persist: saveAll(async (items) => {
           batches.push(items.map((item) => item.key));
           await new Promise<void>((resolve) => releases.push(resolve));
           return results(items);
-        },
+        }),
       });
 
       const first = batcher.enqueue("1/1", { key: "1/1" });
@@ -206,11 +222,11 @@ describe("CompletionBatcher", () => {
     const batcher = new CompletionBatcher<Item, string>({
       batchSize: 2,
       flushIntervalMs: 10,
-      persist: async (items) => {
+      persist: saveAll(async (items) => {
         batches.push(items.map((item) => item.key));
         await new Promise<void>((resolve) => releases.push(resolve));
         return results(items);
-      },
+      }),
     });
 
     const firstAttempt = batcher.enqueue("1/1", { key: "1/1" }, "1");
@@ -239,7 +255,7 @@ describe("CompletionBatcher", () => {
     const batcher = new CompletionBatcher<Item, string>({
       batchSize: 2,
       flushIntervalMs: 1_000,
-      persist: async () => new Map(),
+      persist: async () => undefined,
     });
 
     const first = batcher.enqueue("1/1", { key: "1/1" });
@@ -265,11 +281,11 @@ describe("CompletionBatcher", () => {
         decisions.push([error, count]);
         return "requeue";
       },
-      persist: async (items) => {
+      persist: saveAll(async (items) => {
         calls.push(items.map(({ key }) => key));
         if (calls.length === 1) throw failure;
         return results(items);
-      },
+      }),
     });
     const first = batcher.submit("1/1", { key: "1/1" });
     const second = batcher.submit("2/1", { key: "2/1" });
@@ -300,15 +316,15 @@ describe("CompletionBatcher", () => {
       batchSize: 1,
       flushIntervalMs: 0,
       maxPendingItems: 1,
-      onDrop: (error, count) => drops.push([error, count]),
+      onDrop: (error, items) => drops.push([error, items.length]),
       onPersistFailure: () => "drop",
-      persist: async (items) => {
+      persist: saveAll(async (items) => {
         if (fail) {
           fail = false;
           throw failure;
         }
         return results(items);
-      },
+      }),
     });
     const dropped = batcher.submit("1/1", { key: "1/1" });
     const later = batcher.submit("2/1", { key: "2/1" });
@@ -324,6 +340,64 @@ describe("CompletionBatcher", () => {
     await batcher.close();
   });
 
+  it("requeues only the rest of a batch that was saved in part", async () => {
+    const calls: string[][] = [];
+    const batcher = new CompletionBatcher<Item, string>({
+      batchSize: 2,
+      flushIntervalMs: 0,
+      onPersistFailure: () => "requeue",
+      persist: async (items, _signal, progress) => {
+        calls.push(items.map(({ key }) => key));
+        progress.persisted(results(items.slice(0, 1)));
+        if (calls.length === 1) throw new Error("transient");
+      },
+    });
+    const first = batcher.enqueue("1/1", { key: "1/1" });
+    const second = batcher.enqueue("2/1", { key: "2/1" });
+
+    await expect(first).resolves.toBe("persisted:1/1");
+    await expect(second).resolves.toBe("persisted:2/1");
+    await batcher.close();
+    expect(calls).toEqual([["1/1", "2/1"], ["2/1"]]);
+  });
+
+  it("requeues a completion behind the others", async () => {
+    const calls: string[] = [];
+    const batcher = new CompletionBatcher<Item, string>({
+      batchSize: 1,
+      flushIntervalMs: 0,
+      onPersistFailure: () => "requeue_last",
+      persist: saveAll(async (items) => {
+        calls.push(...items.map(({ key }) => key));
+        if (calls.length === 1) throw new Error("timed out");
+        return results(items);
+      }),
+    });
+    await Promise.all(
+      ["1/1", "2/1", "3/1"].map((key) => batcher.enqueue(key, { key }))
+    );
+    await batcher.close();
+    expect(calls).toEqual(["1/1", "2/1", "3/1", "1/1"]);
+  });
+
+  it("drops one completion and saves the rest of its batch", async () => {
+    const failure = new Error("rejected");
+    const batcher = new CompletionBatcher<Item, string>({
+      batchSize: 2,
+      flushIntervalMs: 0,
+      persist: async (items, _signal, progress) => {
+        progress.drop("1/1", failure);
+        progress.persisted(results(items.slice(1)));
+      },
+    });
+    const first = batcher.enqueue("1/1", { key: "1/1" });
+    const second = batcher.enqueue("2/1", { key: "2/1" });
+
+    await expect(first).rejects.toEqual(new CompletionDroppedError(failure));
+    await expect(second).resolves.toBe("persisted:2/1");
+    await batcher.close();
+  });
+
   it("drops every unpersisted completion after a failure while draining", async () => {
     const failure = new Error("outage");
     const drops: [unknown, number][] = [];
@@ -332,7 +406,7 @@ describe("CompletionBatcher", () => {
       batchSize: 1,
       flushIntervalMs: 0,
       maxPendingItems: 1,
-      onDrop: (error, count) => drops.push([error, count]),
+      onDrop: (error, items) => drops.push([error, items.length]),
       onPersistFailure: () => "requeue",
       persist: () =>
         new Promise((_resolve, reject) => {

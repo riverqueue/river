@@ -13,6 +13,7 @@ RSpec.describe River::Driver::Sequel do
       let(:client) { River::Client.new(driver) }
 
       it_behaves_like "driver shared examples"
+      it_behaves_like "Postgres rejected values"
       it_behaves_like "historical attempt error decoding"
 
       describe "client inserts" do
@@ -143,6 +144,7 @@ RSpec.describe River::Driver::Sequel do
     let(:client) { River::Client.new(driver) }
 
     it_behaves_like "driver shared examples"
+    it_behaves_like "SQLite rejected values"
     it_behaves_like "historical attempt error decoding"
     it_behaves_like "SQLite corrupt job isolation"
 

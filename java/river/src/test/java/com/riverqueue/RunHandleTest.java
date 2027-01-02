@@ -1133,7 +1133,7 @@ class RunHandleTest {
   }
 
   /** Whether another connection is waiting for a lock held by this one. */
-  private static boolean blocksAnother(Database database, int pid) throws SQLException {
+  static boolean blocksAnother(Database database, int pid) throws SQLException {
     try (var connection = database.connection();
         var statement =
             Sql.prepare(

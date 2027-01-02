@@ -696,7 +696,8 @@ pub(crate) async fn claim(
         WHERE id IN (
             SELECT river_job.id
             FROM river_job
-            WHERE queue = "#,
+            WHERE priority >= 0
+              AND queue = "#,
     );
     query.push_bind(params.queue);
     query.push(" AND scheduled_at <= ");

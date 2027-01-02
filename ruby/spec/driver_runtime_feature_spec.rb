@@ -13,12 +13,30 @@ RSpec.describe "River driver runtime contracts" do
   it_behaves_like "driver queue and leadership state"
 end
 
+if DB
+  RSpec.describe "Postgres rejected values", database: :postgres do
+    around(:each) { |example| test_transaction(&example) }
+
+    let(:driver) { River::Driver::Sequel.new(DB) }
+
+    it_behaves_like "Postgres rejected values"
+  end
+end
+
 RSpec.describe "SQLite driver timestamp contract", database: :sqlite do
   around(:each) { |example| sqlite_test_transaction(&example) }
 
   let(:driver) { River::Driver::Sequel.new(SQLITE_DB) }
 
   it_behaves_like "driver timestamp precision"
+end
+
+RSpec.describe "SQLite rejected values", database: :sqlite do
+  around(:each) { |example| sqlite_test_transaction(&example) }
+
+  let(:driver) { River::Driver::Sequel.new(SQLITE_DB) }
+
+  it_behaves_like "SQLite rejected values"
 end
 
 RSpec.describe "SQLite scheduler unique conflicts", database: :sqlite do
