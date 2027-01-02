@@ -3266,6 +3266,130 @@ func Test_Client_SoftStopTimeout(t *testing.T) {
 	})
 }
 
+func Test_Client_StartContextStopRefundsAttempt(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	type JobArgs struct {
+		testutil.JobArgsReflectKind[JobArgs]
+	}
+
+	type testBundle struct {
+		client          *Client[pgx.Tx]
+		insertRes       *rivertype.JobInsertResult
+		jobDeadlineChan chan time.Time
+		jobStartedChan  chan int64
+		subscribeChan   <-chan *Event
+	}
+
+	setup := func(t *testing.T) *testBundle {
+		t.Helper()
+
+		config := newTestConfig(t, "")
+
+		jobDeadlineChan := make(chan time.Time, 2)
+		jobStartedChan := make(chan int64, 2)
+		var runCount atomic.Int32
+		AddWorker(config.Workers, WorkFunc(func(ctx context.Context, job *Job[JobArgs]) error {
+			deadline, _ := ctx.Deadline()
+			jobDeadlineChan <- deadline
+			jobStartedChan <- job.ID
+			if runCount.Add(1) == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}))
+
+		var (
+			dbPool = riversharedtest.DBPool(ctx, t)
+			driver = riverpgxv5.New(dbPool)
+			schema = riverdbtest.TestSchema(ctx, t, driver, nil)
+		)
+		config.Schema = schema
+
+		client, err := NewClient(driver, config)
+		require.NoError(t, err)
+		subscribeChan, cancelSubscribe := client.Subscribe(EventKindJobInterrupted)
+		t.Cleanup(cancelSubscribe)
+
+		insertRes, err := client.Insert(ctx, JobArgs{}, &InsertOpts{MaxAttempts: 1})
+		require.NoError(t, err)
+
+		return &testBundle{
+			client:          client,
+			insertRes:       insertRes,
+			jobDeadlineChan: jobDeadlineChan,
+			jobStartedChan:  jobStartedChan,
+			subscribeChan:   subscribeChan,
+		}
+	}
+
+	assertRefundedAndRestart := func(t *testing.T, bundle *testBundle) {
+		t.Helper()
+
+		select {
+		case <-bundle.client.Stopped():
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for client to stop")
+		}
+
+		event := riversharedtest.WaitOrTimeout(t, bundle.subscribeChan)
+		require.Equal(t, EventKindJobInterrupted, event.Kind)
+		require.Equal(t, bundle.insertRes.Job.ID, event.Job.ID)
+		require.Equal(t, rivertype.JobStateAvailable, event.Job.State)
+
+		jobAfter, err := bundle.client.driver.GetExecutor().JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: bundle.insertRes.Job.ID, Schema: bundle.client.config.Schema})
+		require.NoError(t, err)
+		require.Equal(t, 0, jobAfter.Attempt)
+		require.Equal(t, rivertype.JobStateAvailable, jobAfter.State)
+		require.Empty(t, jobAfter.Errors)
+
+		require.NoError(t, bundle.client.Start(ctx))
+		require.Equal(t, bundle.insertRes.Job.ID, riversharedtest.WaitOrTimeout(t, bundle.jobStartedChan))
+
+		require.Eventually(t, func() bool {
+			job, err := bundle.client.JobGet(ctx, bundle.insertRes.Job.ID)
+			require.NoError(t, err)
+			return job.State == rivertype.JobStateCompleted
+		}, 5*time.Second, 10*time.Millisecond)
+
+		require.NoError(t, bundle.client.Stop(ctx))
+	}
+
+	t.Run("Cancel", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t)
+
+		startCtx, startCtxCancel := context.WithCancel(ctx)
+		defer startCtxCancel()
+
+		require.NoError(t, bundle.client.Start(startCtx))
+		require.Equal(t, bundle.insertRes.Job.ID, riversharedtest.WaitOrTimeout(t, bundle.jobStartedChan))
+
+		startCtxCancel()
+		assertRefundedAndRestart(t, bundle)
+	})
+
+	t.Run("DeadlineExpiry", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t)
+
+		startCtx, startCtxCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer startCtxCancel()
+		startDeadline, _ := startCtx.Deadline()
+
+		require.NoError(t, bundle.client.Start(startCtx))
+		require.Equal(t, bundle.insertRes.Job.ID, riversharedtest.WaitOrTimeout(t, bundle.jobStartedChan))
+		require.Equal(t, startDeadline, riversharedtest.WaitOrTimeout(t, bundle.jobDeadlineChan))
+
+		assertRefundedAndRestart(t, bundle)
+	})
+}
+
 type callbackWithCustomTimeoutArgs struct {
 	TimeoutValue time.Duration `json:"timeout"`
 }
