@@ -219,24 +219,43 @@ func (s *PeriodicJobEnqueuer) AddSafely(periodicJob *PeriodicJob) (rivertype.Per
 	return handle, nil
 }
 
-// AddManySafely adds many new periodic job to the enqueuer. The service's run loop is
-// woken immediately so that the job is scheduled appropriately, and inserted if
-// any RunOnStart flags are set to true.
+// AddManySafely adds many new periodic jobs to the enqueuer atomically. If any
+// job fails validation or has a duplicate ID, no jobs are added and the
+// registry is left unchanged. Otherwise, the service's run loop is woken
+// immediately so that the jobs are scheduled appropriately, and inserted if any
+// RunOnStart flags are set to true.
 func (s *PeriodicJobEnqueuer) AddManySafely(periodicJobs []*PeriodicJob) ([]rivertype.PeriodicJobHandle, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	handles := make([]rivertype.PeriodicJobHandle, len(periodicJobs))
-
-	for i, periodicJob := range periodicJobs {
+	// Validate all jobs and check for duplicate IDs before mutating any state so
+	// a failing batch does not partially register earlier jobs.
+	seenIDs := make(map[string]struct{}, len(periodicJobs))
+	for _, periodicJob := range periodicJobs {
 		if err := periodicJob.validate(); err != nil {
 			return nil, err
 		}
 
+		if periodicJob.ID == "" {
+			continue
+		}
+
+		if _, ok := s.periodicJobIDs[periodicJob.ID]; ok {
+			return nil, duplicatePeriodicJobIDError(periodicJob.ID)
+		}
+		if _, ok := seenIDs[periodicJob.ID]; ok {
+			return nil, duplicatePeriodicJobIDError(periodicJob.ID)
+		}
+		seenIDs[periodicJob.ID] = struct{}{}
+	}
+
+	handles := make([]rivertype.PeriodicJobHandle, len(periodicJobs))
+
+	for i, periodicJob := range periodicJobs {
 		handles[i] = s.nextHandle
 
-		if err := addUniqueID(s.periodicJobIDs, periodicJob.ID, handles[i]); err != nil {
-			return nil, err
+		if periodicJob.ID != "" {
+			s.periodicJobIDs[periodicJob.ID] = handles[i]
 		}
 
 		periodicJob.keepAlive = false
@@ -807,9 +826,13 @@ func addUniqueID(periodicJobIDs map[string]rivertype.PeriodicJobHandle, id strin
 	}
 
 	if _, ok := periodicJobIDs[id]; ok {
-		return errors.New("periodic job with ID already registered: " + id)
+		return duplicatePeriodicJobIDError(id)
 	}
 
 	periodicJobIDs[id] = handle
 	return nil
+}
+
+func duplicatePeriodicJobIDError(id string) error {
+	return errors.New("periodic job with ID already registered: " + id)
 }
