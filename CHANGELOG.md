@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a client that stops or loses leadership while it rebuilds an index on Postgres occasionally leaving an unfinished copy behind, which kept that index from being rebuilt again. [PR #1681](https://github.com/riverqueue/river/pull/1681).
 - Fixed a stuck job with unusual values preventing every stuck job from being rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 
   This affected jobs whose metadata isn't a JSON object, or contains a `cancel_attempted_at` that isn't a time. On Postgres, it also affected jobs whose `river:rescue_count` was changed to a number that isn't an integer or is too large, and on SQLite, jobs with a timestamp that isn't valid. The rescuer now treats a job whose metadata it can't read as not cancelled, and skips one whose timestamps it can't read. An invalid timestamp on SQLite no longer prevents other jobs from being fetched or scheduled either.

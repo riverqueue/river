@@ -224,6 +224,10 @@ type Executor interface {
 	// leaky right now because Postgres runs this `CONCURRENTLY` and that's not
 	// possible in SQLite.
 	//
+	// When ctx is done, this should give the database time to stop the rebuild
+	// before it returns, because until then the rebuild can still create
+	// artifacts that the caller wants to clean up.
+	//
 	// API is not stable. DO NOT USE.
 	IndexReindex(ctx context.Context, params *IndexReindexParams) error
 	IndexReindexArtifacts(ctx context.Context, params *IndexReindexArtifactsParams) ([]string, error)

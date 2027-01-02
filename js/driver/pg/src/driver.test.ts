@@ -1160,6 +1160,69 @@ describe("PgDriver", () => {
     releaseReindex();
   });
 
+  it.each([["has ended"], ["doesn't end in time"]])(
+    "looks for a stopped reindex's artifacts once it %s",
+    async (outcome) => {
+      const leased = mockLeasedPgClient();
+      const queries: string[] = [];
+      const query = (config: QueryConfig<unknown[]> | string) => {
+        const text = typeof config === "string" ? config : config.text;
+        queries.push(text);
+        if (text.includes("REINDEX INDEX")) return new Promise(() => {});
+        const rows = text.includes("AS index_name")
+          ? [{ exists: true, index_name: "river_job_kind" }]
+          : text.includes("AS artifact_name")
+            ? []
+            : [{ process_id: 1 }];
+        return Promise.resolve({ rowCount: rows.length, rows });
+      };
+      const base = mockPgClient();
+      base.query.mockImplementation(query as never);
+      leased.query.mockImplementation(query as never);
+      const pool = {
+        ...base,
+        connect: vi.fn(async () => leased as unknown as PoolClient),
+        idleCount: 1,
+        options: { max: 4 },
+        totalCount: 1,
+      } as unknown as Pool;
+      const artifactQueries = () =>
+        queries.filter((text) => text.includes("AS artifact_name")).length;
+      const stop = new AbortController();
+
+      const reindex = testPgDriver(pool)
+        .maintenanceReindex(
+          {
+            electedAt: CREATED_AT,
+            expiresAt: CREATED_AT.add({ minutes: 1 }),
+            leaderId: "leader",
+          },
+          ["river_job_kind"],
+          60_000,
+          stop.signal
+        )
+        .catch((error: unknown) => error);
+      await vi.waitFor(() =>
+        expect(queries.at(-1)).toContain("REINDEX INDEX CONCURRENTLY")
+      );
+      stop.abort(new Error("client is stopping"));
+      await vi.waitFor(() =>
+        expect(queries.at(-1)).toContain("pg_cancel_backend")
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(artifactQueries()).toBe(1);
+
+      // Otherwise, it stops waiting after a second.
+      if (outcome === "has ended") leased.emit("drain");
+      expect(await reindex).toBeInstanceOf(Error);
+      expect(artifactQueries()).toBe(2);
+      // Once its own connection is free, it tries to cancel the rebuild again.
+      expect(
+        queries.filter((text) => text.includes("pg_cancel_backend"))
+      ).toHaveLength(outcome === "has ended" ? 1 : 2);
+    }
+  );
+
   it("rejects a mismatched transaction before querying", async () => {
     const invalidTransaction = {} as PoolClient;
 

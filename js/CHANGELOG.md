@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a client that stops or loses leadership while it rebuilds an index on Postgres occasionally leaving an unfinished copy behind, which kept that index from being rebuilt again. [PR #1681](https://github.com/riverqueue/river/pull/1681).
 - Fixed one stuck job with unusual data keeping every other stuck job from being rescued. This could happen with a rescue count in its metadata that wasn't a small whole number, or a timestamp that SQLite couldn't read. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - The reindexer now goes on to the other indexes when it can't rebuild one, such as when a large index takes longer than `reindexerTimeout`. It also logs a warning when it skips an index because an earlier attempt left artifacts behind, which previously stopped that index from being rebuilt without any notice. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Scheduling, rescuing, and cleaning no longer pause when the system clock is set back. [PR #1655](https://github.com/riverqueue/river/pull/1655).

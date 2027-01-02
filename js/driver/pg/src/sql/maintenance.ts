@@ -44,6 +44,9 @@ import { toJobRowPartial } from "./rows.js";
 /** Statement timeout for dropping an aborted reindex's artifacts. */
 const REINDEX_CLEANUP_TIMEOUT_MS = 15_000;
 
+/** How long a cancelled reindex has to end before River discards its connection. */
+const REINDEX_CANCEL_TIMEOUT_MS = 1_000;
+
 /**
  * Leading comment identifying reindex statements River may cancel server
  * side. The cancellation only signals a backend still running a statement
@@ -847,7 +850,7 @@ async function withMaintenanceLeader<T>(
     // Until then the transaction would keep the leader row locked, which
     // holds up resigning and the next client's election.
     if (backend !== undefined) {
-      db.cancelBackend(backend.process_id, {
+      void db.cancelBackend(backend.process_id, {
         backendStart: backend.backend_start,
         transactionStart: backend.transaction_start,
       });
@@ -915,7 +918,8 @@ async function withMaintenanceLeader<T>(
  * Reindex one index concurrently on a dedicated connection with a
  * statement timeout, cancelling the statement server side on abort, or when
  * only the client gave up on it. Artifacts of such a rebuild are dropped, but
- * only once it has started, because others could belong to someone else's.
+ * only if it has started, because others could belong to someone else's. River
+ * first gives it a moment to end, as it can still create or rename them.
  */
 async function reindexOne(
   db: PgDatabase,
@@ -925,20 +929,38 @@ async function reindexOne(
 ): Promise<void> {
   if (db.pool === null) throw new Error("reindex pool preflight failed");
   if (signal.aborted) throw signal.reason;
-  const lease = new PgClientLease(await db.pool.connect());
+  // Whether a cancelled rebuild has ended, or false to stop waiting for that.
+  const ended = Promise.withResolvers<boolean>();
+  const giveUp = () => {
+    ended.resolve(false);
+  };
+  const lease = new PgClientLease(await db.pool.connect(), giveUp);
   const client = lease.client;
   let abandoned = false;
+  let endTimer: NodeJS.Timeout | undefined;
   let processID: number | undefined;
+  let started = false;
   const abort = () => {
     abandoned = true;
+    if (!started) {
+      lease.destroy();
+      giveUp();
+      return;
+    }
+    // node-postgres is drained once the server is done with the statement, even
+    // if its own `query_timeout` already rejected the query.
+    client.once("drain", () => {
+      ended.resolve(true);
+    });
+    endTimer = setTimeout(giveUp, REINDEX_CANCEL_TIMEOUT_MS);
     // Destroying the socket alone leaves a concurrent reindex running on
     // the server until it next writes to the dead connection.
-    db.cancelBackend(processID, { statementPrefix: REINDEX_STATEMENT });
-    lease.destroy();
+    void db.cancelBackend(processID, {
+      statementPrefix: REINDEX_STATEMENT,
+    });
   };
   let operationError: unknown;
   let operationFailed = false;
-  let started = false;
   try {
     signal.addEventListener("abort", abort, { once: true });
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
@@ -959,7 +981,11 @@ async function reindexOne(
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
     if (signal.aborted) throw signal.reason;
     started = true;
-    await lease.race(indexReindex(db, index, { tx: client }));
+    await lease.race(
+      Promise.race([indexReindex(db, index, { tx: client }), ended.promise])
+    );
+    // The rebuild can finish before its cancellation arrives.
+    signal.throwIfAborted();
   } catch (error: unknown) {
     operationError = error;
     operationFailed = true;
@@ -967,6 +993,17 @@ async function reindexOne(
     if (!signal.aborted && !lease.failed && !isServerError(error)) abort();
   } finally {
     signal.removeEventListener("abort", abort);
+  }
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the signal can abort while awaiting
+  if (abandoned) {
+    const hasEnded = await ended.promise;
+    clearTimeout(endTimer);
+    lease.destroy();
+    // Without a free connection in the pool, the rebuild can't be cancelled
+    // until its own is given up.
+    if (!hasEnded) {
+      await db.cancelBackend(processID, { statementPrefix: REINDEX_STATEMENT });
+    }
   }
 
   let resetError: unknown;
