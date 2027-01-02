@@ -21,6 +21,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
@@ -60,11 +61,14 @@ public final class RunHandle implements AutoCloseable {
   private final BatchSize cleanNotificationsBatch = new BatchSize();
   private final BatchSize cleanQueuesBatch = new BatchSize();
   private final BatchSize rescueBatch = new BatchSize();
+  private final BatchSize scheduleBatch = new BatchSize();
   private final AtomicBoolean cleanupBusy = new AtomicBoolean();
   private final AtomicBoolean extensionBusy = new AtomicBoolean();
   private final AtomicBoolean rescueBusy = new AtomicBoolean();
   private final AtomicBoolean maintenanceBusy = new AtomicBoolean();
   private final AtomicBoolean reindexBusy = new AtomicBoolean();
+  private final AtomicBoolean scheduleBusy = new AtomicBoolean();
+  private final AtomicReference<Instant> scheduleRequest = new AtomicReference<>();
   private volatile Instant nextReindex = Instant.MAX;
   private final Client.Builder config;
   private final AtomicBoolean cancelPollDue = new AtomicBoolean();
@@ -570,18 +574,24 @@ public final class RunHandle implements AutoCloseable {
     }
     if (!notifyQueues.isEmpty()) {
       try {
-        // Rescued jobs may belong to queues consumed only by peers. Notify once due so a peer
-        // doesn't fetch too early and then wait for its next periodic poll.
-        river.transaction(
-            connection -> {
-              river.notifyInsert(connection, notifyQueues);
-              return null;
-            });
+        notifyDueQueues(notifyQueues);
       } catch (RuntimeException error) {
         for (var queue : notifyQueues) fetchWakeups.add(new FetchWakeup(now, queue, true));
         throw error;
       }
     }
+  }
+
+  /**
+   * Jobs may belong to queues consumed only by peers. Notify them once due so a peer doesn't fetch
+   * too early and then wait for its next periodic poll.
+   */
+  private void notifyDueQueues(java.util.Set<String> queues) {
+    river.transaction(
+        connection -> {
+          river.notifyInsert(connection, queues);
+          return null;
+        });
   }
 
   // SQLite has one writer. Let short claims and completion batches take
@@ -1517,6 +1527,25 @@ public final class RunHandle implements AutoCloseable {
     }
   }
 
+  /**
+   * Schedules jobs for the last request. One that arrives during a run starts another, because that
+   * run may have missed a job that was just inserted, and the next service interval can be far
+   * away.
+   */
+  private void startScheduling() {
+    background(
+        scheduleBusy,
+        () -> {
+          var term = scheduleRequest.getAndSet(null);
+          if (term == null) return;
+          schedule(term);
+          observe("schedule_check");
+        },
+        () -> {
+          if (scheduleRequest.get() != null) startScheduling();
+        });
+  }
+
   private void insertPeriodicAndSchedule(Instant now, Instant term) {
     periodicChanged.set(false);
     for (var state : periodic.snapshot()) {
@@ -1553,8 +1582,8 @@ public final class RunHandle implements AutoCloseable {
       }
     }
     if (!ownsTerm(term)) return;
-    schedule(now);
-    observe("schedule_check");
+    scheduleRequest.set(term);
+    startScheduling();
   }
 
   private boolean ownsTerm(Instant term) {
@@ -1855,69 +1884,165 @@ public final class RunHandle implements AutoCloseable {
     return '"' + name.replace("\"", "\"\"") + '"';
   }
 
-  private void schedule(Instant now) {
-    river.transaction(
-        c -> {
-          if (river.database().dialect() == Database.Dialect.SQLITE)
-            try (var statement = Sql.prepare(c, Sql.query(river.database(), "writer_lock"))) {
-              statement.executeUpdate();
-            }
-          var due = new ArrayList<Scheduled>();
-          try (var statement =
-                  Sql.prepare(
-                      c,
-                      Sql.query(river.database(), "schedule_select"),
-                      river.database().timestamp(now));
-              var rows = statement.executeQuery()) {
-            while (rows.next())
-              due.add(new Scheduled(rows.getLong("id"), rows.getBytes("unique_key")));
-          }
-          for (var job : due) {
-            boolean collision = false;
-            if (job.key() != null)
-              try (var statement =
-                      Sql.prepare(
-                          c,
-                          Sql.query(river.database(), "schedule_collision"),
-                          job.id(),
-                          job.key());
-                  var rows = statement.executeQuery()) {
-                collision = rows.next();
-              }
-            var savepoint = c.setSavepoint();
-            try {
-              if (!collision)
-                try (var statement =
-                        Sql.prepare(
-                            c, Sql.query(river.database(), "schedule_available"), job.id());
-                    var rows = statement.executeQuery()) {
-                  if (rows.next()) river.notifyInsert(c, rows.getString(1));
-                }
-            } catch (SQLException error) {
-              if (!"23505".equals(error.getSQLState())) throw error;
-              c.rollback(savepoint);
-              collision = true;
-            } finally {
-              c.releaseSavepoint(savepoint);
-            }
-            // Clears the discarded bit of unique_states, which would otherwise make the job claim
-            // its key again and conflict with the job that holds it. The key and its other states
-            // are kept so that the job is still unique if it's retried.
-            if (collision)
-              try (var statement =
-                  Sql.prepare(
-                      c,
-                      Sql.query(river.database(), "schedule_discard"),
-                      river.database().timestamp(now),
-                      job.id())) {
-                statement.executeUpdate();
-              }
-          }
-          return null;
-        });
+  /** Makes jobs available that are due before the next few runs, until none are left. */
+  private void schedule(Instant term) {
+    while (ownsTerm(term)) {
+      int limit = scheduleBatch.size();
+      ScheduledBatch scheduled;
+      // Before the transaction, because this may need a connection too. Jobs that become due in the
+      // meantime are treated as early, so that they still wake their queue afterward.
+      var current = databaseNow();
+      long read = System.nanoTime();
+      try {
+        scheduled =
+            river.transaction(
+                connection -> {
+                  if (river.database().dialect() == Database.Dialect.SQLITE)
+                    try (var statement =
+                        Sql.prepare(connection, Sql.query(river.database(), "writer_lock"))) {
+                      statement.executeUpdate();
+                    }
+                  // The term may have ended while waiting for the connection or the lock.
+                  if (!ownsTerm(term)) return new ScheduledBatch(0, List.of());
+                  var elapsed = Duration.ofNanos(System.nanoTime() - read);
+                  var now =
+                      river
+                          .database()
+                          .timestamp(current.plus(elapsed).plus(config.maintenanceInterval));
+                  var jobs =
+                      river.database().dialect() == Database.Dialect.POSTGRES
+                          ? schedulePostgres(connection, now, limit)
+                          : scheduleSqlite(connection, now, limit);
+                  var due =
+                      jobs.stream()
+                          .collect(
+                              java.util.stream.Collectors.partitioningBy(
+                                  job -> !job.scheduledAt().isAfter(current)));
+                  river.notifyInsert(
+                      connection,
+                      due.get(true).stream()
+                          .map(FetchWakeup::queue)
+                          .collect(java.util.stream.Collectors.toSet()));
+                  return new ScheduledBatch(jobs.size(), due.get(false));
+                });
+      } catch (RuntimeException error) {
+        scheduleBatch.failed(error, System.nanoTime());
+        throw error;
+      }
+      scheduleBatch.succeeded();
+      // Workers can't claim the other jobs yet, so wake them when the jobs are due. Rounding the
+      // times up keeps a large batch from waking each queue thousands of times.
+      scheduled.early().stream()
+          .map(
+              job ->
+                  new FetchWakeup(
+                      Instant.ofEpochMilli((job.scheduledAt().toEpochMilli() / 100 + 1) * 100),
+                      job.queue(),
+                      true))
+          .distinct()
+          .forEach(fetchWakeups::add);
+      if (scheduled.size() < limit) return;
+      pauseBetweenBatches(term);
+    }
   }
 
-  private record Scheduled(long id, byte[] key) {}
+  /** The number of jobs in a batch, and those that weren't due yet when it was notified. */
+  private record ScheduledBatch(int size, List<FetchWakeup> early) {}
+
+  private List<FetchWakeup> schedulePostgres(Connection connection, Object now, int limit)
+      throws SQLException {
+    try (var statement =
+        Sql.prepareNamed(
+            connection,
+            Sql.query(river.database(), "JobSchedule"),
+            Sql.param("max", limit),
+            Sql.param("now", now))) {
+      river.database().limit(statement, BatchSize.QUERY_TIMEOUT);
+      return scheduled(statement);
+    }
+  }
+
+  // SQLite can't update rows in a CTE, so like Go, it needs several smaller queries.
+  private List<FetchWakeup> scheduleSqlite(Connection connection, Object now, int limit)
+      throws SQLException {
+    var database = river.database();
+    var available = new ArrayList<Long>();
+    var discarded = new ArrayList<Long>();
+    var unique = new java.util.LinkedHashMap<Long, byte[]>();
+    try (var statement =
+            Sql.prepareNamed(
+                connection,
+                Sql.query(database, "JobScheduleGetEligible"),
+                Sql.param("max", limit),
+                Sql.param("now", now));
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        byte[] key = rows.getBytes("unique_key");
+        if (key == null) available.add(rows.getLong("id"));
+        else unique.put(rows.getLong("id"), key);
+      }
+    }
+    var result = new ArrayList<FetchWakeup>();
+    for (var job : unique.entrySet()) {
+      boolean collision;
+      try (var statement =
+              Sql.prepareNamed(
+                  connection,
+                  Sql.query(database, "JobScheduleGetCollision"),
+                  Sql.param("id", job.getKey()),
+                  Sql.param("unique_key", job.getValue()));
+          var rows = statement.executeQuery()) {
+        collision = rows.next();
+      }
+      // Jobs of one batch can conflict with each other, so update each before checking the next.
+      if (collision) discarded.add(job.getKey());
+      else result.addAll(setAvailable(connection, List.of(job.getKey())));
+    }
+    if (!discarded.isEmpty())
+      try (var statement =
+          Sql.prepareNamed(
+              connection,
+              Sql.query(database, "JobScheduleSetDiscarded"),
+              Sql.param("id", database.array("bigint", discarded)),
+              Sql.param("now", now))) {
+        result.addAll(scheduled(statement));
+      }
+    if (!available.isEmpty()) result.addAll(setAvailable(connection, available));
+    return result;
+  }
+
+  private List<FetchWakeup> setAvailable(Connection connection, List<Long> ids)
+      throws SQLException {
+    try (var statement =
+        Sql.prepareNamed(
+            connection,
+            Sql.query(river.database(), "JobScheduleSetAvailable"),
+            Sql.param("id", river.database().array("bigint", ids)))) {
+      return scheduled(statement);
+    }
+  }
+
+  private static List<FetchWakeup> scheduled(java.sql.PreparedStatement statement)
+      throws SQLException {
+    var result = new ArrayList<FetchWakeup>();
+    try (var rows = statement.executeQuery()) {
+      while (rows.next())
+        result.add(
+            new FetchWakeup(
+                scheduledAt(rows.getString("scheduled_at")), rows.getString("queue"), true));
+    }
+    return result;
+  }
+
+  private static Instant scheduledAt(String value) {
+    try {
+      return Database.instant(value);
+    } catch (java.time.DateTimeException | IndexOutOfBoundsException error) {
+      // SQLite can store text that isn't a time. The query found it due, so a worker can claim the
+      // job and report the problem. Failing here would keep every other job from being scheduled.
+      return Instant.EPOCH;
+    }
+  }
 
   private void rescue(Instant term) {
     if (!ownsTerm(term)) return;

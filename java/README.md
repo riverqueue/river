@@ -714,8 +714,9 @@ step complete even if an enclosing transaction later rolls back.
 ### Scheduled jobs
 
 [Schedule a job](https://riverqueue.com/docs/scheduled-jobs) by supplying an
-`Instant`. The leader's scheduler makes it available once due; execution also
-depends on scheduler cadence and queue capacity.
+`Instant`. The leader's scheduler makes it available shortly before it's due, and
+workers start it once it's due. The exact time also depends on scheduler cadence and
+queue capacity.
 
 ```java
 client.insert(email, new SendEmail("hello@example.com", "Reminder"),

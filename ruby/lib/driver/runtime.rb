@@ -350,13 +350,17 @@ module River::Driver
     # job in the same pass shares that key. The queries find these conflicts
     # before they write, so the pass never needs a savepoint to recover from a
     # failed write.
-    def job_schedule(now: nil, max: 1_000)
+    #
+    # With a +now+ in the future, jobs can become available before they're due.
+    # Workers can't start those yet, so only queues with jobs that are due, or will
+    # be by the time that the transaction commits, are notified. As in Go, that
+    # includes queues with only discarded jobs.
+    def job_schedule(now: nil, max: 10_000)
       transaction do
-        queues = runtime_postgres? ? runtime_schedule_postgres(now, Integer(max)) : runtime_schedule_sqlite(now, Integer(max))
-        # Notify each changed queue, including queues with only discarded
-        # jobs, as Go does.
-        queues.uniq.each { |queue| runtime_notify("river_insert", queue: queue) }
-        queues.length
+        rows = runtime_postgres? ? runtime_schedule_postgres(now, Integer(max)) : runtime_schedule_sqlite(now, Integer(max))
+        due = rows.select { |row| [1, true].include?(runtime_value(row, :due)) }
+        due.map { |row| runtime_value(row, :queue) }.uniq.each { |queue| runtime_notify("river_insert", queue: queue) }
+        rows.length
       end
     end
 
@@ -1137,7 +1141,7 @@ module River::Driver
     # kept so that the job is still unique if it's retried.
     private def runtime_schedule_postgres(now, max)
       now = runtime_now(now)
-      runtime_query_rows(<<~SQL).map { |row| runtime_value(row, :queue) }
+      runtime_query_rows(<<~SQL)
         WITH jobs_to_schedule AS (
             SELECT id, state, unique_key, unique_states, priority, scheduled_at
             FROM river_job
@@ -1188,7 +1192,7 @@ module River::Driver
                                  ELSE river_job.unique_states END
         FROM job_updates
         WHERE river_job.id = job_updates.id
-        RETURNING river_job.queue
+        RETURNING river_job.queue, river_job.scheduled_at <= clock_timestamp() + interval '5 milliseconds' AS due
       SQL
     end
 
@@ -1203,12 +1207,14 @@ module River::Driver
     # unique_states so that it doesn't conflict with the job that holds the key.
     private def runtime_schedule_sqlite(now, max)
       rows = runtime_query_rows(<<~SQL)
-        SELECT id, queue, unique_key IS NOT NULL AS has_unique_key
+        SELECT id, unique_key IS NOT NULL AS has_unique_key
         FROM river_job
         WHERE state IN ('retryable', 'scheduled') AND scheduled_at <= #{runtime_now(now)}
         ORDER BY priority, scheduled_at, id
         LIMIT #{max}
       SQL
+      return rows if rows.empty?
+
       available = [] #: Array[Integer]
       discarded = [] #: Array[Integer]
       rows.each do |row|
@@ -1249,7 +1255,12 @@ module River::Driver
       end
       runtime_execute("UPDATE river_job SET state = 'available' WHERE id IN (#{available.join(",")})") unless available.empty?
 
-      rows.map { |row| runtime_value(row, :queue) }
+      # Checked last because more jobs may have come due in the meantime.
+      runtime_query_rows(<<~SQL)
+        SELECT queue, scheduled_at <= #{runtime_now(nil, plus: 0.005)} AS due
+        FROM river_job
+        WHERE id IN (#{rows.map { |row| runtime_value(row, :id).to_i }.join(",")})
+      SQL
     end
 
     private def runtime_retry_assignments(now)

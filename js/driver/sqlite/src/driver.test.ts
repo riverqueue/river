@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import {
@@ -2445,6 +2445,68 @@ describe("SqliteDriver", () => {
       }
     }
   );
+
+  test("schedules jobs without a unique key with one statement, like Go", async () => {
+    const { driver } = await setup();
+    const now = Temporal.Instant.from("2026-08-30T18:50:00Z");
+    const unique = (byte: number) => ({
+      uniqueKey: new Uint8Array(32).fill(byte),
+      uniqueStates: ["available" as const],
+    });
+    await driver.jobInsertMany(
+      [1, 2].map((byte) => ({
+        args: {},
+        kind: "existing",
+        ...unique(byte),
+      }))
+    );
+    const jobs = (
+      await driver.jobInsertMany(
+        // The second of the jobs with key 3 conflicts with the first.
+        [null, 1, null, 3, 2, null, 3, null].map((byte) => ({
+          args: {},
+          kind: "scheduled",
+          scheduledAt: now,
+          state: "scheduled" as const,
+          ...(byte === null ? {} : unique(byte)),
+        }))
+      )
+    ).map(({ job }) => job.id);
+
+    const all = vi.spyOn(StatementSync.prototype, "all");
+    const get = vi.spyOn(StatementSync.prototype, "get");
+    let scheduled;
+    let updates;
+    try {
+      scheduled = await driver.jobSchedule({ now });
+      updates = (
+        [...all.mock.contexts, ...get.mock.contexts] as StatementSync[]
+      ).filter((statement) => statement.sourceSQL.includes("UPDATE river_job"));
+    } finally {
+      all.mockRestore();
+      get.mockRestore();
+    }
+
+    expect(
+      scheduled.map(({ conflictDiscarded, job }) => [
+        jobs.indexOf(job.id),
+        conflictDiscarded,
+        job.state,
+      ])
+    ).toEqual([
+      [0, false, "available"],
+      [1, true, "discarded"],
+      [2, false, "available"],
+      [3, false, "available"],
+      [4, true, "discarded"],
+      [5, false, "available"],
+      [6, true, "discarded"],
+      [7, false, "available"],
+    ]);
+    // One for the discarded jobs, one for the unique job that's available, and
+    // one for the others.
+    expect(updates).toHaveLength(3);
+  });
 
   test("schedules unique jobs and runs bounded rescue and cleaners", async () => {
     const { database, driver } = await setup();

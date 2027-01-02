@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   A worker couldn't tell `null` from an empty object, although any River client can store either. If a job's arguments can be `null`, check for `nil` before reading from `job.args`: `job.args["id"]` used to return `nil` for these jobs, and now raises `NoMethodError`. Jobs with any other arguments need no changes.
 - Cleaning up more than 1,000 jobs, or rescuing more than 1,000, no longer takes several rounds of maintenance 30 seconds apart. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Scheduled and retried jobs are now available when they're due, rather than up to five seconds later, unless they were scheduled less than five seconds ahead. When many of them are due at once, they're no longer made available at only about 200 a second. As with River for Go, clients aren't notified of a job that was made available ahead of time, so it starts once its queue looks for jobs again and has room for it. [PR #1660](https://github.com/riverqueue/river/pull/1660).
 
 ### Fixed
 

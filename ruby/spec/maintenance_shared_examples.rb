@@ -52,6 +52,23 @@ RSpec.shared_examples "maintenance" do
     expect(@driver.queue_list.map(&:name)).to eq(["used"])
   end
 
+  it "schedules all jobs that are due before its next run, and notifies the queues of those that are due now" do
+    small_batches
+    notified = []
+    @driver.define_singleton_method(:runtime_notify) { |topic, payload| notified << [topic, payload] }
+    client = maintenance_client
+    now = Time.now.utc
+    jobs = [-10, -3, 0, 4, 4, 30].each_with_index.map do |delay, index|
+      client.insert(River::JobArgsHash.new(:schedule, {}), queue: (delay > 0) ? "later" : "due#{index % 2}", scheduled_at: now + delay, state: :scheduled).job
+    end
+
+    run_service(client, :schedule_jobs)
+
+    expect(jobs.map { |job| client.job_get(job.id).state }).to eq(%w[available available available available available scheduled])
+    expect(notified.uniq).to contain_exactly(["river_insert", {queue: "due0"}], ["river_insert", {queue: "due1"}])
+    expect(@driver.job_get_available(attempted_by: "worker", max: 10, queue: "later")).to be_empty
+  end
+
   it "rescues all stuck jobs by their worker's rules" do
     small_batches
     now = Time.now.utc
