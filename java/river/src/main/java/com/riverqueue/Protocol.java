@@ -98,6 +98,15 @@ final class Protocol {
         default -> {}
       }
     }
+
+    /**
+     * Reports whether a newly claimed job was cancelled since its claim began, and forgets its
+     * cancellation. An earlier one doesn't count because the job has been retried since.
+     */
+    boolean cancelledSince(long jobId, long claimStarted) {
+      Long cancelled = pendingCancellation.remove(jobId);
+      return cancelled != null && cancelled - claimStarted >= 0;
+    }
   }
 
   enum LeadershipNotice {

@@ -55,10 +55,10 @@ pub(super) async fn run_dynamic_queues(
     queues_ready: oneshot::Sender<()>,
 ) -> Result<(), Error> {
     // Running jobs learn of cancellation requests by polling until every
-    // producer has drained: regularly without a notifier, and occasionally
-    // with one in case a notification was lost. Whether the client has one is
-    // known only once a Postgres server's capabilities are detected, so the
-    // poll checks each time.
+    // producer has drained: regularly without a notifier or while stopping,
+    // and occasionally with one in case a notification was lost. Whether the
+    // client has one is known only once a Postgres server's capabilities are
+    // detected, so the poll checks each time.
     let _cancellation_poll = AbortOnDrop(tokio::spawn(poll_job_cancellations(
         Arc::clone(&inner),
         fetch_cancel.clone(),
@@ -149,7 +149,8 @@ fn jittered_fetch_poll_interval(interval: Duration) -> Duration {
 /// Whether the client has a notifier is checked each time, since a Postgres
 /// server's lack of `LISTEN`/`NOTIFY` is detected only once the client runs.
 /// It keeps checking after `stopping` fires, so jobs can still be cancelled
-/// while producers drain; the caller aborts it once they have.
+/// while producers drain; the caller aborts it once they have. The notifier
+/// stops right away then, so the client is like one without it.
 async fn poll_job_cancellations(inner: Arc<ClientInner>, stopping: CancellationToken) {
     let mut poll = tokio::time::interval(QUEUE_CONFIG_POLL_INTERVAL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -158,7 +159,10 @@ async fn poll_job_cancellations(inner: Arc<ClientInner>, stopping: CancellationT
     let mut last_checked = tokio::time::Instant::now();
     loop {
         poll.tick().await;
-        if inner.has_notifier() && last_checked.elapsed() < inner.notification_poll_interval {
+        if inner.has_notifier()
+            && !stopping.is_cancelled()
+            && last_checked.elapsed() < inner.notification_poll_interval
+        {
             continue;
         }
         last_checked = tokio::time::Instant::now();

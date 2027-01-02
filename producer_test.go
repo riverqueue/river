@@ -612,8 +612,9 @@ func testProducer(t *testing.T, makeProducer func(ctx context.Context, t *testin
 				producer.config.MaxWorkers = 1
 
 				// Each mode polls on its own interval. The other one is too long
-				// for the test to pass if it's used instead.
-				if producer.config.Notifier == nil {
+				// for the test to pass if it's used instead. Stopping also stops
+				// the notifier, so it's like having none.
+				if producer.config.Notifier == nil || state == "Stopping" {
 					producer.config.NotificationPollInterval = time.Hour
 					producer.config.QueuePollInterval = 20 * time.Millisecond
 				} else {

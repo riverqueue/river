@@ -100,3 +100,49 @@ func exerciseClientCancelRunningJob[TTx any](ctx context.Context, t *testing.T, 
 	require.Equal(t, insertRes.Job.ID, event.Job.ID)
 	require.Equal(t, rivertype.JobStateCancelled, event.Job.State)
 }
+
+// Another client can cancel a job that a graceful stop waits for, although the
+// stopping client no longer receives notifications.
+func exerciseClientCancelRunningJobWhileStopping[TTx any](ctx context.Context, t *testing.T, driver riverdriver.Driver[TTx], schema string) {
+	t.Helper()
+
+	config := newTestConfig(t, schema)
+
+	var jobStarted testsignal.TestSignal[int64]
+	jobStarted.Init(t)
+
+	river.AddWorker(config.Workers, river.WorkFunc(func(ctx context.Context, job *river.Job[cancelRunningJobArgs]) error {
+		jobStarted.Signal(job.ID)
+		<-ctx.Done()
+		return ctx.Err()
+	}))
+
+	client, err := river.NewClient(driver, config)
+	require.NoError(t, err)
+
+	insertRes, err := client.Insert(ctx, &cancelRunningJobArgs{}, nil)
+	require.NoError(t, err)
+
+	startClient(ctx, t, client)
+	t.Cleanup(func() { require.NoError(t, client.StopAndCancel(ctx)) })
+	require.Equal(t, insertRes.Job.ID, jobStarted.WaitOrTimeout())
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- client.Stop(ctx) }()
+
+	// Request cancellation the way JobCancel does, but without a notification,
+	// which the client could still receive if it has only begun to stop.
+	_, err = driver.GetExecutor().JobUpdate(ctx, &riverdriver.JobUpdateParams{
+		ID:              insertRes.Job.ID,
+		Metadata:        []byte(`{"cancel_attempted_at":"2026-01-02T03:04:05Z"}`),
+		MetadataDoMerge: true,
+		Schema:          schema,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, riversharedtest.WaitOrTimeout(t, stopped))
+
+	job, err := client.JobGet(ctx, insertRes.Job.ID)
+	require.NoError(t, err)
+	require.Equal(t, rivertype.JobStateCancelled, job.State)
+}

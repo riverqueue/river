@@ -480,8 +480,13 @@ LIMIT @max
 -- name: database_version
 SELECT version(), coalesce(current_setting('yb_enable_listen_notify', true), 'off')::boolean
 
--- name: cancel_requested
-SELECT id FROM {schema}river_job WHERE state='running' AND metadata->>'cancel_attempted_at' IS NOT NULL
+-- name: JobGetCancelRequested
+SELECT id
+FROM {schema}river_job
+WHERE id = any(@id::bigint[])
+    AND metadata ?? 'cancel_attempted_at'
+    AND state = 'running'
+ORDER BY id
 
 -- name: notification_cursor
 SELECT coalesce(max(id),0) FROM {schema}river_notification

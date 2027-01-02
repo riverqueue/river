@@ -17,7 +17,8 @@ use riverqueue::{
         ClientBuilderExt, Database, Pilot, PilotError, PilotProducer, ProducerConfiguration,
         ProducerStartContext,
     },
-    Client, EventKind, Job, JobArgs, JobState, QueueConfig, WorkContext, WorkOutcome, Workers,
+    Client, ClientBuilder, EventKind, Job, JobArgs, JobState, QueueConfig, WorkContext,
+    WorkOutcome, Workers,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc};
@@ -214,19 +215,20 @@ async fn checks_for_lost_cancellations_only_after_interval(backend: Backend) {
     backend.cleanup().await;
 }
 
-/// A client with notifications still cancels its running job when the
-/// cancellation's notification was lost, like if it was sent while the
-/// client's notifier was reconnecting, because it also checks for
-/// cancellation requests occasionally.
-async fn polls_for_lost_cancellation_notification(backend: Backend) {
+/// A client cancels its running job once it polls a cancellation request that
+/// it wasn't notified of. With `while_stopping`, it's waiting for that job to
+/// finish.
+async fn polls_for_cancellation(
+    backend: Backend,
+    configure: fn(ClientBuilder) -> ClientBuilder,
+    while_stopping: bool,
+) {
     let started = Arc::new(Semaphore::new(0));
-    let client = Client::builder(backend.database())
-        .notification_poll_interval(Duration::ZERO)
+    let builder = Client::builder(backend.database())
         .queue(riverqueue::QUEUE_DEFAULT, QueueConfig::new(1))
         .without_leader_election()
-        .workers(waiting_workers(&started))
-        .build()
-        .unwrap();
+        .workers(waiting_workers(&started));
+    let client = configure(builder).build().unwrap();
     let mut events = client.subscribe(&[EventKind::JobCancelled]).unwrap();
     let mut run = client.start().unwrap();
     run.wait_ready().await.unwrap();
@@ -237,6 +239,9 @@ async fn polls_for_lost_cancellation_notification(backend: Backend) {
         .expect("the job should start")
         .unwrap()
         .forget();
+    if while_stopping {
+        run.stopper().stop();
+    }
     backend.request_cancellation_without_notification(id).await;
 
     let event = tokio::time::timeout(TIMEOUT, events.recv())
@@ -251,6 +256,33 @@ async fn polls_for_lost_cancellation_notification(backend: Backend) {
         .expect("the client should stop")
         .unwrap();
     backend.cleanup().await;
+}
+
+/// Defines the scenarios of [`polls_for_cancellation`] for one database's
+/// `backend`.
+macro_rules! cancellation_scenarios {
+    () => {
+        /// A notification can be lost, like while the notifier reconnects, so
+        /// a client with notifications polls occasionally.
+        #[tokio::test]
+        async fn polls_for_lost_cancellation_notification() {
+            let configure =
+                |builder: ClientBuilder| builder.notification_poll_interval(Duration::ZERO);
+            polls_for_cancellation(backend().await, configure, false).await;
+        }
+
+        #[tokio::test]
+        async fn polls_without_notifications() {
+            let configure = ClientBuilder::without_notifications;
+            polls_for_cancellation(backend().await, configure, false).await;
+        }
+
+        /// A stopping client no longer receives notifications.
+        #[tokio::test]
+        async fn polls_with_notifications_while_stopping() {
+            polls_for_cancellation(backend().await, |builder| builder, true).await;
+        }
+    };
 }
 
 /// A notifier must not disable polling of queue controls: a lost pause
@@ -325,87 +357,26 @@ async fn polls_for_lost_queue_controls(backend: Backend, poll_only: bool) {
     backend.cleanup().await;
 }
 
-/// A client without notifications cancels its running job once it polls the
-/// cancellation another client requested, including while it's stopping and
-/// waiting for that job.
-async fn polls_for_remote_cancellation(backend: Backend) {
-    for while_stopping in [false, true] {
-        let started = Arc::new(Semaphore::new(0));
-        let client = Client::builder(backend.database())
-            .queue(riverqueue::QUEUE_DEFAULT, QueueConfig::new(1))
-            .without_leader_election()
-            .without_notifications()
-            .workers(waiting_workers(&started))
-            .build()
-            .unwrap();
-        let other = Client::builder(backend.database()).build().unwrap();
-        let mut events = client.subscribe(&[EventKind::JobCancelled]).unwrap();
-        let mut run = client.start().unwrap();
-        run.wait_ready().await.unwrap();
-
-        let id = other.insert(WaitArgs {}).await.unwrap().job.row.id;
-        tokio::time::timeout(TIMEOUT, started.acquire())
-            .await
-            .expect("the job should start")
-            .unwrap()
-            .forget();
-        if while_stopping {
-            run.stopper().stop();
-        }
-        other.jobs().cancel(id).await.unwrap();
-
-        let event = tokio::time::timeout(TIMEOUT, events.recv())
-            .await
-            .expect("the job should be cancelled")
-            .unwrap();
-        let job = &event.as_job().expect("a job event").job;
-        assert_eq!(job.id, id);
-        assert_eq!(job.state, JobState::Cancelled, "{job:?}");
-        tokio::time::timeout(TIMEOUT, run.stop())
-            .await
-            .expect("the client should stop")
-            .unwrap();
-    }
-    backend.cleanup().await;
-}
-
 #[cfg(all(feature = "postgres", river_postgres_tests))]
 mod postgres {
     use super::*;
 
-    #[tokio::test]
-    async fn checks_for_lost_cancellations_only_after_interval() {
-        super::checks_for_lost_cancellations_only_after_interval(Backend::Postgres(
-            support::PostgresSchema::new("river_poll_cancel_interval").await,
-        ))
-        .await;
+    async fn backend() -> Backend {
+        Backend::Postgres(support::PostgresSchema::new("river_poll_cancel").await)
     }
 
+    cancellation_scenarios!();
+
     #[tokio::test]
-    async fn polls_for_lost_cancellation_notification() {
-        super::polls_for_lost_cancellation_notification(Backend::Postgres(
-            support::PostgresSchema::new("river_poll_cancel_lost").await,
-        ))
-        .await;
+    async fn checks_for_lost_cancellations_only_after_interval() {
+        super::checks_for_lost_cancellations_only_after_interval(backend().await).await;
     }
 
     #[tokio::test]
     async fn polls_for_lost_queue_controls() {
         for poll_only in [false, true] {
-            super::polls_for_lost_queue_controls(
-                Backend::Postgres(support::PostgresSchema::new("river_poll_queue_controls").await),
-                poll_only,
-            )
-            .await;
+            super::polls_for_lost_queue_controls(backend().await, poll_only).await;
         }
-    }
-
-    #[tokio::test]
-    async fn polls_for_remote_cancellation() {
-        super::polls_for_remote_cancellation(Backend::Postgres(
-            support::PostgresSchema::new("river_poll_cancel").await,
-        ))
-        .await;
     }
 }
 
@@ -413,29 +384,22 @@ mod postgres {
 mod sqlite {
     use super::*;
 
-    #[tokio::test]
-    async fn checks_for_lost_cancellations_only_after_interval() {
+    async fn backend() -> Backend {
         let (pool, path) = support::sqlite_file_pool(4).await;
-        super::checks_for_lost_cancellations_only_after_interval(Backend::Sqlite(pool, path)).await;
+        Backend::Sqlite(pool, path)
     }
 
+    cancellation_scenarios!();
+
     #[tokio::test]
-    async fn polls_for_lost_cancellation_notification() {
-        let (pool, path) = support::sqlite_file_pool(4).await;
-        super::polls_for_lost_cancellation_notification(Backend::Sqlite(pool, path)).await;
+    async fn checks_for_lost_cancellations_only_after_interval() {
+        super::checks_for_lost_cancellations_only_after_interval(backend().await).await;
     }
 
     #[tokio::test]
     async fn polls_for_lost_queue_controls() {
         for poll_only in [false, true] {
-            let (pool, path) = support::sqlite_file_pool(4).await;
-            super::polls_for_lost_queue_controls(Backend::Sqlite(pool, path), poll_only).await;
+            super::polls_for_lost_queue_controls(backend().await, poll_only).await;
         }
-    }
-
-    #[tokio::test]
-    async fn polls_for_remote_cancellation() {
-        let (pool, path) = support::sqlite_file_pool(4).await;
-        super::polls_for_remote_cancellation(Backend::Sqlite(pool, path)).await;
     }
 }

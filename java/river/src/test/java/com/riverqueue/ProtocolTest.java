@@ -164,6 +164,27 @@ class ProtocolTest {
     assertTrue(leadership.isEmpty());
   }
 
+  @Test
+  void aCancellationAppliesToAClaimInProgress() {
+    var dispatcher = dispatcher();
+    long claimStarted = System.nanoTime();
+    dispatcher.dispatch(Protocol.TOPIC_CONTROL, Protocol.cancel(42, "default").payload());
+    assertTrue(dispatcher.cancelledSince(42, claimStarted));
+    assertFalse(dispatcher.cancelledSince(42, claimStarted), "It only applies once");
+  }
+
+  @Test
+  void aCancellationFromBeforeTheClaimIsIgnored() {
+    var dispatcher = dispatcher();
+    dispatcher.dispatch(Protocol.TOPIC_CONTROL, Protocol.cancel(42, "default").payload());
+    assertFalse(dispatcher.cancelledSince(42, System.nanoTime() + 1));
+  }
+
+  private static Protocol.Dispatcher dispatcher() {
+    return new Protocol.Dispatcher(
+        "client", Map.of(), new HashMap<>(), queue -> {}, leadership -> {});
+  }
+
   private static WorkContext<String> context(long id) {
     return context(id, Json.object());
   }

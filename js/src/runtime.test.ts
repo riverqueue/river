@@ -464,8 +464,10 @@ function fakeJob(kind = "test", id = 101n): JobRow {
 /** Start a client that works the driver's jobs and completes them together. */
 async function startCompleting(
   driver: FakeRuntimeDriver,
-  work: (context: { readonly job: JobRow }) => Promise<void> | void = () =>
-    undefined
+  work: (context: {
+    readonly job: JobRow;
+    readonly signal: AbortSignal;
+  }) => Promise<void> | void = () => undefined
 ) {
   const metrics: RiverMetric[] = [];
   const timer = new FakeTimer();
@@ -5316,6 +5318,34 @@ describe("Client runtime database faults", () => {
       await run.stop();
     });
   }
+
+  it("doesn't cancel a later attempt of a job for a check begun during an earlier one", async () => {
+    const driver = new FakeRuntimeDriver();
+    driver.claim = [fakeJob()];
+    const firstCheck = Promise.withResolvers<readonly bigint[]>();
+    let checks = 0;
+    Object.assign(driver, {
+      jobGetCancelRequested: () => (++checks === 1 ? firstCheck.promise : []),
+    });
+    const { run } = await startCompleting(driver, async ({ job, signal }) => {
+      if (job.attempt === 1) {
+        await waitUntil(() => checks === 1);
+        driver.claim = [{ ...fakeJob(), attempt: 2 }];
+        return;
+      }
+      firstCheck.resolve([job.id]);
+      // The second check begins once the first one's result was applied.
+      await waitUntil(() => checks >= 2);
+      signal.throwIfAborted();
+    });
+
+    await waitUntil(() => driver.completions.length === 2);
+    await run.stop();
+    expect(driver.completions.map(({ kind }) => kind)).toEqual([
+      "complete",
+      "complete",
+    ]);
+  });
 
   it("stops without waiting for a database connection during an outage", async () => {
     const driver = new FakeRuntimeDriver();
