@@ -257,9 +257,18 @@ func (r *Replacer) RunSafely(ctx context.Context, argPlaceholder, sql string, ar
 // merged, with the new params taking precedent.
 func WithReplacements(ctx context.Context, replacements map[string]Replacement, namedArgs map[string]any) context.Context {
 	if container, ok := ctx.Value(contextKey{}).(*contextContainer); ok {
-		maps.Copy(container.NamedArgs, namedArgs)
-		maps.Copy(container.Replacements, replacements)
-		return ctx
+		mergedNamedArgs := make(map[string]any, len(container.NamedArgs)+len(namedArgs))
+		maps.Copy(mergedNamedArgs, container.NamedArgs)
+		maps.Copy(mergedNamedArgs, namedArgs)
+
+		mergedReplacements := make(map[string]Replacement, len(container.Replacements)+len(replacements))
+		maps.Copy(mergedReplacements, container.Replacements)
+		maps.Copy(mergedReplacements, replacements)
+
+		return context.WithValue(ctx, contextKey{}, &contextContainer{
+			NamedArgs:    mergedNamedArgs,
+			Replacements: mergedReplacements,
+		})
 	}
 
 	if namedArgs == nil {
