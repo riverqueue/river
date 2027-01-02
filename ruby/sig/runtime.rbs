@@ -8,6 +8,9 @@ module River
   JOB_TIMEOUT_DEFAULT: Float
   QUEUE_NAME_REGEX: Regexp
   QUEUE_NUM_WORKERS_MAX: Integer
+  REINDEXER_INDEX_NAMES_DEFAULT: Array[String]
+  REINDEXER_TIMEOUT_DEFAULT: Float
+  RESCUE_STUCK_JOBS_AFTER_DEFAULT: Float
 
   EVENT_JOB_CANCELLED: Symbol
   EVENT_JOB_COMPLETED: Symbol
@@ -42,8 +45,9 @@ module River
   end
 
   class JobRowDecodeError < Error
+    attr_reader fields: Array[Symbol]
     attr_reader job: JobRow
-    def initialize: (JobRow, String) -> void
+    def initialize: (JobRow, String, ?fields: Array[Symbol]) -> void
   end
 
   class JobCancelError < Error
@@ -166,6 +170,10 @@ module River
     def resolved_fetch_poll_interval: (Config) -> Float
   end
 
+  class DefaultReindexerSchedule
+    def next: (Time) -> Time
+  end
+
   class DefaultClientID
     HOSTNAME_MAX_LENGTH: Integer
     @mutex: Mutex
@@ -197,6 +205,10 @@ module River
     @periodic_jobs: Array[untyped]
     @plugins: Array[untyped]
     @queues: Hash[String, QueueConfig]
+    @reindexer_index_names: Array[String]
+    @reindexer_schedule: untyped
+    @reindexer_timeout: Float?
+    @rescue_stuck_jobs_after: Float?
     @retry_policy: untyped
     @workers: Workers
 
@@ -214,6 +226,9 @@ module River
     attr_reader periodic_jobs: Array[untyped]
     attr_reader plugins: Array[untyped]
     attr_reader queues: Hash[String, QueueConfig]
+    attr_reader reindexer_index_names: Array[String]
+    attr_reader reindexer_schedule: untyped
+    attr_reader reindexer_timeout: Float?
     attr_reader retry_policy: untyped
     attr_reader workers: Workers
 
@@ -223,8 +238,11 @@ module River
       ?retry_policy: untyped, ?error_handler: untyped, ?plugins: untyped,
       ?maintenance_services: untyped, ?periodic_jobs: untyped,
       ?cancelled_job_retention_period: untyped, ?completed_job_retention_period: untyped,
-      ?discarded_job_retention_period: untyped, ?logger: untyped) -> void
+      ?discarded_job_retention_period: untyped,
+      ?reindexer_index_names: Array[String | Symbol], ?reindexer_schedule: untyped, ?reindexer_timeout: Numeric?,
+      ?rescue_stuck_jobs_after: Numeric?, ?logger: untyped) -> void
     def id: () -> String
+    def rescue_stuck_jobs_after: () -> Float
     def with: (**untyped) -> Config
 
     def adopt_default_id: (DefaultClientID) -> void
@@ -339,16 +357,140 @@ module River
     @jobs: Hash[Integer, untyped]
     @mutex: Mutex
     @next_handle: Integer
+    @version: Integer
     @wake: untyped
     def initialize: (Array[PeriodicJob], wake: untyped, ?enabled: bool) -> void
-    def __due_with_times: (Time) ?{ (PeriodicJob, StandardError) -> void } -> Array[[PeriodicJob, Time]]
+    def __due_with_times: (Time) ?{ (PeriodicJob, Exception) -> void } -> Array[[PeriodicJob, Time]]
+    def __next_at: () -> Time?
+    def __restart: (Time) -> void
+    def __version: () -> Integer
     def add: (PeriodicJob) -> Integer
     def add_many: (Array[PeriodicJob]) -> Array[Integer]
     def clear: () -> self
-    def due: (Time) ?{ (PeriodicJob, StandardError) -> void } -> Array[PeriodicJob]
+    def due: (Time) ?{ (PeriodicJob, Exception) -> void } -> Array[PeriodicJob]
     def empty?: () -> bool
     def remove: (Integer) -> PeriodicJob?
     def remove_by_id: (untyped) -> bool
+  end
+
+  class Maintenance
+    BATCH_PAUSE: Range[Float]
+    BATCH_TIMEOUT: Integer
+    CUSTOM_SERVICE_INTERVAL: Integer
+    ELECTION_INTERVAL: Integer
+    ELECTION_JITTER: Range[Float]
+    ELECTION_TIMEOUT: Integer
+    JOB_CLEANER_INTERVAL: Integer
+    JOB_RESCUER_INTERVAL: Integer
+    JOB_SCHEDULER_INTERVAL: Integer
+    LEASE_DURATION: Integer
+    LEASE_SAFETY_MARGIN: Integer
+    NOTIFICATION_CLEANER_INTERVAL: Integer
+    NOTIFICATION_RETENTION_PERIOD: Integer
+    QUEUE_CLEANER_INTERVAL: Integer
+    QUEUE_RETENTION_PERIOD: Integer
+    RESIGN_ATTEMPTS: Integer
+    RETRY_INTERVAL: Integer
+    START_DELAY: Range[Float]
+    VACANCY_DELAY: Range[Float]
+
+    class BatchSize
+      DEFAULT: Integer
+      REDUCED: Integer
+      TIMEOUT_LIMIT: Integer
+      TIMEOUT_WINDOW: Integer
+      @reduced: bool
+      @timeouts: Array[Float]
+      def initialize: () -> void
+      def current: () -> Integer
+      def succeeded: () -> void
+      def timed_out: (Float) -> void
+    end
+
+    class Term
+      class Ended < StandardError
+      end
+
+      @cancellation_mutex: Mutex
+      @cancellations: Hash[Thread, untyped]
+      @condition: ConditionVariable
+      @mutex: Mutex
+      @stopped: bool
+      @trusted_until: Float
+      attr_reader elected_at: Time
+      def initialize: (Time, Float) -> void
+      def active?: () -> bool
+      def cancel_statements: () -> void
+      def cancellable: [T] (untyped) { () -> T } -> T
+      def ensure_active: () -> void
+      def extend_until: (Float) -> bool
+      def remaining: () -> Float
+      def sleep: (Float | Integer) ?{ () -> boolish } -> bool
+      def stop: () -> void
+      def trusted?: () -> bool
+      def wake: () -> void
+
+      private
+
+      def monotonic_now: () -> Float
+      def remaining_locked: () -> Float
+    end
+
+    @batch_sizes: Hash[Symbol, BatchSize]
+    @client: Client
+    @condition: ConditionVariable
+    @config: Config
+    @driver: _Driver
+    @mutex: Mutex
+    @periodic_jobs: PeriodicJobBundle
+    @resign_requested: bool
+    @service_threads: Array[Thread]
+    @stopping: bool
+    @stuck_job_outcome: untyped
+    @term: Term?
+    @thread: Thread?
+    @vacated: bool
+
+    def initialize: (client: Client, config: Config, driver: _Driver, periodic_jobs: PeriodicJobBundle, stuck_job_outcome: untyped) -> void
+    def healthy?: () -> bool
+    def join: () -> void
+    def leadership_vacated: () -> void
+    def periodic_jobs_changed: () -> void
+    def request_resign: () -> void
+    def running_here?: () -> bool
+    def start: () -> void
+    def stop: () -> void
+
+    private
+
+    def backoff: (Integer, ?reset_after: Integer) -> Float
+    def clean_jobs: (Term) -> void
+    def clean_notifications: (Term) -> void
+    def clean_queues: (Term) -> void
+    def counting_timeouts: [T] (Symbol) { () -> T } -> T
+    def enqueue_periodic_jobs: (Term) -> void
+    def in_batches: (Term, Symbol) { (Integer) -> Integer } -> void
+    def insert_periodic_jobs: (Term, Time) -> void
+    def keep_leadership: (Term) -> bool
+    def lead: (Term) -> void
+    def limited: [T] (Term) { () -> T } -> T
+    def log_service_error: (String, Exception) -> void
+    def monotonic_now: () -> Float
+    def random: (Range[Float]) -> Float
+    def rebuild_index: (Term, untyped, String) -> void
+    def rebuild_indexes: (Term) -> void
+    def rebuild_indexes_on_schedule: (Term) -> void
+    def rescue_batch: (Term, after_id: Integer, horizon: Time, max: Integer) -> Array[Integer]
+    def rescue_stuck_jobs: (Term) -> void
+    def resign: (Term) -> void
+    def run: () -> void
+    def schedule_jobs: (Term) -> void
+    def sized: [T] (Term, Symbol) { () -> T } -> T
+    def start_service: (Term, String, Integer) { () -> untyped } -> void
+    def start_services: (Term) -> void
+    def trusted_until: (Float) -> Float
+    def wait_as_follower: (Float | Integer) -> void
+    def wait_as_leader: (Float | Integer) -> bool
   end
 
   class ClientRuntime
@@ -364,15 +506,17 @@ module River
       def initialize: (Time, Float, Time) -> void
     end
 
+    CALLBACK_ERRORS: Array[singleton(Exception)]
+    RFC3339_TIME: Regexp
+    LATEST_RETRY: Time
+    QUEUE_REPORT_INTERVAL: Integer
+
     @client: Client
     @condition: ConditionVariable
     @config: Config
     @driver: _Driver
     @fetching_queues: Hash[String, Array[Integer]]
-    @leader: bool
-    @maintenance_condition: ConditionVariable
-    @maintenance_generation: Integer
-    @maintenance_thread: Thread?
+    @maintenance: Maintenance
     @mutex: Mutex
     @notification_thread: Thread?
     @notifications_disabled: bool
@@ -382,8 +526,8 @@ module River
     @queue_configs: Hash[String, QueueConfig]
     @queue_generations: Hash[String, Integer]
     @queue_paused: Hash[String, bool]
+    @queue_reported_at: Hash[String, Float]
     @removed_queues: Hash[String, bool]
-    @resign_requested: bool
     @running: Hash[Integer, untyped]
     @started: bool
     @stop_requested: bool
@@ -410,6 +554,7 @@ module River
     private
 
     def begin_work: (Integer) -> untyped
+    def cancellation_time?: (untyped) -> bool
     def check_remote_cancellations: (String) -> untyped
     def error_handler_cancel?: (Exception, Job) -> bool
     def execute: (JobRow) -> untyped
@@ -421,10 +566,9 @@ module River
     def invoke_plugins: (Symbol, *untyped) -> Array[untyped]
     def invoke_worker: (untyped, Job) -> untyped
     def launch: (JobRow) -> untyped
-    def maintenance_loop: () -> untyped
     def merge_late_metadata: (JobRow, Hash[untyped, untyped]) -> void
     def monotonic_now: () -> Float
-    def next_retry: (JobRow, Exception, Time, ?worker: untyped) -> Time
+    def next_retry: (JobRow, untyped, Time, ?worker: untyped) -> Time
     def next_snooze_count: (untyped) -> Integer
     def notification_loop: (untyped) -> untyped
     def notifications_stopping?: () -> bool
@@ -436,19 +580,15 @@ module River
     def queue_stopping?: (String) -> bool
     def receive_notification: (untyped, untyped) -> untyped
     def remove_subscription: (Subscription) -> Subscription?
-    def rescue_job?: (JobRow, Time) -> bool
     def resolve_worker: (String) -> untyped
-    def run_periodic: (Time) -> untyped
     def running_count: (String) -> Integer
     def start_maintenance: () -> untyped
     def start_notifications: () -> untyped
     def start_producer: (String, QueueConfig) -> untyped
-    def stopping?: () -> bool
-    def wait: (Float | Integer, ?condition: ConditionVariable) -> untyped
-    def wait_for_maintenance: (Float | Integer, Integer) -> untyped
+    def stuck_job_outcome: (JobRow, AttemptError, Time) -> [String, Time?]?
+    def wait: (Float | Integer) -> untyped
     def wait_for_queue: (String, Float | Integer, Integer) -> untyped
     def wait_for_running_jobs: (String, Float | Integer) -> untyped
-    def wake_maintenance: () -> untyped
     def wake_queue: (String) -> untyped
     def worker_timeout: (untyped, Job) -> Float?
   end

@@ -44,8 +44,11 @@ pub(crate) use self::record::{JobRecord, decode_job_row, job_projection};
 pub use self::resign::ResignRequest;
 pub use self::run::{RunHandle, Stopper};
 pub(crate) use self::{
-    completer::after_jobs_set_state, executor::default_retry_delay, notifier::RuntimeNotification,
-    producer::standard_claim, validate::validate_queue,
+    completer::after_jobs_set_state,
+    executor::{default_retry_delay, next_retry_at},
+    notifier::RuntimeNotification,
+    producer::standard_claim,
+    validate::validate_queue,
 };
 use std::{
     collections::HashMap,
@@ -178,11 +181,6 @@ impl ClientInner {
         E: DatabaseTransactionExecutor<'executor>,
     {
         Ok(self.database.connection(transaction)?)
-    }
-
-    #[cfg(feature = "postgres")]
-    pub(crate) const fn database(&self) -> &Database {
-        &self.database
     }
 
     /// Returns the Postgres server's capabilities, detecting them with

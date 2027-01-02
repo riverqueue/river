@@ -53,7 +53,8 @@ func (e *maintenanceShutdownExecutor) JobGetStuck(ctx context.Context, _ *riverd
 	if err := e.operationFunc(ctx, "JobGetStuck"); err != nil {
 		return nil, err
 	}
-	return []*rivertype.JobRow{{ID: 1, Kind: "unknown", Metadata: []byte(`{}`)}}, nil
+	now := time.Now()
+	return []*rivertype.JobRow{{ID: 1, AttemptedAt: &now, CreatedAt: now, Kind: "unknown", Metadata: []byte(`{}`), ScheduledAt: now}}, nil
 }
 
 func (e *maintenanceShutdownExecutor) JobRescueMany(ctx context.Context, _ *riverdriver.JobRescueManyParams) (*struct{}, error) {

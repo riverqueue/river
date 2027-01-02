@@ -29,12 +29,14 @@ use super::{
     BatchSizes, Breakers, cleaner,
     elector::{DatabaseLeaderStore, Elector, ElectorEvent},
     maintainer::ServiceContext,
-    rescuer, scheduler,
+    rescuer,
+    rescuer::failing_policies::{FAILING_KINDS, PanickingRetryPolicy, failing_workers},
+    scheduler,
 };
 use crate::{
     Client, Job, JobArgs, JobState, MaintenanceConfig, QueueConfig, SchemaName, UniqueOpts,
     WorkContext, WorkOutcome, Worker, WorkerTimeout, Workers,
-    database::{PostgresDatabase, PostgresReindexConfig},
+    database::{PostgresDatabase, ReindexConfig},
 };
 
 #[derive(Clone, Debug, Deserialize, JobArgs, Serialize)]
@@ -135,7 +137,7 @@ impl TestDatabase {
         Client::builder(
             PostgresDatabase::new(self.pool.clone())
                 .with_schema(self.schema.clone())
-                .with_reindex(PostgresReindexConfig::default().with_index_names([] as [&str; 0])),
+                .with_reindex(ReindexConfig::default().with_index_names([] as [&str; 0])),
         )
         .workers(workers())
     }
@@ -179,6 +181,18 @@ impl TestDatabase {
 
     async fn state(&self, id: i64) -> Option<String> {
         self.job(id).await.map(|(state, _, _)| state)
+    }
+
+    async fn scheduled_at(&self, id: i64) -> Timestamp {
+        sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(AssertSqlSafe(format!(
+            "SELECT scheduled_at FROM {} WHERE id = $1",
+            self.table("river_job")
+        )))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+        .to_jiff()
     }
 
     async fn cleanup(self) {
@@ -304,6 +318,95 @@ async fn rescuer_rescues_undecodable_stuck_jobs() {
     for id in [undecodable, decodable] {
         let (state, errors, _) = database.job(id).await.unwrap();
         assert_eq!((state.as_str(), errors), ("retryable", 1), "job {id}");
+    }
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rescuer_ignores_malformed_rescue_counts() {
+    let database = TestDatabase::new("rmt_rescue_count").await;
+    let client = database.client().build().unwrap();
+    let mut jobs = Vec::new();
+    for (count, expected) in [
+        ("1.5", 1),
+        ("1e20", 1),
+        ("-1", 1),
+        ("\"3\"", 1),
+        ("null", 1),
+        ("12", 13),
+    ] {
+        let count: serde_json::Value = serde_json::from_str(count).unwrap();
+        let id = database
+            .insert_job(RawJob {
+                metadata: serde_json::json!({
+                    "cancel_attempted_at": "not a time",
+                    "river:rescue_count": count,
+                }),
+                ..stuck(ShortTimeoutArgs::KIND)
+            })
+            .await;
+        jobs.push((id, expected));
+    }
+
+    rescuer::run_once(&context(&client, 100)).await.unwrap();
+
+    for (id, expected) in jobs {
+        let (state, _, metadata) = database.job(id).await.unwrap();
+        assert_eq!(state, "retryable", "job {id}");
+        assert_eq!(metadata["river:rescue_count"], expected, "job {id}");
+    }
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rescuer_continues_past_unreadable_jobs() {
+    let database = TestDatabase::new("rmt_rescue_unreadable").await;
+    let client = database.client().build().unwrap();
+    let unreadable = database.insert_job(stuck(ShortTimeoutArgs::KIND)).await;
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {} SET scheduled_at = 'infinity' WHERE id = $1",
+        database.table("river_job")
+    )))
+    .bind(unreadable)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    let readable = database.insert_job(stuck(ShortTimeoutArgs::KIND)).await;
+
+    // The unreadable job fills the first batch.
+    rescuer::run_once(&context(&client, 1)).await.unwrap();
+
+    assert_eq!(database.state(unreadable).await.unwrap(), "running");
+    assert_eq!(database.state(readable).await.unwrap(), "retryable");
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rescuer_survives_failing_retry_policies_and_timeouts() {
+    let database = TestDatabase::new("rmt_rescue_policy").await;
+    let client = database
+        .client()
+        .workers(failing_workers())
+        .retry_policy(PanickingRetryPolicy)
+        .build()
+        .unwrap();
+    let mut jobs = Vec::new();
+    for kind in FAILING_KINDS {
+        jobs.push((kind, database.insert_job(stuck(kind)).await));
+    }
+
+    rescuer::run_once(&context(&client, 100)).await.unwrap();
+
+    for (kind, id) in jobs {
+        assert_eq!(database.state(id).await.unwrap(), "retryable", "job {id}");
+        let scheduled_at = database.scheduled_at(id).await;
+        if kind == "never_retry" {
+            assert_eq!(scheduled_at.as_second(), Timestamp::MAX.as_second());
+            continue;
+        }
+        // The default policy waits about a second after the first error.
+        let delay = scheduled_at.duration_since(Timestamp::now());
+        assert!(delay.as_secs() <= 1, "job {id} is retried in {delay:?}");
     }
     database.cleanup().await;
 }

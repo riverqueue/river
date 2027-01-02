@@ -17,9 +17,9 @@ use crate::error::{Chain, panic_message};
 use crate::extension::{WorkEndpoint, WorkNext};
 use crate::storage::AttemptIdentity;
 use crate::{
-    AttemptError, BoxError, Client, Error, ErrorHandlerDecision, JobCancelError, JobEventKind,
-    JobMetadata, JobRow, JobState, PanicError, WorkCancelled, WorkContext, WorkError, WorkOutcome,
-    WorkResult, WorkerTimeout,
+    AttemptError, BoxError, Client, DefaultRetryPolicy, Error, ErrorHandlerDecision,
+    JobCancelError, JobEventKind, JobMetadata, JobRow, JobState, PanicError, RetryPolicy,
+    WorkCancelled, WorkContext, WorkError, WorkOutcome, WorkResult, WorkerTimeout,
 };
 
 /// Runs one claimed job's attempt and persists its result.
@@ -607,21 +607,9 @@ pub(super) async fn persist_result(
                 } else {
                     // Like River Go, a job that wasn't worked because its row
                     // couldn't be decoded uses only the client's retry policy.
-                    let worker_retry_after = if worked {
-                        inner
-                            .workers
-                            .next_retry(row, &retry_error, now)
-                            .unwrap_or_else(|retry_error| {
-                                debug!(error = %retry_error, "could not evaluate worker retry override");
-                                None
-                            })
-                    } else {
-                        None
-                    };
-                    let delay = worker_retry_after
-                        .unwrap_or_else(|| inner.retry_policy.next_retry(row, &retry_error, now));
-                    let scheduled_at = scheduled_after(now, delay);
-                    let state = if delay <= inner.maintenance.scheduler_interval {
+                    let scheduled_at = next_retry_at(inner, row, &retry_error, now, worked);
+                    let soon = scheduled_after(now, inner.maintenance.scheduler_interval);
+                    let state = if scheduled_at <= soon {
                         JobState::Available
                     } else {
                         JobState::Retryable
@@ -658,10 +646,49 @@ pub(super) async fn persist_result(
         .map_err(|_| Error::runtime_context("job completion", "completion batcher stopped"))
 }
 
+/// Returns when to retry a failed or rescued job: after the worker's own delay
+/// when `worker_override` allows one and it sets one, and the client policy's
+/// otherwise. A time that's too late becomes the latest possible one. If either
+/// panics, River's default policy applies, so the job isn't left `running`.
+pub(crate) fn next_retry_at(
+    inner: &ClientInner,
+    row: &JobRow,
+    error: &WorkError,
+    now: Timestamp,
+    worker_override: bool,
+) -> Timestamp {
+    let delay = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker_override
+            .then(|| inner.workers.next_retry(row, error, now))
+            .transpose()
+            .unwrap_or_else(|retry_error| {
+                debug!(error = %retry_error, job_id = row.id, "could not evaluate worker retry override");
+                None
+            })
+            .flatten()
+            .unwrap_or_else(|| inner.retry_policy.next_retry(row, error, now))
+    }));
+    let panic = match delay {
+        // `Timestamp`'s range ends with the year 9999.
+        Ok(delay) => return now.checked_add(delay).unwrap_or(Timestamp::MAX),
+        Err(panic) => panic,
+    };
+    error!(
+        error = format!("retry policy panicked: {}", panic_message(&panic)),
+        job_id = row.id,
+        job_kind = %row.kind,
+        "River retry policy failed; using the default policy"
+    );
+    scheduled_after(
+        now,
+        DefaultRetryPolicy::default().next_retry(row, error, now),
+    )
+}
+
 /// Longest delay River schedules ahead, matching Go's `time.Duration` range.
 const MAX_SCHEDULE_DELAY: Duration = Duration::from_nanos(i64::MAX.cast_unsigned());
 
-/// Adds a snooze or retry delay to `now`, clamping out-of-range delays the way
+/// Adds a snooze or other delay to `now`, clamping out-of-range delays the way
 /// River Go's `time.Duration` arithmetic bounds them instead of failing.
 pub(super) fn scheduled_after(now: Timestamp, delay: Duration) -> Timestamp {
     now.checked_add(delay.min(MAX_SCHEDULE_DELAY))

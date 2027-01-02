@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
-require "timeout"
+require_relative "support/maintenance_helpers"
 require "stringio"
+require "timeout"
 
 RSpec.shared_examples "notification receiving" do |backend|
   def observe_fetches
@@ -161,8 +162,8 @@ RSpec.shared_examples "notification receiving" do |backend|
     River::Client.new(@driver).request_resign
 
     expect(receive_signal(elected)).to eq(second.id)
-    expect(@driver.leader_renew(first.id)).to be false
-    expect(@driver.leader_renew(second.id)).to be true
+    leader = @driver.send(:runtime_query_rows, "SELECT leader_id FROM river_leader").first
+    expect(@driver.send(:runtime_value, leader, :leader_id)).to eq(second.id)
   ensure
     first&.stop_and_cancel
     second&.stop_and_cancel
@@ -278,6 +279,51 @@ RSpec.shared_examples "notification receiving" do |backend|
     ensure
       client&.stop_and_cancel
       events&.close
+    end
+  end
+
+  it "keeps its queue's row in use, and adds it again if it was deleted" do
+    client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
+    runtime = client.instance_variable_get(:@runtime)
+    events = client.subscribe(:queue_paused, :queue_resumed)
+    client.start
+    client.queue_pause(:notifications)
+    expect(receive_signal(events).kind).to eq(:queue_paused)
+    @driver.send(:runtime_execute, "DELETE FROM river_queue WHERE name = 'notifications'")
+    runtime.instance_variable_get(:@queue_reported_at)["notifications"] -= 600
+    Timeout.timeout(3) { sleep(0.005) until @driver.queue_get("notifications") }
+    fetches = observe_fetches
+    receive_signal(fetches) # The new row isn't paused.
+    expect(receive_signal(events).kind).to eq(:queue_resumed)
+
+    old = Time.now.utc - 3600
+    @driver.queue_upsert("notifications", now: old)
+    sleep(0.1)
+    expect(@driver.queue_get("notifications").updated_at).to be_within(1).of(old)
+    runtime.instance_variable_get(:@queue_reported_at)["notifications"] -= 600
+    Timeout.timeout(3) { sleep(0.005) until @driver.queue_get("notifications").updated_at > old + 60 }
+  ensure
+    client&.stop_and_cancel
+  end
+
+  if backend == :postgres
+    it "removes a queue in a transaction that changed it when its row is due for an update" do
+      client = receiver_client(fetch_poll_interval: 0.01, poll_only: true)
+      runtime = client.instance_variable_get(:@runtime)
+      touches = Queue.new
+      touch = @driver.method(:queue_touch)
+      @driver.define_singleton_method(:queue_touch) do |queue|
+        touch.call(queue).tap { |touched| touches << touched }
+      end
+      client.start
+      @driver.transaction do
+        client.queue_pause(:notifications)
+        runtime.instance_variable_get(:@queue_reported_at)["notifications"] -= 600
+        expect(receive_signal(touches)).to be(false)
+        Timeout.timeout(3) { client.queue_remove(:notifications) }
+      end
+    ensure
+      client&.stop_and_cancel
     end
   end
 

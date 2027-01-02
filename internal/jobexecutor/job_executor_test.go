@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -738,6 +739,39 @@ func TestJobExecutor_Execute(t *testing.T) {
 		require.Equal(t, rivertype.JobStateDiscarded, job.State)
 		require.Equal(t, "job row couldn't be decoded: error unmarshaling `tags`", job.Errors[0].Error)
 	})
+
+	for _, test := range []struct {
+		name              string
+		nextRetry         func() time.Time
+		expectedNextRetry time.Time // default policy's if zero
+	}{
+		{name: "NextRetryOutOfRange", nextRetry: func() time.Time { return time.Unix(math.MaxInt64, 0) }, expectedNextRetry: latestRetry},
+		{name: "NextRetryInPast", nextRetry: func() time.Time { return time.Now().Add(-time.Hour) }},
+		{name: "NextRetryPanics", nextRetry: func() time.Time { panic("retry policy panic") }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			executor, bundle := setup(t)
+
+			// Slow so that a slow test doesn't make the job available right away.
+			executor.DefaultClientRetryPolicy = &retrypolicytest.RetryPolicySlow{}
+			executor.WorkUnit = newWorkUnitFactoryWithCustomRetry(func() error { return errors.New("job error") }, test.nextRetry).MakeUnit(bundle.jobRow)
+
+			executor.Execute(ctx)
+			riversharedtest.WaitOrTimeout(t, bundle.updateCh)
+
+			job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: bundle.jobRow.ID})
+			require.NoError(t, err)
+			require.Equal(t, "job error", job.Errors[0].Error)
+			expectedNextRetry := test.expectedNextRetry
+			if expectedNextRetry.IsZero() {
+				expectedNextRetry = executor.DefaultClientRetryPolicy.NextRetry(bundle.jobRow)
+			}
+			require.WithinDuration(t, expectedNextRetry, job.ScheduledAt, 1*time.Second)
+			require.Equal(t, rivertype.JobStateRetryable, job.State)
+		})
+	}
 
 	t.Run("InvalidNextRetryAt", func(t *testing.T) {
 		t.Parallel()

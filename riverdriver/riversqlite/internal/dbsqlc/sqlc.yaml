@@ -37,3 +37,20 @@ sql:
             go_type:
               type: "[]byte"
             nullable: true
+
+          # Job timestamps use a type that keeps a malformed value from failing the
+          # scan, and with it a query for other jobs. See Timestamp.
+          - column: "river_job.attempted_at"
+            go_type:
+              type: "Timestamp"
+              pointer: true
+          - column: "river_job.created_at"
+            go_type:
+              type: "Timestamp"
+          - column: "river_job.finalized_at"
+            go_type:
+              type: "Timestamp"
+              pointer: true
+          - column: "river_job.scheduled_at"
+            go_type:
+              type: "Timestamp"

@@ -192,23 +192,23 @@ shared_examples "Postgres leadership notifications" do
   include_context "Postgres notification listener", "river_leadership"
 
   it "broadcasts Go's resignation payload only when the leader's deletion commits" do
-    @driver.leader_acquire("client-1")
-    @driver.leader_release("other-client")
+    elected_at = @driver.leader_acquire("client-1")
+    @driver.leader_release("other-client", elected_at: elected_at)
     expect(insert_notifications).to be_empty
     @driver.transaction do
-      @driver.leader_release("client-1")
+      @driver.leader_release("client-1", elected_at: elected_at)
       expect(insert_notifications).to be_empty
       raise @driver.rollback_exception
     end
-    expect(@driver.leader_renew("client-1")).to be true
+    expect(@driver.leader_renew("client-1", elected_at: elected_at)).to be true
     expect(insert_notifications).to be_empty
     @driver.transaction do
-      @driver.leader_release("client-1")
+      @driver.leader_release("client-1", elected_at: elected_at)
       expect(insert_notifications).to be_empty
     end
     fixture = RiverConformanceFixtures.load("protocol_values").fetch("notifications").find { |entry| entry.fetch("name") == "resigned" }
     expect(insert_notifications).to eq([fixture.fetch("payload")])
-    @driver.leader_release("client-1")
+    @driver.leader_release("client-1", elected_at: elected_at)
     expect(insert_notifications).to be_empty
   end
 end

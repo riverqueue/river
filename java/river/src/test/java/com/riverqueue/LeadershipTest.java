@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -402,25 +403,33 @@ class LeadershipTest {
   }
 
   @Test
-  void resignedTermDoesNotContinueMaintenance() throws Exception {
+  void aBlockedPeriodicJobNeitherDelaysOtherServicesNorOutlivesItsTerm() throws Exception {
     var base = new Client(databases.open(directory.resolve("river.db")));
     var entered = new CountDownLatch(1);
     var ready = new CountDownLatch(1);
     var release = new CompletableFuture<Void>();
-    var rescues = new AtomicInteger();
+    var cleaned = new CompletableFuture<Void>();
+    var extended = new CompletableFuture<Void>();
+    var rescued = new CompletableFuture<Void>();
+    var continued = new AtomicBoolean();
     var errors = new LinkedBlockingQueue<Throwable>();
     var blocked =
         base.withPilot(
             new Pilot() {
               @Override
+              public boolean clean(Client client, Instant now) {
+                cleaned.complete(null);
+                return true;
+              }
+
+              @Override
               public void maintain(Client client, Instant now) {
-                entered.countDown();
-                release.join();
+                extended.complete(null);
               }
 
               @Override
               public boolean rescue(Client client, Rescue request) {
-                rescues.incrementAndGet();
+                rescued.complete(null);
                 return true;
               }
             });
@@ -436,11 +445,33 @@ class LeadershipTest {
                   if (event.equals("listen_ready")) ready.countDown();
                 })
             .worker(TYPE, context -> {})
+            .periodic(
+                "blocked",
+                after -> {
+                  entered.countDown();
+                  release.join();
+                  return Optional.empty();
+                },
+                TYPE,
+                "args",
+                InsertOptions.defaults(),
+                false)
+            .periodic(
+                "next",
+                after -> {
+                  continued.set(true);
+                  return Optional.empty();
+                },
+                TYPE,
+                "args",
+                InsertOptions.defaults(),
+                false)
             .build()
             .start();
     try {
       assertTrue(ready.await(5, TimeUnit.SECONDS));
       assertTrue(entered.await(5, TimeUnit.SECONDS));
+      CompletableFuture.allOf(cleaned, extended, rescued).get(5, TimeUnit.SECONDS);
       var elected = new CountDownLatch(1);
       var peer =
           base.withHooks(
@@ -467,7 +498,7 @@ class LeadershipTest {
         assertTrue(second.isLeader());
         release.complete(null);
         first.stop();
-        assertEquals(0, rescues.get(), "A resigned term must not start another maintenance stage");
+        assertFalse(continued.get(), "A resigned term must not go on to another periodic job");
       }
     } finally {
       release.complete(null);

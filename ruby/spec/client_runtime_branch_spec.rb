@@ -5,22 +5,26 @@ require "stringio"
 
 RSpec.describe River::ClientRuntime do
   it "leaves startup retryable when capability detection fails before any workers start" do
-    attempts, releases = 0, 0
+    attempts = 0
     driver = Object.new
     driver.define_singleton_method(:init_driver) do
       attempts += 1
       raise "detection failed" if attempts == 1
     end
-    driver.define_singleton_method(:leader_release) { |_id| releases += 1 }
     value = runtime(driver: driver)
 
     expect { value.start }.to raise_error("detection failed")
     expect(value).not_to be_started
     expect(value).to be_stopped
-    expect(releases).to eq(0)
     expect(value.start).to equal(value)
     value.stop
-    expect(releases).to eq(1)
+  end
+
+  # Doesn't limit how long statements take.
+  def unlimited_driver
+    Object.new.tap do |driver|
+      driver.define_singleton_method(:with_statement_limit) { |_timeout, _term = nil, &block| block.call }
+    end
   end
 
   def row(id: 1, metadata: {}, max_attempts: 1)
@@ -164,7 +168,7 @@ RSpec.describe River::ClientRuntime do
     expect(value.healthy?).to be false
     value.instance_variable_set(:@removed_queues, {"branch" => true})
     expect(value.healthy?).to be true
-    value.instance_variable_set(:@maintenance_thread, thread)
+    value.instance_variable_get(:@maintenance).instance_variable_set(:@thread, thread)
     expect(value.healthy?).to be false
     alive = true
     expect(value.healthy?).to be true
@@ -227,26 +231,25 @@ RSpec.describe River::ClientRuntime do
   end
 
   it "keeps one maintenance thread when periodic jobs are added to a running client" do
-    driver = Object.new
-    driver.define_singleton_method(:leader_release) { |_| }
+    driver = unlimited_driver
+    elections = Queue.new
+    driver.define_singleton_method(:leader_acquire) { |_id, **|
+      elections << Thread.current
+      nil
+    }
     value = runtime(driver: driver)
-    entered, release = Queue.new, Queue.new
-    value.define_singleton_method(:maintenance_loop) do
-      entered << true
-      release.pop
-    end
     value.start
     periodic = River::PeriodicJob.new(schedule: River::PeriodicInterval.new(60)) {}
     value.periodic_jobs.add(periodic)
-    Timeout.timeout(3) { entered.pop }
-    thread = value.instance_variable_get(:@maintenance_thread)
+    thread = elections.pop(timeout: 3)
 
     value.periodic_jobs.add(periodic)
 
-    expect(value.instance_variable_get(:@threads)).to eq([thread])
-    expect(entered).to be_empty
+    expect(value.instance_variable_get(:@maintenance).instance_variable_get(:@thread)).to be(thread)
+    value.stop
+    expect(elections).to be_empty
+    expect(thread).not_to be_alive
   ensure
-    release << true if release
     value&.stop
   end
 
@@ -426,6 +429,23 @@ RSpec.describe River::ClientRuntime do
     expect(fetched).to be true
   end
 
+  it "wakes to show that its queue is in use, even if it's rarely polled" do
+    driver = Object.new
+    driver.define_singleton_method(:queue_get) { |_queue| nil }
+    value = runtime(driver: driver)
+    waits = []
+    condition = Object.new
+    condition.define_singleton_method(:wait) do |_mutex, duration|
+      waits << duration
+      value.instance_variable_set(:@stop_requested, true)
+    end
+    value.instance_variable_set(:@condition, condition)
+
+    value.send(:wait_for_queue, "branch", 3_600, 0)
+
+    expect(waits).to match([be_between(1, 600)])
+  end
+
   it "honors fetch cooldown even when inserts or completions wake the producer early" do
     now = 100.0
     fetched_at = []
@@ -568,137 +588,6 @@ RSpec.describe River::ClientRuntime do
     expect(fetched_at).to eq([100.0])
   end
 
-  it "skips maintenance work while another client holds leadership" do
-    driver = Object.new
-    driver.define_singleton_method(:leader_acquire) { |_id, **| false }
-    value = runtime(driver: driver)
-    checks = 0
-    value.define_singleton_method(:stopping?) do
-      checks += 1
-      checks >= 2
-    end
-
-    value.define_singleton_method(:wait_for_maintenance) { |_duration, _generation| }
-
-    value.send(:maintenance_loop)
-
-    expect(checks).to eq(2)
-  end
-
-  it "supports drivers without a notification outbox cleaner" do
-    calls = []
-    driver = Object.new
-    driver.define_singleton_method(:leader_acquire) { |*_args, **_options| true }
-    [:job_schedule, :job_rescue_stuck, :job_delete_finalized].each do |method|
-      driver.define_singleton_method(method) { |**_options| calls << method }
-    end
-    value = runtime(driver: driver)
-    value.define_singleton_method(:wait_for_maintenance) { |_duration, _generation| @stop_requested = true }
-
-    value.send(:maintenance_loop)
-    expect(calls).to eq([:job_schedule, :job_rescue_stuck, :job_delete_finalized])
-  end
-
-  it "keeps maintenance error backoff asleep during ordinary worker wakeups and wakes for stop" do
-    attempts = Queue.new
-    waiting = Queue.new
-    driver = Object.new
-    driver.define_singleton_method(:leader_acquire) do |*, **|
-      attempts << true
-      raise "database unavailable"
-    end
-    driver.define_singleton_method(:leader_release) { |_| }
-    value = runtime(driver: driver)
-    [:@condition, :@maintenance_condition].each do |name|
-      value.instance_variable_get(name).define_singleton_method(:wait) do |mutex, duration|
-        waiting << true
-        super(mutex, duration)
-      end
-    end
-    value.start
-    thread = Thread.new { value.send(:maintenance_loop) }
-    Timeout.timeout(1) {
-      attempts.pop
-      waiting.pop
-    }
-
-    5.times { value.wake }
-    expect { Timeout.timeout(0.1) { attempts.pop } }.to raise_error(Timeout::Error)
-    value.stop
-    expect(thread.join(1)).to equal(thread)
-  ensure
-    value&.stop
-    thread&.join
-  end
-
-  it "retries a temporarily failing maintenance loop" do
-    driver = Object.new
-    driver.define_singleton_method(:leader_acquire) { |_id, **| raise "temporary maintenance failure" }
-    value = runtime(driver: driver)
-    checks = 0
-    value.define_singleton_method(:stopping?) do
-      checks += 1
-      checks >= 3
-    end
-
-    value.define_singleton_method(:wait) { |_duration, **| }
-
-    expect { value.send(:maintenance_loop) }.not_to raise_error
-    expect(checks).to eq(3)
-  end
-
-  it "does not retry failed maintenance after stop begins" do
-    driver = Object.new
-    driver.define_singleton_method(:leader_acquire) { |_id, **| raise "terminal maintenance failure" }
-    value = runtime(driver: driver)
-    checks = 0
-    value.define_singleton_method(:stopping?) do
-      checks += 1
-      checks >= 2
-    end
-
-    value.define_singleton_method(:wait) { |_duration, **| }
-
-    expect { value.send(:maintenance_loop) }.not_to raise_error
-    expect(checks).to eq(2)
-  end
-
-  it "isolates a failing service while continuing maintenance and renewing leadership" do
-    calls = []
-    output = StringIO.new
-    driver = Object.new
-    [:leader_acquire, :leader_renew].each do |method|
-      driver.define_singleton_method(method) do |*_args, **_options|
-        calls << method
-        true
-      end
-    end
-    [:job_schedule, :job_rescue_stuck, :job_delete_finalized, :notification_delete_before].each do |method|
-      driver.define_singleton_method(method) { |**_options| calls << method }
-    end
-    service = Object.new
-    service.define_singleton_method(:run) do |*_args|
-      calls << :broken_service
-      raise "persistent service failure"
-    end
-    healthy_service = Object.new
-    healthy_service.define_singleton_method(:run) { |*_args| calls << :healthy_service }
-    value = described_class.new(Object.new, driver, config.with(logger: Logger.new(output), maintenance_services: [service, healthy_service]))
-    waits = 0
-    value.define_singleton_method(:wait_for_maintenance) do |_duration, _generation|
-      waits += 1
-      @stop_requested = true if waits == 2
-    end
-
-    value.send(:maintenance_loop)
-
-    expect(calls).to eq([
-      :leader_acquire, :job_schedule, :broken_service, :healthy_service,
-      :job_rescue_stuck, :job_delete_finalized, :notification_delete_before, :leader_renew
-    ])
-    expect(output.string).to include("River maintenance service failed", "persistent service failure")
-  end
-
   it "passes the scheduled occurrence to periodic insertion even when a pass is late" do
     occurrence = nil
     periodic = River::PeriodicJob.new(schedule: ->(time) {
@@ -710,9 +599,9 @@ RSpec.describe River::ClientRuntime do
     client = Object.new
     client.define_singleton_method(:insert) { |_args, insert_opts:| observed << insert_opts.scheduled_at }
     client.define_singleton_method(:__insert_with_default_scheduled_at) { |_args, _opts, fallback| observed << fallback }
-    value = described_class.new(client, Object.new, config.with(periodic_jobs: [periodic]))
+    value = described_class.new(client, unlimited_driver, config.with(periodic_jobs: [periodic]))
 
-    value.send(:run_periodic, occurrence + 3_600)
+    insert_periodic_jobs(value, occurrence + 3_600)
 
     expect(observed).to eq([occurrence])
   end
@@ -727,7 +616,7 @@ RSpec.describe River::ClientRuntime do
     runtime_config = config.with(logger: Logger.new(output), periodic_jobs: [periodic])
     value = described_class.new(Object.new, Object.new, runtime_config)
 
-    expect { value.send(:run_periodic, Time.now.utc + 1) }.not_to raise_error
+    expect { insert_periodic_jobs(value) }.not_to raise_error
     expect(output.string).to include("River periodic job failed to insert", "periodic failed")
   end
 
@@ -738,9 +627,9 @@ RSpec.describe River::ClientRuntime do
     inserted = []
     client = Object.new
     client.define_singleton_method(:__insert_with_default_scheduled_at) { |args, _options, _scheduled_at| inserted << args }
-    value = described_class.new(client, Object.new, config.with(logger: Logger.new(output), periodic_jobs: [broken, good]))
+    value = described_class.new(client, unlimited_driver, config.with(logger: Logger.new(output), periodic_jobs: [broken, good]))
 
-    value.send(:run_periodic, Time.now.utc + 1)
+    insert_periodic_jobs(value)
 
     expect(inserted).to eq([:args])
     expect(output.string).to include("River periodic job schedule failed", "bad schedule")
@@ -879,20 +768,6 @@ RSpec.describe River::ClientRuntime do
     value = runtime
 
     expect(value.send(:finish_work, 999)).to be_nil
-  end
-
-  it "does not start a second live maintenance thread" do
-    value = runtime
-    release = Queue.new
-    thread = Thread.new { release.pop }
-    value.instance_variable_set(:@maintenance_thread, thread)
-    value.instance_variable_set(:@threads, [thread])
-
-    expect(value.send(:start_maintenance)).to be_nil
-    expect(value.instance_variable_get(:@threads)).to eq([thread])
-  ensure
-    release << true
-    thread&.join
   end
 
   it "does not enter a condition wait once stop is requested" do

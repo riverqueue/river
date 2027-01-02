@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/riverqueue/river/internal/pluginlookup"
+	"github.com/riverqueue/river/internal/riverinternaltest/retrypolicytest"
 	"github.com/riverqueue/river/internal/workunit"
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
@@ -28,7 +29,9 @@ import (
 // callbackWorkUnitFactory wraps a Worker to implement workUnitFactory.
 type callbackWorkUnitFactory struct {
 	Callback     func(ctx context.Context, jobRow *rivertype.JobRow) error
-	timeout      time.Duration // defaults to 0, which signals default timeout
+	nextRetry    func() time.Time // defaults to 30 seconds from now
+	timeout      time.Duration    // defaults to 0, which signals default timeout
+	timeoutPanic any              // panics with this value if set
 	unmarshalErr error
 }
 
@@ -36,7 +39,9 @@ func (w *callbackWorkUnitFactory) MakeUnit(jobRow *rivertype.JobRow) workunit.Wo
 	return &callbackWorkUnit{
 		callback:     w.Callback,
 		jobRow:       jobRow,
+		nextRetry:    w.nextRetry,
 		timeout:      w.timeout,
+		timeoutPanic: w.timeoutPanic,
 		unmarshalErr: w.unmarshalErr,
 	}
 }
@@ -45,7 +50,9 @@ func (w *callbackWorkUnitFactory) MakeUnit(jobRow *rivertype.JobRow) workunit.Wo
 type callbackWorkUnit struct {
 	callback     func(ctx context.Context, jobRow *rivertype.JobRow) error
 	jobRow       *rivertype.JobRow
+	nextRetry    func() time.Time
 	timeout      time.Duration // defaults to 0, which signals default timeout
+	timeoutPanic any
 	unmarshalErr error
 }
 
@@ -57,12 +64,18 @@ func (w *callbackWorkUnit) NextRetry() time.Time {
 	if w.unmarshalErr != nil {
 		panic("NextRetry must not be called after UnmarshalJob returns an error")
 	}
+	if w.nextRetry != nil {
+		return w.nextRetry()
+	}
 	return time.Now().Add(30 * time.Second)
 }
 
 func (w *callbackWorkUnit) Timeout() time.Duration {
 	if w.unmarshalErr != nil {
 		panic("Timeout must not be called after UnmarshalJob returns an error")
+	}
+	if w.timeoutPanic != nil {
+		panic(w.timeoutPanic)
 	}
 	return w.timeout
 }
@@ -327,6 +340,61 @@ func TestJobRescuer(t *testing.T) {
 			jobUpdated, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID, Schema: rescuer.Config.Schema})
 			require.NoError(t, err)
 			require.Equal(t, rivertype.JobStateRetryable, jobUpdated.State)
+		}
+	})
+
+	// A worker's panic or unusable retry time must not affect other jobs, or crash
+	// the program.
+	t.Run("RescuesJobsOfWorkersThatMisbehave", func(t *testing.T) {
+		t.Parallel()
+
+		rescuer, bundle := setup(t)
+
+		workUnitFactories := map[string]workunit.WorkUnitFactory{
+			"healthy":             &callbackWorkUnitFactory{},
+			"next_retry_panics":   &callbackWorkUnitFactory{nextRetry: func() time.Time { panic("retry policy panic") }},
+			"next_retry_rounds":   &callbackWorkUnitFactory{nextRetry: func() time.Time { return time.Date(10_000, 1, 1, 0, 0, 0, -1_000, time.UTC) }},
+			"next_retry_too_late": &callbackWorkUnitFactory{nextRetry: func() time.Time { return time.Date(300_000, 1, 1, 0, 0, 0, 0, time.UTC) }},
+			"next_retry_too_soon": &callbackWorkUnitFactory{nextRetry: func() time.Time { return time.Time{}.Add(time.Nanosecond) }},
+			"next_retry_zero":     &callbackWorkUnitFactory{nextRetry: func() time.Time { return time.Time{} }}, // uses the client's policy
+			"timeout_panics":      &callbackWorkUnitFactory{timeoutPanic: "timeout panic"},
+		}
+		rescuer.Config.ClientRetryPolicy = &retrypolicytest.RetryPolicyInvalid{}
+		rescuer.Config.WorkUnitFactoryFunc = func(kind string) workunit.WorkUnitFactory { return workUnitFactories[kind] }
+
+		jobs := make(map[string]*rivertype.JobRow)
+		for kind := range workUnitFactories {
+			jobs[kind] = testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{
+				AttemptedAt: new(bundle.rescueHorizon.Add(-time.Minute)),
+				Kind:        &kind,
+				MaxAttempts: new(5),
+				State:       new(rivertype.JobStateRunning),
+			})
+		}
+
+		res, err := rescuer.runOnce(ctx)
+		require.NoError(t, err)
+		require.Equal(t, int64(len(workUnitFactories)), res.NumJobsRetried)
+
+		for kind, expectedDelay := range map[string]time.Duration{
+			"healthy":             30 * time.Second,
+			"next_retry_panics":   time.Second, // default policy
+			"next_retry_too_soon": time.Second, // default policy
+			"next_retry_zero":     time.Second, // default policy
+			"timeout_panics":      30 * time.Second,
+		} {
+			job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: jobs[kind].ID})
+			require.NoError(t, err)
+			require.Equal(t, rivertype.JobStateRetryable, job.State, kind)
+			require.WithinDuration(t, time.Now().Add(expectedDelay), job.ScheduledAt, 10*time.Second, kind)
+		}
+
+		// Times that are too late become the latest one that can be stored.
+		for _, kind := range []string{"next_retry_rounds", "next_retry_too_late"} {
+			job, err := bundle.exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: jobs[kind].ID})
+			require.NoError(t, err)
+			require.Equal(t, rivertype.JobStateRetryable, job.State, kind)
+			require.WithinDuration(t, time.Date(9999, 12, 30, 22, 0, 0, 0, time.UTC), job.ScheduledAt, 0, kind)
 		}
 	})
 

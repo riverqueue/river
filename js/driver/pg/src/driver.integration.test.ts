@@ -1,7 +1,16 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import pg from "pg";
 import {
   Client,
@@ -25,6 +34,7 @@ import {
   encodeJobListCursor,
   jobListCursorValue,
 } from "riverqueue/unstable-driver";
+import { PgDatabase } from "./database.js";
 import { PgDriver, type PgRuntime, testPgDriver } from "./driver.js";
 import type { PgJobRescue } from "./types.js";
 
@@ -94,6 +104,13 @@ function mostRepeatedRows(node: PlanNode): number {
     loops > 1 ? loops * node["Actual Rows"] : 0,
     loops * (node["Rows Removed by Join Filter"] ?? 0),
     ...(node.Plans ?? []).map(mostRepeatedRows)
+  );
+}
+
+// PgBouncer gives clients a made-up process ID.
+function behindPgBouncer(pool: pg.Pool): pg.Pool {
+  return pool.on("connect", (client) =>
+    Object.assign(client, { processID: 2_147_483_647 })
   );
 }
 
@@ -3163,6 +3180,32 @@ describe("PgDriver integration", () => {
       });
     }
 
+    it.each([
+      [6, 7],
+      [1.5, 1],
+      [-1, 1],
+      [3_000_000_000, 1],
+      ["six", 1],
+    ])(
+      "counts a rescue after a stored count of %j",
+      async (stored, expected) => {
+        const id = await insertRunning(
+          "rescue_count",
+          now.subtract({ hours: 2 }),
+          { "river:rescue_count": stored }
+        );
+        await expect(
+          driver.jobRescueMany({
+            items: [rescue(id, "retryable")],
+            stuckHorizon: horizon,
+          })
+        ).resolves.toBe(1);
+        expect((await driver.jobGet(id))!.metadata).toEqual({
+          "river:rescue_count": expected,
+        });
+      }
+    );
+
     for (const release of ["failed", "interrupted"] as const) {
       it(`leaves a job claimed again after fetch untouched (${release})`, async () => {
         const queue = `${filePrefix}_rescue_reclaim_${release}`;
@@ -3664,6 +3707,334 @@ describe("PgDriver integration", () => {
       true
     );
   });
+
+  it.each([
+    ["stops", undefined],
+    ["gives up on after node-postgres's query_timeout", 1_500],
+  ])("drops the artifacts of a rebuild that it %s", async (_, timeoutMs) => {
+    const table = `${filePrefix}_stopped`;
+    const reindexPool = behindPgBouncer(
+      new pg.Pool({
+        connectionString: TEST_DATABASE_URL,
+        query_timeout: timeoutMs,
+        // The application's own parsers don't matter.
+        types: {
+          getTypeParser: (oid, format) =>
+            oid === pg.types.builtins.INT4
+              ? String
+              : (pg.types.getTypeParser(oid, format) as unknown),
+        },
+      })
+    );
+    await pool.query(
+      `CREATE TABLE ${table} (value int); CREATE INDEX ${table}_index ON ${table} (value)`
+    );
+    const leader = (await driver.maintenanceLeaderAcquire(
+      table,
+      null,
+      60_000,
+      null
+    ))!;
+    const writer = await pool.connect();
+    try {
+      // The rebuild creates its new index, and then waits for this transaction.
+      await writer.query("BEGIN");
+      await writer.query(`INSERT INTO ${table} VALUES (1)`);
+      const abort = new AbortController();
+      const reindex = testPgDriver(reindexPool)
+        .maintenanceReindex(leader, [`${table}_index`], null, abort.signal)
+        .catch((error: unknown) => error);
+      const artifacts = () => driver.indexReindexArtifacts(`${table}_index`);
+      await vi.waitFor(
+        async () => expect(await artifacts()).not.toEqual([]),
+        4_000
+      );
+      if (timeoutMs === undefined) {
+        abort.abort(new Error("client is stopping"));
+      } else {
+        await vi.waitFor(async () => {
+          const running = await pool.query(
+            `SELECT 1 FROM pg_stat_activity
+             WHERE state = 'active' AND query LIKE $1`,
+            [`/* river:reindex */%${table}_index%`]
+          );
+          expect(running.rowCount).toBe(0);
+        }, 4_000);
+      }
+      await writer.query("ROLLBACK");
+      expect(await reindex).toBeInstanceOf(Error);
+      expect(await artifacts()).toEqual([]);
+    } finally {
+      await writer.query("ROLLBACK");
+      writer.release();
+      await driver.maintenanceLeaderResign(leader);
+      await pool.query(`DROP TABLE ${table}`);
+      await reindexPool.end();
+    }
+  });
+
+  it("rebuilds the other indexes when one fails or has artifacts", async () => {
+    const table = `${filePrefix}_reindex`;
+    await pool.query(`
+      CREATE TABLE ${table} (value int);
+      INSERT INTO ${table} VALUES (1);
+      CREATE FUNCTION ${table}_value(int) RETURNS int
+        IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RETURN $1; END';
+      CREATE INDEX ${table}_bad ON ${table} (${table}_value(value));
+      CREATE INDEX ${table}_good ON ${table} (value);
+      CREATE OR REPLACE FUNCTION ${table}_value(int) RETURNS int
+        IMMUTABLE LANGUAGE plpgsql AS 'BEGIN RAISE ''bad value''; END';
+    `);
+    const fileNode = async (index: string) =>
+      (
+        await pool.query<{ node: string }>(
+          "SELECT pg_relation_filenode($1::regclass)::text AS node",
+          [index]
+        )
+      ).rows[0]!.node;
+    const indexes = [`${table}_bad`, `${table}_missing`, `${table}_good`];
+    const leader = (await driver.maintenanceLeaderAcquire(
+      `${filePrefix}_reindexer`,
+      null,
+      60_000,
+      null
+    ))!;
+    const reindex = async () => {
+      const log = { error: vi.fn(), warn: vi.fn() };
+      const before = await fileNode(`${table}_good`);
+      const outcome = await driver
+        .maintenanceReindex(
+          leader,
+          indexes,
+          60_000,
+          new AbortController().signal,
+          log
+        )
+        .catch((error: unknown) => (error as Error).message);
+      expect(await fileNode(`${table}_good`)).not.toBe(before);
+      return {
+        errors: log.error.mock.calls,
+        outcome,
+        warnings: log.warn.mock.calls,
+      };
+    };
+    const missing = [
+      expect.stringContaining("don't exist"),
+      { indexNames: [`${table}_missing`] },
+    ];
+    try {
+      expect(await reindex()).toEqual({
+        errors: [
+          [
+            "River could not rebuild an index",
+            { error: "bad value", indexName: `${table}_bad` },
+          ],
+        ],
+        outcome: `Postgres could not rebuild ${table}_bad`,
+        warnings: [missing],
+      });
+      // The failed rebuild left an invalid index behind.
+      expect(await reindex()).toEqual({
+        errors: [],
+        outcome: 1,
+        warnings: [
+          missing,
+          [
+            expect.stringContaining("left artifacts behind"),
+            {
+              artifactNames: [`${table}_bad_ccnew`],
+              indexName: `${table}_bad`,
+              timeoutMs: 60_000,
+            },
+          ],
+        ],
+      });
+    } finally {
+      await driver.maintenanceLeaderResign(leader);
+      await pool.query(`DROP TABLE ${table}; DROP FUNCTION ${table}_value`);
+    }
+  });
+
+  it("cancels only the transaction it's meant for", async () => {
+    // One connection, so that a query waits for the cancellation before it.
+    const cancelPool = new pg.Pool({
+      connectionString: TEST_DATABASE_URL,
+      max: 1,
+    });
+    const database = new PgDatabase(cancelPool, null);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query<{
+        backendStart: string;
+        earlier: string;
+        processID: number;
+        transactionStart: string;
+      }>(`
+        SELECT backend_start::text AS "backendStart",
+          (now() - interval '1 microsecond')::text AS earlier,
+          pid AS "processID", now()::text AS "transactionStart"
+        FROM pg_stat_activity
+        WHERE pid = pg_backend_pid()
+      `);
+      const { backendStart, earlier, processID, transactionStart } = rows[0]!;
+      const query = client
+        .query("SELECT pg_sleep(30)")
+        .catch((error: unknown) => error);
+      const active = async () =>
+        (
+          await cancelPool.query(
+            `SELECT 1 FROM pg_stat_activity
+             WHERE pid = $1 AND state = 'active' AND query LIKE '%pg_sleep%'`,
+            [processID]
+          )
+        ).rowCount === 1;
+      await vi.waitFor(async () => expect(await active()).toBe(true), 4_000);
+
+      // PgBouncer gave the connection to this client after River's transaction.
+      database.cancelBackend(processID, {
+        backendStart,
+        transactionStart: earlier,
+      });
+      await cancelPool.query("SELECT pg_sleep(0.05)");
+      expect(await active()).toBe(true);
+
+      database.cancelBackend(processID, { backendStart, transactionStart });
+      expect(await query).toMatchObject({ code: "57014" });
+    } finally {
+      client.release(true);
+      await cancelPool.end();
+    }
+  });
+
+  it.each([
+    ["schedule", "aborts", "scheduled", "%jobs_to_schedule%"],
+    ["rescue", "aborts", "running", "%AS input(id, error, finalized_at%"],
+    [
+      "rescue",
+      "reaches node-postgres's query_timeout",
+      "running",
+      "%AS input(id, error, finalized_at%",
+    ],
+    [
+      "rescue",
+      "reaches the connection's statement_timeout",
+      "running",
+      "%AS input(id, error, finalized_at%",
+    ],
+  ] as const)(
+    "releases the leader's lock when a blocked %s %s",
+    async (operation, end, state, statement) => {
+      const maintenancePool = behindPgBouncer(
+        new pg.Pool({
+          connectionString: TEST_DATABASE_URL,
+          ...(end === "reaches node-postgres's query_timeout" && {
+            query_timeout: 1_000,
+          }),
+          ...(end === "reaches the connection's statement_timeout" && {
+            options: "-c statement_timeout=1000",
+          }),
+        })
+      );
+      const maintainer = testPgDriver(maintenancePool);
+      const before = Temporal.Now.instant().subtract({ hours: 1 });
+      const inserted = await driver.jobInsert(
+        insertParams(`${filePrefix}_blocked`, {
+          queue: `${filePrefix}_blocked_${operation}`,
+          scheduledAt: before,
+          state,
+        })
+      );
+      await pool.query(
+        "UPDATE river_job SET attempt = 1, attempted_at = $2 WHERE id = $1",
+        [inserted.job.id.toString(10), before.toString()]
+      );
+      const leader = (await driver.maintenanceLeaderAcquire(
+        `${filePrefix}_blocked`,
+        null,
+        60_000,
+        null
+      ))!;
+      const locker = await pool.connect();
+      try {
+        await locker.query("BEGIN");
+        await locker.query("SELECT 1 FROM river_job WHERE id = $1 FOR UPDATE", [
+          inserted.job.id.toString(10),
+        ]);
+        const abort = new AbortController();
+        const now = Temporal.Now.instant();
+        const { signal } = abort;
+        const maintenance = (
+          operation === "schedule"
+            ? maintainer.maintenanceSchedule(
+                leader,
+                {
+                  allowInsertNotifications: () => [],
+                  limit: 10_000,
+                  notificationHorizon: now,
+                  now,
+                  scheduledAtHorizon: now,
+                },
+                { signal, timeoutMs: null }
+              )
+            : maintainer.maintenanceRescue(
+                leader,
+                now,
+                [
+                  {
+                    error: { at: now, attempt: 1, error: "stuck", trace: "" },
+                    finalizedAt: null,
+                    id: inserted.job.id,
+                    scheduledAt: now,
+                    state: "retryable",
+                  },
+                ],
+                undefined,
+                { signal }
+              )
+        ).catch((error: unknown) => error);
+        const blocked = async () =>
+          (
+            await pool.query(
+              `SELECT 1 FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock' AND query LIKE $1
+               AND pid != pg_backend_pid()`,
+              [statement]
+            )
+          ).rowCount === 1;
+        await vi.waitFor(async () => expect(await blocked()).toBe(true), 5_000);
+        if (end === "aborts") {
+          const reason = new Error("client is stopping");
+          abort.abort(reason);
+          expect(await maintenance).toBe(reason);
+        } else {
+          expect(await maintenance).toMatchObject({
+            cause: {
+              message:
+                end === "reaches node-postgres's query_timeout"
+                  ? "Query read timeout"
+                  : "canceling statement due to statement timeout",
+            },
+          });
+        }
+
+        // Resigning deletes the leader row, which waits for the lock.
+        await expect(
+          Promise.race([
+            driver.maintenanceLeaderResign(leader),
+            delay(5_000, "still locked", { ref: false }),
+          ])
+        ).resolves.toBe(true);
+      } finally {
+        await locker.query("ROLLBACK");
+        locker.release();
+        await maintenancePool.end();
+        await pool.query("DELETE FROM river_job WHERE id = $1", [
+          inserted.job.id.toString(10),
+        ]);
+      }
+    }
+  );
 });
 
 describe("PgDriver custom-schema integration", () => {
@@ -3803,7 +4174,7 @@ describe("PgDriver client stop", () => {
     await pool.end();
   });
 
-  it("waits for a maintenance transaction in flight and leaves none open", async () => {
+  it("cancels a maintenance transaction in flight and leaves none open", async () => {
     const definition = defineJob({ kind: `${filePrefix}_stop` });
     await pool.query(
       `INSERT INTO "${schema}".river_job
@@ -3847,16 +4218,15 @@ describe("PgDriver client stop", () => {
         return (waiting.rowCount ?? 0) > 0;
       });
 
-      let stopped = false;
-      const stopping = run.stop().then(() => {
-        stopped = true;
-      });
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      // Like River for Go, a stop waits for maintenance already running.
-      expect(stopped).toBe(false);
-      await blocker.query("ROLLBACK");
-      await stopping;
+      // Like River for Go, a stop cancels maintenance already running, so it
+      // doesn't wait for the lock, and another client can lead at once.
+      await run.stop();
+      const leaders = await leaseClient.query(
+        `SELECT 1 FROM "${schema}".river_leader FOR UPDATE NOWAIT`
+      );
+      expect(leaders.rowCount).toBe(0);
 
+      await blocker.query("ROLLBACK");
       const open = await leaseClient.query(
         `SELECT pid, query FROM pg_stat_activity
          WHERE state LIKE 'idle in transaction%' AND pid <> pg_backend_pid()
@@ -3870,7 +4240,7 @@ describe("PgDriver client stop", () => {
     }
   });
 
-  it("waits for a maintenance transaction blocked at its leader fence", async () => {
+  it("waits to resign while another transaction locks the leader", async () => {
     const definition = defineJob({ kind: `${filePrefix}_stop` });
     const inserted = await pool.query<{ id: string }>(
       `INSERT INTO "${schema}".river_job
@@ -3918,17 +4288,20 @@ describe("PgDriver client stop", () => {
         stopped = true;
       });
       await new Promise((resolve) => setTimeout(resolve, 200));
-      // Like River for Go, a stop waits for maintenance already running.
+      // Resigning needs the same lock.
       expect(stopped).toBe(false);
       await blocker.query("ROLLBACK");
       await stopping;
 
-      const open = await leaseClient.query(
-        `SELECT pid, query FROM pg_stat_activity
-         WHERE state LIKE 'idle in transaction%' AND pid <> pg_backend_pid()
-           AND datname = current_database()`
-      );
-      expect(open.rows).toEqual([]);
+      // The server takes a moment to notice a connection that was destroyed.
+      await vi.waitFor(async () => {
+        const open = await leaseClient.query(
+          `SELECT pid, query FROM pg_stat_activity
+           WHERE state LIKE 'idle in transaction%' AND pid <> pg_backend_pid()
+             AND datname = current_database()`
+        );
+        expect(open.rows).toEqual([]);
+      });
     } finally {
       await blocker.query("ROLLBACK").catch(() => undefined);
       blocker.release();

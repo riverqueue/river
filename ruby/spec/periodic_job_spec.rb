@@ -131,7 +131,7 @@ RSpec.describe River::PeriodicJobBundle do
     errors = []
     expect(jobs.due(Time.now.utc + 1) { |job, error| errors << [job, error.message] }).to eq([good])
     expect(errors).to eq([[broken, "bad schedule"]])
-    expect { jobs.due(Time.now.utc + 1) }.to raise_error("bad schedule")
+    expect { jobs.due(Time.now.utc + 10) }.to raise_error("bad schedule")
   end
 
   it "does not return a job removed while its schedule is evaluated" do
@@ -202,8 +202,24 @@ RSpec.describe River::PeriodicJobBundle do
     expect(jobs.__due_with_times(first_pass)).to eq([[job, first_pass]])
     expect(calls).to eq([first_pass])
     expect(jobs.__due_with_times(first_pass + 59)).to be_empty
+    # A late insert doesn't shift the ones after it.
     expect(jobs.__due_with_times(first_pass + 65)).to eq([[job, first_pass + 60]])
-    expect(calls).to eq([first_pass, first_pass + 65])
+    expect(calls).to eq([first_pass, first_pass + 60])
+    expect(jobs.__due_with_times(first_pass + 120)).to eq([[job, first_pass + 120]])
+  end
+
+  it "starts over when its client becomes leader instead of inserting what became due before" do
+    anchored = periodic(id: "anchored", schedule: River::PeriodicInterval.new(60))
+    startup = periodic(id: "startup", run_on_start: true)
+    jobs = described_class.new([anchored, startup], wake: wake)
+    now = Time.now.utc + 3_600
+
+    2.times do
+      jobs.__restart(now)
+      expect(jobs.__due_with_times(now)).to eq([[startup, now]])
+      expect(jobs.__next_at).to eq(now + 60)
+      now += 3_600
+    end
   end
 
   it "does not return future jobs" do

@@ -278,7 +278,7 @@ adapters.each do |backend|
     it "recovers a claimed job after a simulated crash" do
       IntegrationJob.perform_later("rescue")
       @driver.job_get_available(attempted_by: "crashed", max: 1, queue: "default")
-      @driver.job_rescue_stuck(horizon: Time.now.utc + 1, retry_policy: River::DefaultClientRetryPolicy.new)
+      rescue_stuck(@driver, horizon: Time.now.utc + 1, now: Time.now.utc + 10)
 
       expect(rows.first).to have_attributes(attempt: 1, state: "retryable")
     end

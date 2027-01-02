@@ -1202,13 +1202,14 @@ const jobRescueMany = `-- name: JobRescueMany :exec
 UPDATE /* TEMPLATE: schema */river_job
 SET
     errors = array_append(errors, updated_job.error),
-    finalized_at = updated_job.finalized_at,
+    finalized_at = CASE WHEN updated_job.finalized_at > '0001-01-01 00:00:00 +0000' THEN updated_job.finalized_at END,
     scheduled_at = updated_job.scheduled_at,
     metadata = river_job.metadata || jsonb_build_object(
         'river:rescue_count',
         coalesce(
             CASE
                 WHEN jsonb_typeof(river_job.metadata -> 'river:rescue_count') = 'number'
+                    AND river_job.metadata ->> 'river:rescue_count' ~ '^[0-9]{1,9}$'
                     THEN (river_job.metadata ->> 'river:rescue_count')::int
             END,
             0
@@ -1219,7 +1220,7 @@ FROM (
     SELECT
         unnest($2::bigint[]) AS id,
         unnest($3::text[])::jsonb AS error,
-        nullif(unnest($4::timestamptz[]), '0001-01-01 00:00:00 +0000') AS finalized_at,
+        unnest($4::timestamptz[]) AS finalized_at,
         unnest($5::timestamptz[]) AS scheduled_at,
         unnest($6::text[])::/* TEMPLATE: schema */river_job_state AS state
 ) AS updated_job

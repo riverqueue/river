@@ -174,8 +174,7 @@ RSpec.describe "Go-generated conformance fixtures" do
           when "request_resign"
             @client.request_resign
           when "resigned"
-            @driver.leader_acquire("client-1")
-            @driver.leader_release("client-1")
+            @driver.leader_release("client-1", elected_at: @driver.leader_acquire("client-1"))
           end
           notification = @driver.send(:runtime_query_rows, "SELECT topic, payload FROM river_notification ORDER BY id DESC LIMIT 1").first
           expect(@driver.send(:runtime_value, notification, :topic)).to eq(fixture.fetch("topic"))
@@ -191,17 +190,17 @@ RSpec.describe "Go-generated conformance fixtures" do
 
       it "rolls back queue controls, resignation, and their outbox messages together" do
         @driver.queue_upsert("priority")
-        @driver.leader_acquire("client-1")
+        elected_at = @driver.leader_acquire("client-1")
         @driver.transaction do
           @driver.queue_pause("priority")
           @driver.queue_resume("priority")
           @driver.queue_update("priority", metadata: {"owner" => "rolled back"})
-          @driver.leader_release("client-1")
+          @driver.leader_release("client-1", elected_at: elected_at)
           expect(@driver.send(:runtime_query_rows, "SELECT id FROM river_notification").size).to eq(4)
           raise @driver.rollback_exception
         end
         expect(@driver.queue_get("priority")).to have_attributes(paused_at: nil, metadata: {})
-        expect(@driver.leader_renew("client-1")).to be true
+        expect(@driver.leader_renew("client-1", elected_at: elected_at)).to be true
         expect(@driver.send(:runtime_query_rows, "SELECT id FROM river_notification")).to be_empty
       end
 
@@ -225,7 +224,7 @@ RSpec.describe "Go-generated conformance fixtures" do
         row = client.insert(River::JobArgsHash.new(:output, {}), scheduled_at: now - 120,
           metadata: {keys.fetch("rescue_count") => 2}).job
         @driver.job_claim(id: row.id, attempted_by: "crashed", now: now - 60)
-        expect(@driver.job_rescue_stuck(horizon: now - 30, now: now, retry_policy: River::DefaultClientRetryPolicy.new)).to eq(1)
+        expect(rescue_stuck(@driver, horizon: now - 30, now: now)).to eq(1)
         result = River::Testing.perform_job(client, row.id, allow_scheduled: true)
         expect(result).to have_attributes(outcome: :completed, error: nil)
         expect(result.job.metadata).to include(keys.fetch("output") => {"ok" => true}, keys.fetch("rescue_count") => 3)
@@ -249,7 +248,7 @@ RSpec.describe "Go-generated conformance fixtures" do
           args.define_singleton_method(:insert_opts) { River::InsertOpts.new(metadata: {"from_args" => true}) }
           periodic = River::PeriodicJob.new(id: id, schedule: River::PeriodicInterval.new(60), run_on_start: true) { [args, opts] }
           client = River::Client.new(@driver, config: River::Config.new(periodic_jobs: [periodic]))
-          client.instance_variable_get(:@runtime).send(:run_periodic, Time.now.utc + 1)
+          insert_periodic_jobs(client.instance_variable_get(:@runtime))
           row = client.job_list.jobs.fetch(0)
           expect(row.queue).to eq("priority")
           expect(row.metadata).to include("owner" => "ruby", "periodic" => true, "from_args" => true)

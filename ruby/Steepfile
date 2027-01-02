@@ -5,6 +5,7 @@ D = Steep::Diagnostic
 target :lib do
   check "lib"
 
+  library "date"
   library "digest"
   library "json"
   library "logger"

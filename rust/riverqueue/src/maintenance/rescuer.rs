@@ -1,8 +1,11 @@
 //! Rescues jobs stuck in `running`, a port of Go's `JobRescuer`.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use jiff::Timestamp;
 #[cfg(feature = "postgres")]
 use sqlx::AssertSqlSafe;
+use sqlx::Row;
 use tracing::{debug, error};
 
 use crate::__private::{
@@ -10,12 +13,14 @@ use crate::__private::{
     RescueParams,
 };
 
+use crate::client::{ClientInner, next_retry_at};
 #[cfg(feature = "postgres")]
-use crate::client::{JobRecord, job_projection, tolerant_row};
+use crate::client::{decode_job_row, job_projection, tolerant_row};
 use crate::database::DatabasePool;
 #[cfg(feature = "sqlite")]
 use crate::database::sqlite;
-use crate::{AttemptError, Error, JobRow, JobState, WorkerTimeout, client::ClientInner};
+use crate::error::panic_message;
+use crate::{AttemptError, Error, JobRow, JobState, WorkerTimeout};
 
 use super::{
     MaintenanceError, TIMEOUT_DEFAULT, batch_backoff, batch_size, maintainer::ServiceContext,
@@ -55,6 +60,25 @@ pub(super) async fn run_once(context: &ServiceContext) -> Result<(), Maintenance
 struct Batch {
     last_id: Option<i64>,
     selected: usize,
+}
+
+impl Batch {
+    /// Describes the selected rows, including any that can't be decoded, so
+    /// one of those doesn't make a full batch look like the last one.
+    fn of<R>(records: &[R]) -> Result<Self, sqlx::Error>
+    where
+        R: Row,
+        for<'a> &'a str: sqlx::ColumnIndex<R>,
+        for<'a> i64: sqlx::Decode<'a, R::Database> + sqlx::Type<R::Database>,
+    {
+        Ok(Self {
+            last_id: records
+                .last()
+                .map(|record| record.try_get("id"))
+                .transpose()?,
+            selected: records.len(),
+        })
+    }
 }
 
 async fn rescue_batch(
@@ -105,7 +129,7 @@ fn rescue_jobs(
 ) -> Result<Vec<RescueJob>, Error> {
     let mut jobs = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some((state, finalized_at, scheduled_at)) = decide(inner, row, now)? else {
+        let Some((state, finalized_at, scheduled_at)) = decide(inner, row, now) else {
             continue;
         };
         let attempt_error = serde_json::to_value(AttemptError {
@@ -128,9 +152,9 @@ fn rescue_jobs(
 type Decision = Option<(JobState, Option<Timestamp>, Timestamp)>;
 
 /// Go's `makeRetryDecision`, preceded by its cancellation check.
-fn decide(inner: &ClientInner, row: &JobRow, now: Timestamp) -> Result<Decision, Error> {
+fn decide(inner: &ClientInner, row: &JobRow, now: Timestamp) -> Decision {
     if cancel_attempted(row.metadata.get_raw("cancel_attempted_at")) {
-        return Ok(Some((JobState::Cancelled, Some(now), row.scheduled_at)));
+        return Some((JobState::Cancelled, Some(now), row.scheduled_at));
     }
     if !inner.workers.contains_kind(&row.kind) {
         error!(
@@ -138,63 +162,54 @@ fn decide(inner: &ClientInner, row: &JobRow, now: Timestamp) -> Result<Decision,
             job_kind = row.kind,
             "River rescuer discarding a stuck job of an unhandled kind"
         );
-        return Ok(Some((JobState::Discarded, Some(now), row.scheduled_at)));
+        return Some((JobState::Discarded, Some(now), row.scheduled_at));
     }
-    let retry_or_discard = |retry_at: Timestamp| {
+    let retry_or_discard = |worker_override| {
         if row.attempt < row.max_attempts.max(0) {
-            (JobState::Retryable, None, retry_at)
+            // Retry policies get the error the rescue records as the
+            // attempt's error. As in Go, whose policy sees the job before the
+            // rescue appends that error, the row's `errors` don't include it
+            // yet.
+            let rescued_error = crate::WorkError::new(RESCUE_ERROR);
+            let next_retry_at = next_retry_at(inner, row, &rescued_error, now, worker_override);
+            (JobState::Retryable, None, next_retry_at)
         } else {
             (JobState::Discarded, Some(now), row.scheduled_at)
         }
-    };
-    // Retry policies get the error the rescue records as the attempt's
-    // error. As in Go, whose policy sees the job before the rescue appends
-    // that error, the row's `errors` don't include it yet.
-    let rescued_error = crate::WorkError::new(RESCUE_ERROR);
-    let client_retry = |row: &JobRow| -> Result<Timestamp, Error> {
-        let delay = inner.retry_policy.next_retry(row, &rescued_error, now);
-        retry_at(now, delay)
     };
 
     // A worker that cannot evaluate the job, for example because its args no
     // longer decode, is retried with the client policy like Go's unmarshal
     // failure path, without consulting the worker timeout.
-    let timeout = match inner.workers.timeout(row) {
-        Ok(WorkerTimeout::After(timeout)) => Some(timeout),
-        Ok(WorkerTimeout::ClientDefault) => inner.job_timeout,
-        Ok(WorkerTimeout::Disabled) => None,
-        Err(timeout_error) => {
+    let worker_timeout = catch_unwind(AssertUnwindSafe(|| inner.workers.timeout(row)));
+    let timeout = match worker_timeout {
+        Ok(Ok(WorkerTimeout::After(timeout))) => Some(timeout),
+        Ok(Ok(WorkerTimeout::ClientDefault)) => inner.job_timeout,
+        Ok(Ok(WorkerTimeout::Disabled)) => None,
+        Ok(Err(timeout_error)) => {
             debug!(error = %timeout_error, job_id = row.id, "River rescuer could not evaluate a stuck job");
-            return Ok(Some(retry_or_discard(client_retry(row)?)));
+            return Some(retry_or_discard(false));
+        }
+        Err(panic) => {
+            error!(
+                error = panic_message(&panic),
+                job_id = row.id,
+                job_kind = row.kind,
+                "Worker timeout panicked for a stuck job; using the client's timeout"
+            );
+            inner.job_timeout
         }
     };
-    let Some(timeout) = timeout else {
-        // A disabled timeout means the job may legitimately run forever.
-        return Ok(None);
-    };
+    // A disabled timeout means the job may legitimately run forever.
+    let timeout = timeout?;
     let elapsed: std::time::Duration = row
         .attempted_at
         .and_then(|attempted_at| now.duration_since(attempted_at).try_into().ok())
         .unwrap_or_default();
     if !timeout.is_zero() && elapsed < timeout {
-        return Ok(None);
+        return None;
     }
-
-    let retry_at = match inner.workers.next_retry(row, &rescued_error, now) {
-        Ok(Some(delay)) => retry_at(now, delay)?,
-        Ok(None) => client_retry(row)?,
-        Err(retry_error) => {
-            debug!(error = %retry_error, job_id = row.id, "River rescuer used the client retry policy");
-            client_retry(row)?
-        }
-    };
-    Ok(Some(retry_or_discard(retry_at)))
-}
-
-fn retry_at(now: Timestamp, delay: std::time::Duration) -> Result<Timestamp, Error> {
-    let delay = jiff::SignedDuration::try_from(delay)
-        .map_err(|error| Error::invalid_job_context("maintenance", error.to_string()))?;
-    Ok(now.checked_add(delay).unwrap_or(Timestamp::MAX))
+    Some(retry_or_discard(true))
 }
 
 /// Go decodes `cancel_attempted_at` as a `time.Time` and cancels only when it
@@ -266,7 +281,7 @@ async fn rescue_batch_postgres(
                 backend_pid,
                 &context.cancel,
                 TIMEOUT_DEFAULT,
-                sqlx::query_as::<_, JobRecord>(AssertSqlSafe(format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "SELECT {}, false AS unique_skipped_as_duplicate FROM {table} AS job \
                      WHERE id = ANY($1::bigint[]) ORDER BY id",
                     job_projection("job")
@@ -282,7 +297,7 @@ async fn rescue_batch_postgres(
                 backend_pid,
                 &context.cancel,
                 TIMEOUT_DEFAULT,
-                sqlx::query_as::<_, JobRecord>(AssertSqlSafe(format!(
+                sqlx::query(AssertSqlSafe(format!(
                     "SELECT {}, false AS unique_skipped_as_duplicate FROM {table} AS job \
                      WHERE state = 'running' AND id > $1 AND attempted_at < $2 \
                      ORDER BY id LIMIT $3",
@@ -296,17 +311,14 @@ async fn rescue_batch_postgres(
             .await?
         }
     };
+    let batch = Batch::of(&records)?;
     // Like River Go's `JobGetStuck`, a row that can't be fully decoded is
     // still returned with its undecodable fields left empty, so a job
     // stranded by such a row can be rescued.
     let rows = records
-        .into_iter()
-        .filter_map(|record| tolerant_row(record.decode()))
+        .iter()
+        .filter_map(|record| tolerant_row(decode_job_row(record)))
         .collect::<Vec<_>>();
-    let batch = Batch {
-        last_id: rows.last().map(|row| row.id),
-        selected: rows.len(),
-    };
     let jobs = rescue_jobs(inner, &rows, Timestamp::now())?;
     if jobs.is_empty() {
         transaction.commit(pool, &context.cancel).await?;
@@ -350,10 +362,11 @@ async fn rescue_batch_postgres(
                     scheduled_at = updated_job.scheduled_at, \
                     metadata = job.metadata || jsonb_build_object('{rescue_count}', \
                         coalesce(CASE WHEN jsonb_typeof(job.metadata -> '{rescue_count}') = 'number' \
+                            AND job.metadata ->> '{rescue_count}' ~ '^[0-9]{{1,9}}$' \
                             THEN (job.metadata ->> '{rescue_count}')::int END, 0) + 1), \
                     state = updated_job.state \
                  FROM (\
-                    SELECT unnest($1::bigint[]) AS id, unnest($2::jsonb[]) AS error, \
+                    SELECT unnest($1::bigint[]) AS id, unnest($2::text[])::jsonb AS error, \
                         unnest($3::timestamptz[]) AS finalized_at, \
                         unnest($4::timestamptz[]) AS scheduled_at, \
                         unnest($5::text[])::{state_type} AS state\
@@ -366,7 +379,7 @@ async fn rescue_batch_postgres(
                 params
                     .jobs
                     .iter()
-                    .map(|job| job.attempt_error.clone())
+                    .map(|job| job.attempt_error.to_string())
                     .collect::<Vec<_>>(),
             )
             .bind(
@@ -425,7 +438,7 @@ async fn rescue_batch_sqlite(
     } else {
         None
     };
-    let rows = match selected_ids {
+    let records = match selected_ids {
         Some(ids) => sqlite::jobs_by_ids(&mut transaction, &ids).await?,
         None => {
             sqlite::stuck_jobs(
@@ -437,10 +450,8 @@ async fn rescue_batch_sqlite(
             .await?
         }
     };
-    let batch = Batch {
-        last_id: rows.last().map(|row| row.id),
-        selected: rows.len(),
-    };
+    let batch = Batch::of(&records)?;
+    let rows = sqlite::tolerant_rows(&records);
     let jobs = rescue_jobs(inner, &rows, Timestamp::now())?;
     if !jobs.is_empty() {
         let params = RescueManyParams {
@@ -488,12 +499,9 @@ async fn rescue_batch_sqlite(
 
 #[cfg(test)]
 mod unit_tests {
-    use std::time::Duration;
-
-    use jiff::Timestamp;
     use serde_json::json;
 
-    use super::{cancel_attempted, retry_at};
+    use super::cancel_attempted;
 
     #[test]
     fn cancel_attempted_requires_a_non_zero_timestamp_like_go() {
@@ -520,13 +528,213 @@ mod unit_tests {
             assert!(!cancel(Some(json!(text))), "{text}");
         }
     }
+}
 
-    #[test]
-    fn retry_delay_saturates_at_timestamp_max() {
-        let now = "2026-01-02T03:04:05Z".parse().unwrap();
-        assert_eq!(retry_at(now, Duration::ZERO).unwrap(), now);
-        // This delay fits Chrono's range but exceeds Jiff's.
-        let delay = Duration::from_hours(20_000 * 365 * 24);
-        assert_eq!(retry_at(now, delay).unwrap(), Timestamp::MAX);
+/// Workers and a retry policy whose decisions about a stuck job fail.
+#[cfg(all(test, any(feature = "sqlite", river_postgres_tests)))]
+pub(super) mod failing_policies {
+    use std::{convert::Infallible, time::Duration};
+
+    use jiff::Timestamp;
+    use serde::{Deserialize, Serialize};
+
+    use crate::{
+        Job, JobArgs, JobRow, RetryPolicy, WorkContext, WorkError, WorkOutcome, Worker,
+        WorkerTimeout, Workers,
+    };
+
+    pub(crate) const FAILING_KINDS: [&str; 4] = [
+        "never_retry",
+        "panicking_client_policy",
+        "panicking_retry",
+        "panicking_timeout",
+    ];
+
+    /// Arguments of each kind, as one worker can have only one.
+    macro_rules! failing_worker {
+        ($args:ident, $kind:literal, $worker:ident, $retry:expr, $timeout:expr) => {
+            #[derive(Clone, Debug, Deserialize, JobArgs, Serialize)]
+            #[river(kind = $kind)]
+            struct $args {}
+
+            struct $worker;
+
+            impl Worker<$args> for $worker {
+                type Error = Infallible;
+
+                fn next_retry(
+                    &self,
+                    _job: &Job<$args>,
+                    _error: &WorkError,
+                    _now: Timestamp,
+                ) -> Option<Duration> {
+                    $retry
+                }
+
+                fn timeout(&self, _job: &Job<$args>) -> WorkerTimeout {
+                    $timeout
+                }
+
+                fn work(
+                    &self,
+                    _context: WorkContext,
+                    _job: Job<$args>,
+                ) -> impl Future<Output = Result<WorkOutcome, Self::Error>> + Send {
+                    std::future::ready(Ok(WorkOutcome::Complete))
+                }
+            }
+        };
+    }
+
+    failing_worker!(
+        NeverArgs,
+        "never_retry",
+        NeverWorker,
+        Some(Duration::MAX),
+        WorkerTimeout::ClientDefault
+    );
+    failing_worker!(
+        ClientPolicyArgs,
+        "panicking_client_policy",
+        ClientPolicyWorker,
+        None,
+        WorkerTimeout::ClientDefault
+    );
+    failing_worker!(
+        RetryArgs,
+        "panicking_retry",
+        RetryWorker,
+        panic!("worker retry"),
+        WorkerTimeout::ClientDefault
+    );
+    failing_worker!(
+        TimeoutArgs,
+        "panicking_timeout",
+        TimeoutWorker,
+        Some(Duration::from_secs(1)),
+        panic!("worker timeout")
+    );
+
+    pub(crate) fn failing_workers() -> Workers {
+        let mut workers = Workers::new();
+        workers.add(NeverWorker).unwrap();
+        workers.add(ClientPolicyWorker).unwrap();
+        workers.add(RetryWorker).unwrap();
+        workers.add(TimeoutWorker).unwrap();
+        workers
+    }
+
+    pub(crate) struct PanickingRetryPolicy;
+
+    impl RetryPolicy for PanickingRetryPolicy {
+        fn next_retry(&self, _job: &JobRow, _error: &WorkError, _now: Timestamp) -> Duration {
+            panic!("client retry policy")
+        }
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod sqlite_tests {
+    use std::sync::Arc;
+
+    use riverqueue_migrate::SqliteMigrator;
+    use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        super::{BatchSizes, Breakers},
+        failing_policies::{FAILING_KINDS, PanickingRetryPolicy, failing_workers},
+        run_once,
+    };
+    use crate::{Client, maintenance::maintainer::ServiceContext};
+
+    async fn setup() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        SqliteMigrator::new(pool.clone())
+            .migrate_up()
+            .await
+            .unwrap();
+        pool
+    }
+
+    async fn insert_stuck(pool: &SqlitePool, kind: &str, metadata: &str, scheduled_at: &str) {
+        sqlx::query(
+            "INSERT INTO river_job (args, attempt, attempted_at, kind, max_attempts, metadata, \
+                scheduled_at, state) \
+             VALUES (jsonb('{}'), 1, datetime('now', '-3 hours', 'subsec'), ?, 25, ?, ?, 'running')",
+        )
+        .bind(kind)
+        .bind(metadata)
+        .bind(scheduled_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn run(pool: &SqlitePool, batch: i64) -> Vec<String> {
+        let client = Client::builder(pool.clone())
+            .workers(failing_workers())
+            .retry_policy(PanickingRetryPolicy)
+            .build()
+            .unwrap();
+        run_once(&ServiceContext {
+            breakers: Arc::new(Breakers::new(BatchSizes {
+                default: batch,
+                reduced: 1,
+            })),
+            cancel: CancellationToken::new(),
+            inner: Arc::clone(&client.inner),
+        })
+        .await
+        .unwrap();
+        // The jobs are due to be retried after about a second, except for those whose
+        // worker returns the longest delay.
+        let unexpected: Vec<String> = sqlx::query_scalar(
+            "SELECT kind || ' at ' || scheduled_at FROM river_job \
+             WHERE state = 'retryable' \
+                 AND CASE WHEN kind = 'never_retry' \
+                     THEN scheduled_at <> '9999-12-30 22:00:00.999' \
+                     ELSE scheduled_at > datetime('now', '+2 seconds', 'subsec') END",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert!(unexpected.is_empty(), "retried {unexpected:?}");
+        sqlx::query_scalar("SELECT state FROM river_job ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rescuer_survives_failing_retry_policies_and_timeouts() {
+        let pool = setup().await;
+        for kind in FAILING_KINDS {
+            insert_stuck(&pool, kind, "{}", "2026-01-02 03:04:05.000").await;
+        }
+        assert_eq!(run(&pool, 100).await, ["retryable"; 4]);
+    }
+
+    #[tokio::test]
+    async fn rescuer_continues_past_malformed_and_unreadable_jobs() {
+        let pool = setup().await;
+        let time = "2026-01-02 03:04:05.000";
+        insert_stuck(&pool, "never_retry", "{}", "not a time").await;
+        for metadata in [
+            "not json",
+            "[1]",
+            r#"{"cancel_attempted_at": "not a time", "river:rescue_count": 1e20}"#,
+        ] {
+            insert_stuck(&pool, "never_retry", metadata, time).await;
+        }
+        // The unreadable job fills the first batch.
+        assert_eq!(
+            run(&pool, 1).await,
+            ["running", "retryable", "retryable", "retryable"]
+        );
     }
 }

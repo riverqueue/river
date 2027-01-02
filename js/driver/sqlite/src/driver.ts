@@ -28,6 +28,7 @@ import type {
   RuntimeJobCleanupParams,
   RuntimeJobRescue,
   RuntimeLeader,
+  RuntimeLog,
   RuntimeMaintenanceBatch,
   RuntimeNotification,
   RuntimeQueueCleanupParams,
@@ -40,6 +41,7 @@ import {
   durationToMilliseconds,
   LinkedAbortSignal,
   queueMetadataUpdate,
+  quoteIdentifier,
   registerDriver,
 } from "riverqueue/unstable-driver";
 
@@ -76,6 +78,7 @@ import {
   claimJobs,
   cleanupJobs,
   completeJobs,
+  existingIndexes,
   leaderAttemptElect,
   leaderAttemptReelect,
   leaderGet,
@@ -1321,13 +1324,15 @@ export class SqliteRuntime implements RuntimeDriver<
     attemptedBefore: Temporal.Instant,
     afterId: bigint,
     limit: number,
-    batch?: RuntimeMaintenanceBatch
+    batch?: RuntimeMaintenanceBatch,
+    log?: RuntimeLog
   ): Promise<readonly SqliteJobRow[]> {
     return (
       (await this.#withMaintenanceLeader(
         leader,
         "maintenance_get_stuck",
-        (database) => stuckJobs(database, { afterId, attemptedBefore, limit }),
+        (database) =>
+          stuckJobs(database, { afterId, attemptedBefore, limit }, log),
         batch
       )) ?? []
     );
@@ -1343,14 +1348,15 @@ export class SqliteRuntime implements RuntimeDriver<
     leader: RuntimeLeader,
     attemptedBefore: Temporal.Instant,
     jobs: readonly RuntimeJobRescue[],
-    options: InsertDriverOptions<DatabaseSync | SqliteRiverScope> = {}
+    options: InsertDriverOptions<DatabaseSync | SqliteRiverScope> = {},
+    batch?: Pick<RuntimeMaintenanceBatch, "signal">
   ): Promise<number> {
     return (
       (await this.#withMaintenanceLeader(
         leader,
         "maintenance_rescue",
         (database) => rescueJobs(database, jobs, attemptedBefore).length,
-        undefined,
+        batch,
         options
       )) ?? 0
     );
@@ -1423,6 +1429,65 @@ export class SqliteRuntime implements RuntimeDriver<
         batch
       )) ?? 0
     );
+  }
+
+  /**
+   * Rebuild the configured indexes that exist, each in its own transaction.
+   * Missing indexes are logged to `log`, including those River has only on
+   * Postgres. SQLite statements can't be interrupted, so the timeout doesn't
+   * apply, and `signal` only stops rebuilds that haven't started.
+   * @internal
+   */
+  async maintenanceReindex(
+    leader: RuntimeLeader,
+    indexes: readonly string[],
+    timeoutMs: number | null,
+    signal: AbortSignal,
+    log?: RuntimeLog
+  ): Promise<number> {
+    const existing = await this.#read("index_exists", {}, (database) =>
+      existingIndexes(database, indexes)
+    );
+    const missing = indexes.filter((index) => !existing.has(index));
+    if (missing.length > 0) {
+      log?.warn(
+        "River indexes to rebuild don't exist; run migrations or change `reindexerIndexNames`",
+        { indexNames: missing }
+      );
+    }
+    const failed: string[] = [];
+    let reindexed = 0;
+    for (const index of indexes) {
+      if (!existing.has(index)) continue;
+      try {
+        const rebuilt = await this.#withMaintenanceLeader(
+          leader,
+          "maintenance_reindex",
+          (database) => {
+            database.exec(`REINDEX ${quoteIdentifier(index)}`);
+            return true;
+          },
+          { signal, timeoutMs }
+        );
+        if (rebuilt === null) break;
+        reindexed++;
+      } catch (error: unknown) {
+        signal.throwIfAborted();
+        if (error instanceof LifecycleError) throw error;
+        log?.error("River could not rebuild an index", {
+          error: error instanceof Error ? error.message : String(error),
+          indexName: index,
+        });
+        failed.push(index);
+      }
+    }
+    if (failed.length > 0) {
+      throw databaseError(
+        "maintenance_reindex",
+        `SQLite could not rebuild ${failed.join(", ")}`
+      );
+    }
+    return reindexed;
   }
 
   /** @internal */
@@ -2350,7 +2415,8 @@ export class SqliteRuntime implements RuntimeDriver<
     leader: RuntimeLeader,
     operation: string,
     callback: (database: DatabaseSync) => T,
-    batch?: RuntimeMaintenanceBatch,
+    batch?: Pick<RuntimeMaintenanceBatch, "signal"> &
+      Partial<RuntimeMaintenanceBatch>,
     options: SqliteOperationOptions = {}
   ): Promise<T | null> {
     batch?.signal.throwIfAborted();

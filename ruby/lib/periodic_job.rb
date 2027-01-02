@@ -61,6 +61,7 @@ module River
       @jobs = {}
       @mutex = Mutex.new
       @next_handle = 0
+      @version = 0
       @wake = wake
       add_many(jobs)
     end
@@ -91,7 +92,7 @@ module River
           @next_handle += 1
           @jobs[@next_handle] = entry
           @next_handle
-        end
+        end.tap { @version += 1 }
       end
       @wake.call unless handles.empty?
       handles
@@ -110,21 +111,49 @@ module River
       # lock and only advance registrations that haven't been removed or claimed.
       entries = @mutex.synchronize { @jobs.map { |handle, entry| [handle, entry, entry[:next_at]] } }
       entries.filter_map do |handle, entry, next_at|
-        next if next_at > now
+        next if (next_at && next_at > now) || (entry[:retry_at] && entry[:retry_at] > now)
 
-        following = entry[:job].next_at(now)
+        # Like Go, continue from the previous run time, so that inserting a job
+        # late doesn't shift the ones after it.
+        following = entry[:job].next_at((next_at.nil? || entry[:run_on_start]) ? now : next_at)
         @mutex.synchronize do
           next unless @jobs[handle].equal?(entry) && entry[:next_at] == next_at
           scheduled_at = entry[:run_on_start] ? now : next_at
           entry[:run_on_start] = false
           entry[:next_at] = following
-          [entry[:job], scheduled_at]
+          entry[:retry_at] = nil
+          [entry[:job], scheduled_at] if scheduled_at
         end
-      rescue => error
+      rescue Exception => error # standard:disable Lint/RescueException
         raise unless block_given?
+        @mutex.synchronize { entry[:retry_at] = now + Maintenance::RETRY_INTERVAL }
         yield(entry[:job], error)
         nil
       end
+    end
+
+    # Internal: when the next job is due, or the next schedule that failed can be
+    # tried again. Nil without one.
+    def __next_at
+      @mutex.synchronize { @jobs.each_value.filter_map { |entry| entry[:retry_at] || entry[:next_at] }.min }
+    end
+
+    # Internal: starts over when this client becomes leader. Another one inserted
+    # what became due before. Jobs that run on start do so now, and the others'
+    # next times are found by #__due_with_times.
+    def __restart(now)
+      @mutex.synchronize do
+        @jobs.each_value do |entry|
+          entry[:run_on_start] = entry[:job].run_on_start
+          entry[:next_at] = entry[:run_on_start] ? now : nil
+          entry[:retry_at] = nil
+        end
+      end
+    end
+
+    # Internal: changes when jobs are added.
+    def __version
+      @mutex.synchronize { @version }
     end
 
     def due(now, &block)

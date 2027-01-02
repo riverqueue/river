@@ -121,7 +121,14 @@ class SchedulingTest {
             .stopTimeout(Duration.ofSeconds(5))
             .errorHandler(errors::add)
             .worker(TYPE, context -> worked.add(context.args()));
-    var first = builder.observe(checks::add).build().start();
+    var first =
+        builder
+            .observe(
+                event -> {
+                  if (event.equals("leadership_check")) checks.add(event);
+                })
+            .build()
+            .start();
     try {
       assertEquals("leadership_check", checks.poll(5, TimeUnit.SECONDS));
       assertTrue(first.isLeader());
@@ -154,15 +161,7 @@ class SchedulingTest {
     var release = new CompletableFuture<Void>();
     var worked = new LinkedBlockingQueue<String>();
     var errors = new LinkedBlockingQueue<Throwable>();
-    var client =
-        new Client(databases.open(directory.resolve("river.db")))
-            .withPilot(
-                new Pilot() {
-                  @Override
-                  public void maintain(Client client, Instant now) {
-                    if (entered.complete(null)) release.join();
-                  }
-                });
+    var client = new Client(databases.open(directory.resolve("river.db")));
     var workers =
         client.toBuilder()
             .queue("default", 1)
@@ -171,6 +170,17 @@ class SchedulingTest {
             .stopTimeout(Duration.ofSeconds(5))
             .errorHandler(errors::add)
             .worker(TYPE, context -> worked.add(context.args()))
+            .periodic(
+                "blocked",
+                after -> {
+                  entered.complete(null);
+                  release.join();
+                  return Optional.empty();
+                },
+                TYPE,
+                "unused",
+                InsertOptions.defaults(),
+                false)
             .build()
             .start();
     try {
@@ -296,15 +306,7 @@ class SchedulingTest {
     var calls = new AtomicInteger();
     var maintained = new CompletableFuture<Void>();
     var errors = new LinkedBlockingQueue<Throwable>();
-    var client =
-        new Client(databases.open(directory.resolve("river.db")))
-            .withPilot(
-                new Pilot() {
-                  @Override
-                  public void maintain(Client client, Instant now) {
-                    if (calls.get() >= 3) maintained.complete(null);
-                  }
-                });
+    var client = new Client(databases.open(directory.resolve("river.db")));
     Schedule schedule =
         after ->
             switch (calls.incrementAndGet()) {
@@ -319,6 +321,10 @@ class SchedulingTest {
             .serviceInterval(Duration.ofMillis(20))
             .stopTimeout(Duration.ofSeconds(5))
             .errorHandler(errors::add)
+            .observe(
+                event -> {
+                  if (event.equals("schedule_check") && calls.get() >= 3) maintained.complete(null);
+                })
             .worker(TYPE, context -> {})
             .periodic(
                 "retry",
@@ -441,21 +447,17 @@ class SchedulingTest {
     var release = new CompletableFuture<Void>();
     var maintained = new CompletableFuture<Void>();
     var errors = new LinkedBlockingQueue<Throwable>();
-    var client =
-        new Client(databases.open(directory.resolve("river.db")))
-            .withPilot(
-                new Pilot() {
-                  @Override
-                  public void maintain(Client client, Instant now) {
-                    if (entered.isDone()) maintained.complete(null);
-                  }
-                });
+    var client = new Client(databases.open(directory.resolve("river.db")));
     var workers =
         client.toBuilder()
             .queue("default", 1)
             .pollOnly(true)
             .stopTimeout(Duration.ofSeconds(5))
             .errorHandler(errors::add)
+            .observe(
+                event -> {
+                  if (event.equals("schedule_check") && entered.isDone()) maintained.complete(null);
+                })
             .worker(TYPE, context -> {})
             .build()
             .start();

@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed a stuck job with unusual values preventing every stuck job from being rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+
+  This affected jobs whose metadata isn't a JSON object, or contains a `cancel_attempted_at` that isn't a time. On Postgres, it also affected jobs whose `river:rescue_count` was changed to a number that isn't an integer or is too large, and on SQLite, jobs with a timestamp that isn't valid. The rescuer now treats a job whose metadata it can't read as not cancelled, and skips one whose timestamps it can't read. An invalid timestamp on SQLite no longer prevents other jobs from being fetched or scheduled either.
+- Fixed a worker's `NextRetry` or a custom `ClientRetryPolicy` crashing the whole program if it panics after its job fails, and keeping other jobs from finishing or being rescued if it returns a time too far ahead for the database. If it panics, an error is now logged and the default retry policy is used. A time that's too far ahead is lowered to the latest one that can be stored, at the end of the year 9999. A worker's `Timeout` that panics no longer crashes the program while its job is rescued. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed the reindexer leaving an unfinished index behind when it's interrupted by cancelling the context given to `Client.Start`, which then kept that index from being rebuilt again. [PR #1655](https://github.com/riverqueue/river/pull/1655).
+- Fixed a leader that lost its connection to the database running maintenance for several seconds after its leadership had expired, while it was trying to resign. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed a periodic job that can't be inserted, such as one that an insert hook rejects, also stopping other periodic jobs that are due at the same time. Only the failing job now misses its run, and River logs which one it was. [PR #1680](https://github.com/riverqueue/river/pull/1680).
 - Fixed a job's earlier attempt overwriting the resumable progress of a later one when it saved a checkpoint in a transaction. [PR #1671](https://github.com/riverqueue/river/pull/1671).
 

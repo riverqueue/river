@@ -615,30 +615,31 @@ RSpec.describe "River dynamic queues and maintenance features", database: :sqlit
       end
     end
     output = StringIO.new
-    client = build_client(worker, job_timeout: 10_800, logger: Logger.new(output), queues: {"unused" => 1})
+    client = build_client(worker, job_timeout: 10_800, rescue_stuck_jobs_after: 10_800, logger: Logger.new(output), queues: {"unused" => 1})
     now = Time.now.utc
-    jobs = [0, nil, 10_800, 60, "invalid"].map do |timeout|
-      row = client.insert(River::JobArgsHash.new("runtime_feature", {"timeout" => timeout}), scheduled_at: now - 7_200).job
-      client.driver.job_claim(id: row.id, attempted_by: "worker", now: now - 7_200)
+    jobs = [0, nil, 20_000, 10_800, "invalid"].map do |timeout|
+      row = client.insert(River::JobArgsHash.new("runtime_feature", {"timeout" => timeout}), scheduled_at: now - 14_400).job
+      client.driver.job_claim(id: row.id, attempted_by: "worker", now: now - 14_400)
     end
-    cancelled = client.insert(River::JobArgsHash.new("runtime_feature", {"timeout" => nil}), scheduled_at: now - 7_200).job
-    client.driver.job_claim(id: cancelled.id, attempted_by: "worker", now: now - 7_200)
+    cancelled = client.insert(River::JobArgsHash.new("runtime_feature", {"timeout" => nil}), scheduled_at: now - 14_400).job
+    client.driver.job_claim(id: cancelled.id, attempted_by: "worker", now: now - 14_400)
     client.job_cancel(cancelled.id)
-    corrupt = client.insert(RuntimeFeatureArgs.new, scheduled_at: now - 7_200).job
+    corrupt = client.insert(RuntimeFeatureArgs.new, scheduled_at: now - 14_400).job
     client.driver.send(:runtime_execute, "UPDATE river_job SET args = '{' WHERE id = #{corrupt.id}")
-    client.driver.job_claim(id: corrupt.id, attempted_by: "worker", now: now - 7_200)
-    cleaned = Queue.new
-    client.driver.define_singleton_method(:job_delete_finalized) do |**options|
-      super(**options).tap { cleaned << true }
+    client.driver.job_claim(id: corrupt.id, attempted_by: "worker", now: now - 14_400)
+    rescued = Queue.new
+    client.driver.define_singleton_method(:job_rescue_many) do |*args, **options|
+      super(*args, **options).tap { rescued << true }
     end
 
     client.start
-    Timeout.timeout(3) { cleaned.pop }
+    Timeout.timeout(3) { rescued.pop }
 
-    expect(jobs.map { |job| client.job_get(job.id).state }).to eq(%w[running running running retryable retryable])
+    # Zero stands for the client's timeout.
+    expect(jobs.map { |job| client.job_get(job.id).state }).to eq(%w[retryable running running retryable retryable])
     expect(client.job_get(cancelled.id).state).to eq("cancelled")
-    expect(client.driver.send(:runtime_read_job, corrupt.id).state).to eq("retryable")
-    expect(output.string).to include("River rescue timeout check failed")
+    expect(read_job(client.driver, corrupt.id).state).to eq("retryable")
+    expect(output.string).to include("River worker timeout failed")
   end
 
   it "continues rescue and cleanup after a retry policy fails" do
@@ -653,10 +654,10 @@ RSpec.describe "River dynamic queues and maintenance features", database: :sqlit
     client.job_update(expired.id, state: "completed", finalized_at: now - 172_800)
 
     client.start
-    wait_until { client.driver.job_get_by_id(expired.id).nil? }
+    wait_until { client.driver.job_get_by_id(expired.id).nil? && client.job_get(stuck.id).state != "running" }
 
     expect(client.job_get(stuck.id)).to have_attributes(state: "retryable", scheduled_at: be > now)
-    expect(output.string).to include("River rescue retry scheduling failed", "broken rescue policy")
+    expect(output.string).to include("River retry scheduling failed", "broken rescue policy")
   end
 
   it "inserts a periodic job whose constructor returns bare arguments" do

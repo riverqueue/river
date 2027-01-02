@@ -14,6 +14,7 @@ require_relative "event"
 require_relative "params"
 require_relative "periodic_cron"
 require_relative "periodic_job"
+require_relative "maintenance"
 require_relative "client_runtime"
 
 require_relative "client"

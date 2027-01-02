@@ -1,5 +1,6 @@
 import type { AttemptError, JobRow, JobState } from "./job.js";
 import type { JsonObject, JsonValue } from "./json.js";
+import type { LogAttributes } from "./logger.js";
 
 /** Semantic result of deleting one job without deleting running work. */
 export type JobDeleteResult =
@@ -245,6 +246,12 @@ export interface RuntimeMaintenanceBatch {
   readonly signal: AbortSignal;
   /** The batch's timeout in milliseconds, or `null` for none. */
   readonly timeoutMs: number | null;
+}
+
+/** Where a backend reports work it had to skip: the client's logger. */
+export interface RuntimeLog {
+  error(message: string, attributes?: LogAttributes): void;
+  warn(message: string, attributes?: LogAttributes): void;
 }
 
 /** Retention for one bounded leader-owned queue cleaner pass. */
@@ -638,13 +645,18 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
     params: RuntimeScheduleParams,
     batch?: RuntimeMaintenanceBatch
   ): BackendResult<number>;
-  /** Read one stable page of attempts eligible for rescue. */
+  /**
+   * Read one stable page of attempts eligible for rescue. A job that can't be
+   * read at all is logged to `log` and left out, so it can't keep others from
+   * being rescued.
+   */
   maintenanceGetStuck?(
     leader: RuntimeLeader,
     attemptedBefore: Temporal.Instant,
     afterId: bigint,
     limit: number,
-    batch?: RuntimeMaintenanceBatch
+    batch?: RuntimeMaintenanceBatch,
+    log?: RuntimeLog
   ): BackendResult<readonly JobRow[]>;
   /**
    * Rescue a previously inspected page with an attempted-at fence.
@@ -653,13 +665,16 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
    * `maintenanceGetStuck`. Implementations update only rows that are still
    * `running` with `attempted_at` strictly before it, so a job completed,
    * released, or claimed again after it was selected is left untouched.
-   * With `options.tx`, the fenced update runs in that transaction.
+   * The update has no timeout of its own, and keeps any that the database or
+   * the connection sets. With `options.tx`, the fenced update runs in that
+   * transaction, and its owner bounds it instead of `batch`.
    */
   maintenanceRescue?(
     leader: RuntimeLeader,
     attemptedBefore: Temporal.Instant,
     jobs: readonly RuntimeJobRescue[],
-    options?: InsertDriverOptions<Transaction>
+    options?: InsertDriverOptions<Transaction>,
+    batch?: Pick<RuntimeMaintenanceBatch, "signal">
   ): BackendResult<number>;
   /** Delete one bounded page of terminal jobs. */
   maintenanceCleanJobs?(
@@ -697,12 +712,19 @@ export interface RuntimeDriver<Transaction = unknown> extends InsertDriver<
     limit: number,
     batch?: RuntimeMaintenanceBatch
   ): BackendResult<number>;
-  /** Rebuild configured backend indexes when the backend supports it. */
+  /**
+   * Rebuild the configured indexes that exist, one at a time, and resolve
+   * with how many were rebuilt. Like River for Go, missing indexes and ones
+   * left partly rebuilt by an earlier run are logged to `log` and skipped. An
+   * index that can't be rebuilt doesn't stop the others: the call rejects
+   * once it has tried them all.
+   */
   maintenanceReindex?(
     leader: RuntimeLeader,
     indexNames: readonly string[],
     timeoutMs: number | null,
-    signal: AbortSignal
+    signal: AbortSignal,
+    log?: RuntimeLog
   ): BackendResult<number>;
 
   /**

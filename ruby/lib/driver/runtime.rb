@@ -99,7 +99,8 @@ module River::Driver
       deleted || job_get_by_id(id)
     end
 
-    def job_delete_finalized(retention:, now: Time.now.utc, max: 1_000)
+    # Skips jobs that another transaction has locked, such as to retry them.
+    def job_delete_finalized(retention:, now: Time.now.utc, max: 10_000)
       clauses = retention.filter_map do |state, seconds|
         next unless seconds
 
@@ -110,9 +111,14 @@ module River::Driver
 
       runtime_returning_ids(<<~SQL).length
         DELETE FROM river_job
-        WHERE id IN (
-          SELECT id FROM river_job WHERE #{clauses.join(" OR ")} ORDER BY id LIMIT #{Integer(max)}
-        ) AND (#{clauses.join(" OR ")})
+        WHERE #{runtime_in_subquery("river_job.id", <<~SUBQUERY)}
+          SELECT id
+          FROM river_job
+          WHERE #{clauses.join(" OR ")}
+          ORDER BY id
+          LIMIT #{Integer(max)}
+          #{"FOR UPDATE SKIP LOCKED" if runtime_postgres?}
+        SUBQUERY
         RETURNING id
       SQL
     end
@@ -204,56 +210,39 @@ module River::Driver
       SQL
     end
 
-    def job_rescue_stuck(horizon:, retry_policy:, now: Time.now.utc, max: 1_000, logger: nil, rescue_if: nil)
-      max = Integer(max)
-      transaction do
-        # Lock each candidate until its transition finishes. Continue past jobs
-        # that are still within their timeouts without consuming the rescue limit.
-        after_id = rescued = 0
-        lock = runtime_postgres? ? "FOR UPDATE SKIP LOCKED" : ""
-        while rescued < max
-          ids = runtime_returning_ids(<<~SQL)
-            SELECT id FROM river_job
-            WHERE state = 'running' AND attempted_at < #{runtime_time(horizon)} AND id > #{after_id}
-            ORDER BY id LIMIT #{max - rescued} #{lock}
-          SQL
-          break if ids.empty?
-
-          after_id = ids.last
-          ids.each do |id|
-            job = runtime_read_job(id)
-            cancelled = job.metadata.key?("cancel_attempted_at")
-            next if !cancelled && rescue_if && !rescue_if.call(job, now)
-            final = cancelled || job.attempt >= job.max_attempts
-            state = if cancelled
-              River::JOB_STATE_CANCELLED
-            elsif final
-              River::JOB_STATE_DISCARDED
-            else
-              River::JOB_STATE_RETRYABLE
-            end
-            error = River::AttemptError.new(at: now, attempt: job.attempt, error: "Stuck job rescued by River", trace: "")
-            rescue_count = job.metadata["river:rescue_count"]
-            rescue_count = case rescue_count
-            when Integer then rescue_count
-            when Float then rescue_count.finite? ? rescue_count.to_i : 0
-            else 0
-            end
-            job_set_state_if_running(
-              id: job.id,
-              error: error,
-              finalized_at: final ? now : nil,
-              metadata: {"river:rescue_count" => rescue_count + 1},
-              now: now,
-              scheduled_at: final ? nil : runtime_rescue_retry(job, error, retry_policy, now, logger),
-              state: state
-            )
-            rescued += 1
-          end
-        end
-
-        rescued
+    # Finds a batch of running jobs that were claimed before the horizon. Returns
+    # the IDs that were found, and the jobs. A job that can't be read isn't among
+    # them, and is passed to the block with its error instead.
+    def job_get_stuck(horizon:, max:, after_id: 0)
+      rows = runtime_query_rows(<<~SQL)
+        SELECT #{runtime_job_columns}
+        FROM river_job
+        WHERE state = 'running'
+          AND id > #{Integer(after_id)}
+          AND attempted_at < #{runtime_time(horizon)}
+        ORDER BY id
+        LIMIT #{Integer(max)}
+      SQL
+      ids = rows.map { |row| runtime_value(row, :id).to_i }
+      jobs = rows.zip(ids).filter_map do |row, id|
+        runtime_decode_job(row)
+      rescue River::JobRowDecodeError => error
+        error.job
+      rescue => error
+        yield id, error
+        nil
       end
+      [ids, jobs]
+    end
+
+    # Stores what happens to stuck jobs, each given by its +:id+, +:state+,
+    # +:error+, and, if it will run again, +:scheduled_at+. Leaves those alone that
+    # aren't stuck anymore.
+    def job_rescue_many(rescues, horizon:, now: Time.now.utc)
+      return if rescues.empty?
+
+      runtime_postgres? ? runtime_rescue_postgres(rescues, horizon, now) : runtime_rescue_sqlite(rescues, horizon, now)
+      nil
     end
 
     def job_retry(id, now: nil)
@@ -381,35 +370,50 @@ module River::Driver
       SQL
     end
 
-    def leader_acquire(id, ttl: 30, now: nil)
+    # Connection for rebuilding indexes, which the caller has to close.
+    def indexes
+      if runtime_postgres?
+        connection, schema = runtime_notification_connection
+        return Indexes::Postgres.new(connection, schema)
+      end
+
+      Indexes::SQLite.new(query: method(:runtime_query_rows), quote: method(:runtime_quote))
+    end
+
+    # Returns when the client was elected, which identifies its term, or nil if
+    # another one is the leader.
+    def leader_acquire(id, ttl: 15, now: nil)
       transaction do
         runtime_execute("DELETE FROM river_leader WHERE expires_at < #{runtime_now(now)}")
-        sql = <<~SQL
+        row = runtime_query_rows(<<~SQL).first
           INSERT INTO river_leader (leader_id, elected_at, expires_at)
           VALUES (#{runtime_quote(id)}, #{runtime_now(now)}, #{runtime_now(now, plus: ttl)})
           ON CONFLICT (name) DO NOTHING
+          RETURNING #{runtime_postgres? ? "elected_at" : "CAST(elected_at AS text) AS elected_at"}
         SQL
-        if runtime_postgres?
-          next true if runtime_query_rows("#{sql} RETURNING leader_id").any?
-        else
-          # RETURNING saved a statement but did not improve SQLite timings.
-          runtime_execute(sql)
-        end
-        runtime_query_rows("SELECT leader_id FROM river_leader WHERE leader_id = #{runtime_quote(id)}").any?
+        runtime_parse_time(runtime_value(row, :elected_at)) if row
       end
     end
 
-    def leader_release(id)
+    def leader_release(id, elected_at:)
       transaction do
-        deleted = runtime_query_rows("DELETE FROM river_leader WHERE leader_id = #{runtime_quote(id)} RETURNING leader_id")
+        deleted = runtime_query_rows(<<~SQL)
+          DELETE FROM river_leader
+          WHERE #{runtime_elected_at_predicate(elected_at)}
+            AND leader_id = #{runtime_quote(id)}
+          RETURNING leader_id
+        SQL
         runtime_notify("river_leadership", action: "resigned", leader_id: id) unless deleted.empty?
       end
     end
 
-    def leader_renew(id, ttl: 30, now: nil)
+    def leader_renew(id, elected_at:, ttl: 15, now: nil)
       runtime_query_rows(<<~SQL).any?
-        UPDATE river_leader SET expires_at = #{runtime_now(now, plus: ttl)}
-        WHERE leader_id = #{runtime_quote(id)} AND expires_at >= #{runtime_now(now)}
+        UPDATE river_leader
+        SET expires_at = #{runtime_now(now, plus: ttl)}
+        WHERE #{runtime_elected_at_predicate(elected_at)}
+          AND expires_at >= #{runtime_now(now)}
+          AND leader_id = #{runtime_quote(id)}
         RETURNING leader_id
       SQL
     end
@@ -437,6 +441,23 @@ module River::Driver
 
       connection, schema = runtime_notification_connection
       NotificationListener::Postgres.new(connection, schema)
+    end
+
+    # Deletes queues that no client has used for the retention period in seconds.
+    # Skips those that are locked, since a client may be starting to use them.
+    def queue_delete_expired(retention:, max: 10_000, now: nil)
+      runtime_query_rows(<<~SQL).length
+        DELETE FROM river_queue
+        WHERE #{runtime_in_subquery("river_queue.name", <<~SUBQUERY)}
+          SELECT name
+          FROM river_queue
+          WHERE river_queue.updated_at < #{runtime_now(now, plus: -retention)}
+          ORDER BY name ASC
+          LIMIT #{Integer(max)}
+          #{"FOR UPDATE SKIP LOCKED" if runtime_postgres?}
+        SUBQUERY
+        RETURNING name
+      SQL
     end
 
     def queue_get(name)
@@ -494,6 +515,19 @@ module River::Driver
       end
     end
 
+    # Records that a queue is in use. Returns false if it doesn't exist or, on Postgres, if another
+    # transaction is changing it.
+    def queue_touch(name, now: nil)
+      runtime_query_rows(<<~SQL).any?
+        UPDATE river_queue SET updated_at = #{runtime_now(now)}
+        WHERE name IN (
+          SELECT name FROM river_queue WHERE name = #{runtime_quote(name)}
+          #{"FOR UPDATE SKIP LOCKED" if runtime_postgres?}
+        )
+        RETURNING name
+      SQL
+    end
+
     def queue_upsert(name, metadata: {}, now: nil)
       raise ArgumentError, "metadata must be a Hash" unless metadata.is_a?(Hash)
 
@@ -510,6 +544,29 @@ module River::Driver
     def request_resign
       runtime_notify("river_leadership", action: "request_resign", leader_id: "")
       nil
+    end
+
+    # Runs the block in a transaction whose statements can take up to +timeout+
+    # seconds each, and raises StatementTimeoutError if one takes longer. Given a
+    # Maintenance::Term, its end cancels them. On SQLite, the block just runs.
+    # Statements there block all of Ruby's threads, so none could cancel them, and
+    # the time limit of the `sqlite3` gem only works since its version 2.10.
+    def with_statement_limit(timeout, term = nil)
+      return yield unless runtime_postgres?
+
+      transaction do
+        connection = runtime_raw_connection
+        limited = -> do
+          runtime_execute("SET LOCAL statement_timeout = #{(timeout * 1_000).ceil}")
+          yield
+        end
+        term ? term.cancellable(-> { connection.cancel }, &limited) : limited.call
+      end
+    rescue => error
+      cancelled = runtime_sqlstate(error) == "57014"
+      raise if !cancelled || term&.active? == false
+
+      raise StatementTimeoutError, "statement took longer than #{timeout} seconds: #{error.message}"
     end
 
     private def notification_query(sql)
@@ -582,12 +639,6 @@ module River::Driver
       SQL
     end
 
-    private def runtime_read_job(id)
-      job_get_by_id(id)
-    rescue River::JobRowDecodeError => error
-      error.job
-    end
-
     private def runtime_decode_postgres_job(row)
       row = row.transform_keys(&:to_sym)
       decoder = JobRowDecoder.new
@@ -612,21 +663,38 @@ module River::Driver
       errors = decoder.json(:errors, row[:errors], type: Array, default: [])
       decoder.finish(River::JobRow.new(
         id: row[:id], args: decoder.json(:args, row[:args], default: {}, null: nil),
-        attempt: row[:attempt], attempted_at: runtime_parse_time(row[:attempted_at]),
+        attempt: row[:attempt], attempted_at: decoder.time(:attempted_at) { runtime_parse_time(row[:attempted_at]) },
         attempted_by: decoder.json(:attempted_by, row[:attempted_by], type: Array, strings: true),
-        created_at: runtime_parse_time(row[:created_at]),
+        created_at: decoder.time(:created_at, default: JobRowDecoder::ZERO_TIME) { runtime_parse_time(row[:created_at]) },
         errors: errors.map { |error| JobRowDecoder.attempt_error(error) },
-        finalized_at: runtime_parse_time(row[:finalized_at]), kind: row[:kind], max_attempts: row[:max_attempts],
+        finalized_at: decoder.time(:finalized_at) { runtime_parse_time(row[:finalized_at]) }, kind: row[:kind], max_attempts: row[:max_attempts],
         metadata: decoder.json(:metadata, row[:metadata], type: Hash, default: {}),
-        priority: row[:priority], queue: row[:queue], scheduled_at: runtime_parse_time(row[:scheduled_at]),
+        priority: row[:priority], queue: row[:queue], scheduled_at: decoder.time(:scheduled_at, default: JobRowDecoder::ZERO_TIME) { runtime_parse_time(row[:scheduled_at]) },
         state: row[:state], tags: decoder.json(:tags, row[:tags], type: Array, strings: true),
         unique_key: row[:unique_key]&.to_s,
         unique_states: row[:unique_states] ? River::UniqueBitmask.to_states(row[:unique_states]) : nil
       ))
     end
 
+    private def runtime_elected_at_predicate(elected_at)
+      return "elected_at = #{runtime_time(elected_at)}" if runtime_postgres?
+
+      "unixepoch(elected_at, 'subsec') = unixepoch(#{runtime_time(elected_at)}, 'subsec')"
+    end
+
+    private def runtime_encode_time(value)
+      time = normalize_time(value)
+      runtime_postgres? ? time.iso8601(6) : time.strftime("%Y-%m-%d %H:%M:%S.%3N")
+    end
+
     private def runtime_in_clause(column, values)
       "#{column} IN (#{values.map { |value| runtime_quote(value) }.join(",")})"
+    end
+
+    # On Postgres, an array keeps the planner from running the subquery more than
+    # once, which could select more rows than its limit.
+    private def runtime_in_subquery(column, subquery)
+      runtime_postgres? ? "#{column} = ANY(ARRAY(\n#{subquery}))" : "#{column} IN (\n#{subquery})"
     end
 
     private def runtime_notify(topic, payload)
@@ -851,15 +919,72 @@ module River::Driver
       )
     end
 
-    private def runtime_rescue_retry(job, error, retry_policy, now, logger)
-      retry_at = retry_policy.next_retry(job, error, now: now)
-      raise ArgumentError, "next_retry must return a Time" unless retry_at.is_a?(Time)
-      raise ArgumentError, "next_retry must not return a past Time" if retry_at < now
+    private def runtime_rescue_postgres(rescues, horizon, now)
+      errors = rescues.map { |job| runtime_quote(JSON.generate(job.fetch(:error).to_h)) }
+      finalized_at = rescues.map { |job| job[:scheduled_at] ? "NULL" : runtime_quote(runtime_encode_time(now)) }
+      scheduled_at = rescues.map { |job| job[:scheduled_at] ? runtime_quote(runtime_encode_time(job[:scheduled_at])) : "NULL" }
+      runtime_execute(<<~SQL)
+        UPDATE river_job
+        SET
+            errors = array_append(errors, updated_job.error),
+            finalized_at = updated_job.finalized_at,
+            scheduled_at = coalesce(updated_job.scheduled_at, river_job.scheduled_at),
+            metadata = river_job.metadata || jsonb_build_object(
+                'river:rescue_count',
+                coalesce(
+                    CASE
+                        WHEN jsonb_typeof(river_job.metadata -> 'river:rescue_count') = 'number'
+                            AND river_job.metadata ->> 'river:rescue_count' ~ '^[0-9]{1,9}$'
+                            THEN (river_job.metadata ->> 'river:rescue_count')::int
+                    END,
+                    0
+                ) + 1
+            ),
+            state = updated_job.state
+        FROM (
+            SELECT
+                unnest(ARRAY[#{rescues.map { |job| Integer(job.fetch(:id)) }.join(",")}]::bigint[]) AS id,
+                unnest(ARRAY[#{errors.join(",")}]::text[])::jsonb AS error,
+                unnest(ARRAY[#{finalized_at.join(",")}]::timestamptz[]) AS finalized_at,
+                unnest(ARRAY[#{scheduled_at.join(",")}]::timestamptz[]) AS scheduled_at,
+                unnest(ARRAY[#{rescues.map { |job| runtime_quote(job.fetch(:state)) }.join(",")}]::text[])::river_job_state AS state
+        ) AS updated_job
+        WHERE river_job.id = updated_job.id
+            AND river_job.state = 'running'
+            AND river_job.attempted_at < #{runtime_time(horizon)}
+      SQL
+    end
 
-      retry_at
-    rescue => retry_error
-      logger&.error("River rescue retry scheduling failed; using default backoff: #{retry_error.full_message}")
-      River::DefaultClientRetryPolicy.new.next_retry(job, error, now: now)
+    # Metadata that isn't JSON stays as it is.
+    private def runtime_rescue_sqlite(rescues, horizon, now)
+      transaction do
+        rescues.each do |job|
+          scheduled_at = job[:scheduled_at]
+          runtime_execute(<<~SQL)
+            UPDATE river_job
+            SET
+                errors = #{runtime_append_error(job.fetch(:error))},
+                finalized_at = #{scheduled_at ? "NULL" : runtime_time(now)},
+                scheduled_at = #{scheduled_at ? runtime_time(scheduled_at) : "scheduled_at"},
+                metadata = CASE WHEN NOT json_valid(metadata, 10)
+                                THEN metadata
+                                ELSE jsonb_set(
+                                    metadata,
+                                    '$."river:rescue_count"',
+                                    coalesce(
+                                        CASE json_type(metadata, '$."river:rescue_count"')
+                                            WHEN 'integer' THEN json_extract(metadata, '$."river:rescue_count"')
+                                        END,
+                                        0
+                                    ) + 1
+                                ) END,
+                state = #{runtime_quote(job.fetch(:state))}
+            WHERE id = #{Integer(job.fetch(:id))}
+                AND state = 'running'
+                AND attempted_at < #{runtime_time(horizon)}
+          SQL
+        end
+      end
     end
 
     private def runtime_returning_ids(sql)
@@ -1017,6 +1142,16 @@ module River::Driver
       rows.map { |row| runtime_value(row, :queue) }
     end
 
+    # Postgres's code for an error, which the adapter may have wrapped.
+    private def runtime_sqlstate(error)
+      while error
+        result = error.respond_to?(:result) && error.result
+        return result.error_field(67) if result.respond_to?(:error_field) # PG::Result::PG_DIAG_SQLSTATE
+
+        error = error.cause
+      end
+    end
+
     private def runtime_state(value)
       runtime_postgres? ? "#{runtime_quote(value)}::river_job_state" : runtime_quote(value)
     end
@@ -1032,13 +1167,7 @@ module River::Driver
     private def runtime_time(value)
       raise ArgumentError, "time cannot be nil" unless value
 
-      cast = runtime_postgres? ? "::timestamptz" : ""
-      encoded = if runtime_postgres?
-        normalize_time(value).iso8601(6)
-      else
-        normalize_time(value).strftime("%Y-%m-%d %H:%M:%S.%3N")
-      end
-      "#{runtime_quote(encoded)}#{cast}"
+      "#{runtime_quote(runtime_encode_time(value))}#{"::timestamptz" if runtime_postgres?}"
     end
 
     private def runtime_update_value(field, value)

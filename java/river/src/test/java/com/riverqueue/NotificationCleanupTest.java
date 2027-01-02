@@ -104,10 +104,11 @@ class NotificationCleanupTest {
     return client.transaction(
         connection -> {
           try (var statement =
-              Sql.prepare(
+              Sql.prepareNamed(
                   connection,
-                  Sql.query(client.database(), "clean_notifications"),
-                  client.database().timestamp(cutoff))) {
+                  Sql.query(client.database(), "NotificationDeleteBefore"),
+                  Sql.param("created_at_horizon", client.database().timestamp(cutoff)),
+                  Sql.param("max", 1000))) {
             return statement.executeUpdate();
           }
         });

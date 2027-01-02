@@ -290,8 +290,9 @@ An explicit retry that updates a job notifies its queue after commit. Use
 A retry policy receives the full job snapshot before the current failure is
 appended to `errors`; use `job.errors().size() + 1` to include that failure.
 It runs only when another attempt is possible. Return a nonnegative `Duration`;
-if the policy throws, returns null or a negative delay, or overflows the retry
-time, River reports the problem and uses its default backoff.
+if the policy throws, or returns null or a negative delay, River reports the
+problem and uses its default backoff. A delay that ends too late to be stored is
+shortened to end with the year 9999.
 
 ```java
 var retryingEmail = email.withDefaults(InsertOptions.builder().maxAttempts(10).build());
@@ -931,7 +932,10 @@ ignores interrupts; handlers must cooperate with cancellation.
 and other River clients through the database. The leader runs periodic insertion
 and [maintenance](https://riverqueue.com/docs/maintenance-services): scheduling
 due jobs, rescuing abandoned attempts, cleaning expired jobs and queues, and
-reindexing configured Postgres indexes. Leadership is enabled by default.
+reindexing configured indexes. Leadership is enabled by default.
+
+Rebuilding one index may take up to a minute by default. If you have indexes that need
+longer, raise the limit with `reindexTimeout`, or pass null to remove it.
 
 `rescueAfter` must not be shorter than `jobTimeout`, so another client does not
 rescue an attempt that is still allowed to run. Its default is one hour, plus an
