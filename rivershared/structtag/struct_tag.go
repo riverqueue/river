@@ -135,7 +135,9 @@ func sortedFieldsWithTagUncached(typ reflect.Type, tagValue string) ([]string, e
 // struct tag. Results are unsorted.
 //
 // typesSeen should be a map passed through to make sure that recursive types
-// don't cause a stack overflow.
+// don't cause a stack overflow. It holds only the types currently being
+// walked (the ancestors of typ), so a struct type that appears in more than
+// one field is still walked for each of them.
 func fieldPathsWithTag(typ reflect.Type, tagValue string, path []string, typesSeen map[reflect.Type]struct{}) ([]fieldPath, error) {
 	// Handle pointer to struct
 	if typ.Kind() == reflect.Pointer {
@@ -154,6 +156,7 @@ func fieldPathsWithTag(typ reflect.Type, tagValue string, path []string, typesSe
 		return nil, nil
 	}
 	typesSeen[typ] = struct{}{}
+	defer delete(typesSeen, typ)
 
 	var uniqueFields []fieldPath
 

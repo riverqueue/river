@@ -259,6 +259,28 @@ func TestSortedFieldsWithTag(t *testing.T) {
 			tagValue:       "unique",
 			expectedFields: []string{"middle.deep.value"},
 		},
+		{
+			name: "RepeatedStructType",
+			argsFunc: func() rivertype.JobArgs {
+				type Address struct {
+					City   string `json:"city"   river:"unique"`
+					Street string `json:"street"`
+				}
+
+				type RepeatedStructTypeArgs struct {
+					testutil.JobArgsReflectKind[RepeatedStructTypeArgs]
+
+					From    Address  `json:"from"`
+					Return  *Address `json:"return"`
+					To      Address  `json:"to"      river:"unique"`
+					Weekday string   `json:"weekday" river:"unique"`
+				}
+
+				return RepeatedStructTypeArgs{}
+			},
+			tagValue:       "unique",
+			expectedFields: []string{"from.city", "return.city", "to.city", "weekday"},
+		},
 	}
 
 	for _, tt := range testCases {
