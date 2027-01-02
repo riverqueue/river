@@ -5667,6 +5667,42 @@ func Test_Client_JobList(t *testing.T) {
 		require.Equal(t, []int64{job1.ID, job2.ID, job3.ID}, sliceutil.Map(listRes.Jobs, func(job *rivertype.JobRow) int64 { return job.ID }))
 	})
 
+	t.Run("PaginatesWithAfterBeforeOrderBy", func(t *testing.T) {
+		t.Parallel()
+
+		client, bundle := setup(t)
+
+		// Insert in reverse schedule order so that an ID-only cursor skips the next job.
+		now := time.Now().UTC()
+		later := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{Schema: bundle.schema, ScheduledAt: new(now.Add(time.Minute))})
+		earlier := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{Schema: bundle.schema, ScheduledAt: &now})
+
+		params := NewJobListParams().After(JobListCursorFromJob(earlier)).OrderBy(JobListOrderByScheduledAt, SortOrderAsc)
+		result, err := client.JobList(ctx, params)
+		require.NoError(t, err)
+		require.Len(t, result.Jobs, 1)
+		require.Equal(t, later.ID, result.Jobs[0].ID)
+	})
+
+	t.Run("PaginatesWithAfterBeforeStates", func(t *testing.T) {
+		t.Parallel()
+
+		client, bundle := setup(t)
+
+		now := time.Now().UTC()
+		earlier := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{Schema: bundle.schema, State: new(rivertype.JobStateCompleted), ScheduledAt: new(now.Add(-2 * time.Minute)), FinalizedAt: new(now.Add(-time.Minute))})
+		later := testfactory.Job(ctx, t, bundle.exec, &testfactory.JobOpts{Schema: bundle.schema, State: new(rivertype.JobStateCompleted), ScheduledAt: new(now.Add(-2 * time.Minute)), FinalizedAt: &now})
+
+		params := NewJobListParams().OrderBy(JobListOrderByTime, SortOrderAsc).After(JobListCursorFromJob(earlier)).States(rivertype.JobStateCompleted)
+		// After snapshots the row even though the final sort field is chosen later.
+		*earlier.FinalizedAt = now.Add(time.Minute)
+
+		result, err := client.JobList(ctx, params)
+		require.NoError(t, err)
+		require.Len(t, result.Jobs, 1)
+		require.Equal(t, later.ID, result.Jobs[0].ID)
+	})
+
 	t.Run("PaginatesWithAfter_JobListOrderByID", func(t *testing.T) {
 		t.Parallel()
 

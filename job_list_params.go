@@ -25,7 +25,7 @@ type JobListCursor struct {
 
 // JobListCursorFromJob creates a JobListCursor from a JobRow.
 func JobListCursorFromJob(job *rivertype.JobRow) *JobListCursor {
-	// Other fields are initialized when the cursor is used in After below.
+	// Resolve the cursor once the list has its final ordering and states.
 	return &JobListCursor{job: job}
 }
 
@@ -341,12 +341,17 @@ func (p *JobListParams) toDBParams() (*dblist.JobListParams, error) {
 		states = nil
 	}
 
-	if p.after != nil {
-		namedArgs := map[string]any{"after_id": p.after.id}
+	if after := p.after; after != nil {
+		// OrderBy and States may have changed the time field since the call to After.
+		if after.job != nil {
+			after = jobListCursorFromJobAndParams(after.job, p)
+		}
+
+		namedArgs := map[string]any{"after_id": after.id}
 		switch {
 		// Order by ID only. A zero cursor time for a field that can't be null
 		// also comes from ID ordering.
-		case timeField == "" || (p.after.time.IsZero() && !timeFieldNullable):
+		case timeField == "" || (after.time.IsZero() && !timeFieldNullable):
 			if sortOrder == dblist.SortOrderAsc {
 				where = append(where, dblist.WherePredicate{NamedArgs: namedArgs, SQL: "(id > @after_id)"})
 			} else {
@@ -355,7 +360,7 @@ func (p *JobListParams) toDBParams() (*dblist.JobListParams, error) {
 
 		// The cursor job's time is null, so nulls sort last ascending and
 		// first descending.
-		case p.after.time.IsZero():
+		case after.time.IsZero():
 			if sortOrder == dblist.SortOrderAsc {
 				where = append(where, dblist.WherePredicate{NamedArgs: namedArgs, SQL: fmt.Sprintf(`("%s" IS NULL AND "id" > @after_id)`, timeField)})
 			} else {
@@ -363,7 +368,7 @@ func (p *JobListParams) toDBParams() (*dblist.JobListParams, error) {
 			}
 
 		default:
-			namedArgs["cursor_time"] = p.after.time
+			namedArgs["cursor_time"] = after.time
 			if sortOrder == dblist.SortOrderAsc {
 				var orNull string
 				if timeFieldNullable {
@@ -395,10 +400,21 @@ func (p *JobListParams) toDBParams() (*dblist.JobListParams, error) {
 // after the given cursor.
 func (p *JobListParams) After(cursor *JobListCursor) *JobListParams {
 	paramsCopy := p.copy()
-	if cursor.job == nil {
-		paramsCopy.after = cursor
-	} else {
-		paramsCopy.after = jobListCursorFromJobAndParams(cursor.job, paramsCopy)
+	paramsCopy.after = cursor
+	if job := cursor.job; job != nil {
+		// Snapshot the possible sort keys without retaining the job's payload.
+		keys := &rivertype.JobRow{
+			CreatedAt:   job.CreatedAt,
+			ID:          job.ID,
+			ScheduledAt: job.ScheduledAt,
+		}
+		if job.AttemptedAt != nil {
+			keys.AttemptedAt = new(*job.AttemptedAt)
+		}
+		if job.FinalizedAt != nil {
+			keys.FinalizedAt = new(*job.FinalizedAt)
+		}
+		paramsCopy.after = JobListCursorFromJob(keys)
 	}
 	return paramsCopy
 }
