@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Inserting many jobs at once is now faster on Postgres, including with the Prisma and Knex drivers. In our benchmark, inserting 10,000 jobs takes half a second instead of six. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - River now rebuilds its indexes daily on SQLite too, like River for Go. The `reindexerIndexNames` and `reindexerSchedule` settings apply, but `reindexerTimeout` doesn't, because SQLite can't stop a rebuild. River logs a warning for configured indexes that don't exist, which on SQLite includes those of the default indexes that are only on Postgres. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - When a worker's or the client's `retryPolicy` throws, or returns something that isn't a `Temporal.Instant` or is in the past, River now logs an error and uses the default schedule. **This changes documented behavior:** when a worker's own policy throws or returns something that isn't a time, the client's policy no longer decides. Previously, it did, and nothing was logged. It still decides when a worker's policy returns nothing. A time after the year 9999, which made SQLite run the job at once, is now lowered to the end of that year. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - ⚠️ **Breaking:** Job arguments can now be any JSON value, not just an object, so TypeScript code that reads fields from unchecked arguments no longer compiles. [PR #1664](https://github.com/riverqueue/river/pull/1664).

@@ -18,10 +18,12 @@ Changes to River for Go are recorded in the [repository changelog](../CHANGELOG.
 
 ### Changed
 
+- `Client::insert_many` and `Client::insert_batch` now insert all of their jobs with one statement, like River for Go, so large batches are faster, especially if the database isn't nearby. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Renamed `PostgresReindexConfig` to `ReindexConfig` and `PostgresReindexSchedule` to `ReindexSchedule`, as they're now used for SQLite too. The former names still work, but are deprecated. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 
 ### Fixed
 
+- Invalid tags that middleware or an `insert_begin` hook adds to a job are now rejected, like any others. [PR #1657](https://github.com/riverqueue/river/pull/1657).
 - Fixed finished jobs staying `running`, and later being worked again, because the database rejected another job's result. Results are saved in batches, and one that couldn't be saved, such as output with a null character on Postgres, held up the others. Now only that result is dropped, and an error is logged. Its job stays `running` until it's rescued. Likewise, if a locked row makes Postgres reach `statement_timeout` or `lock_timeout`, only that job's result has to wait. [PR #1656](https://github.com/riverqueue/river/pull/1656).
 - Fixed stuck jobs not being rescued while any one of them had a retry delay or timestamp too large to represent, or a `river:rescue_count` in its metadata that isn't a small integer. [PR #1655](https://github.com/riverqueue/river/pull/1655).
 - Fixed a panic in a retry policy or a worker's `next_retry` leaving the failed job `running` until it was rescued, and then stopping the rescuer as well. River now logs the panic and uses its default retry policy. A retry delay that ends after the year 9999 now puts the job off until the end of that year, rather than for 292 years. [PR #1655](https://github.com/riverqueue/river/pull/1655).

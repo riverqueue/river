@@ -31,7 +31,8 @@ use crate::client::{ClientInner, after_jobs_set_state};
 use crate::database::{Database, DatabasePool};
 use crate::pilot::job_delete_error;
 use crate::{
-    Error, JobDeleteManyParams, JobListParams, JobRow, JobUpdateParams, Queue, QueueListParams,
+    Error, InsertContext, InsertedJob, JobDeleteManyParams, JobListParams, JobRow, JobUpdateParams,
+    Queue, QueueListParams,
 };
 
 /// Queue name that addresses every persisted queue in pause and resume. It is
@@ -111,6 +112,13 @@ pub(crate) trait Backend {
     async fn job_delete_many(&mut self, filter: &JobListParams) -> Result<Vec<JobRow>, Error>;
 
     async fn job_get(&mut self, id: i64) -> Result<Option<JobRow>, Error>;
+
+    /// Inserts jobs with one statement, returning each or the existing unique
+    /// job it matched, in order.
+    async fn job_insert_many(
+        &mut self,
+        jobs: Vec<InsertContext>,
+    ) -> Result<Vec<InsertedJob>, Error>;
 
     /// Lists jobs matching validated parameters.
     async fn job_list(&mut self, params: &JobListParams) -> Result<Vec<JobRow>, Error>;
@@ -215,6 +223,13 @@ impl Backend for AnyBackend<'_> {
 
     async fn job_get(&mut self, id: i64) -> Result<Option<JobRow>, Error> {
         dispatch!(self, backend => backend.job_get(id).await)
+    }
+
+    async fn job_insert_many(
+        &mut self,
+        jobs: Vec<InsertContext>,
+    ) -> Result<Vec<InsertedJob>, Error> {
+        dispatch!(self, backend => backend.job_insert_many(jobs).await)
     }
 
     async fn job_list(&mut self, params: &JobListParams) -> Result<Vec<JobRow>, Error> {
@@ -393,6 +408,24 @@ impl<'c> Storage<'c> {
             .job_get(id)
             .await?
             .ok_or(Error::NotFound(crate::Record::Job(id)))
+    }
+
+    /// Inserts jobs, returning each or the existing unique job it matched, in
+    /// order.
+    pub(crate) async fn job_insert_many(
+        &mut self,
+        jobs: Vec<InsertContext>,
+    ) -> Result<Vec<InsertedJob>, Error> {
+        let count = jobs.len();
+        let rows = self.backend.job_insert_many(jobs).await?;
+        // Rows are matched to jobs by their position.
+        if rows.len() != count {
+            return Err(Error::invalid_job(format!(
+                "inserting {count} jobs returned {} rows",
+                rows.len()
+            )));
+        }
+        Ok(rows)
     }
 
     pub(crate) async fn job_list(&mut self, params: &JobListParams) -> Result<Vec<JobRow>, Error> {

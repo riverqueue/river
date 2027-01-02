@@ -451,20 +451,9 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 		UniqueKey:    make([][]byte, len(params.Jobs)),
 		UniqueStates: make([]int32, len(params.Jobs)),
 	}
-	now := time.Now().UTC()
 
 	for i := range len(params.Jobs) {
 		params := params.Jobs[i]
-
-		createdAt := now
-		if params.CreatedAt != nil {
-			createdAt = *params.CreatedAt
-		}
-
-		scheduledAt := now
-		if params.ScheduledAt != nil {
-			scheduledAt = *params.ScheduledAt
-		}
 
 		tags := params.Tags
 		if tags == nil {
@@ -473,7 +462,7 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 
 		insertJobsParams.ID[i] = ptrutil.ValOrDefault(params.ID, 0)
 		insertJobsParams.Args[i] = cmp.Or(string(params.EncodedArgs), "{}")
-		insertJobsParams.CreatedAt[i] = createdAt
+		insertJobsParams.CreatedAt[i] = ptrutil.ValOrDefault(params.CreatedAt, time.Time{}) // zero for the database's `now()`
 		insertJobsParams.Kind[i] = params.Kind
 		insertJobsParams.MaxAttempts[i] = int16(min(params.MaxAttempts, math.MaxInt16)) //nolint:gosec
 		metadata := []byte(cmp.Or(string(params.Metadata), "{}"))
@@ -488,7 +477,7 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
 		insertJobsParams.Metadata[i] = string(metadata)
 		insertJobsParams.Priority[i] = int16(min(params.Priority, math.MaxInt16)) //nolint:gosec
 		insertJobsParams.Queue[i] = params.Queue
-		insertJobsParams.ScheduledAt[i] = scheduledAt
+		insertJobsParams.ScheduledAt[i] = ptrutil.ValOrDefault(params.ScheduledAt, time.Time{}) // zero for the database's `now()`
 		insertJobsParams.State[i] = string(params.State)
 		insertJobsParams.Tags[i] = strings.Join(tags, ",")
 		insertJobsParams.UniqueKey[i] = params.UniqueKey
@@ -533,20 +522,9 @@ func (e *Executor) JobInsertFastManyNoReturning(ctx context.Context, params *riv
 		UniqueKey:    make([][]byte, len(params.Jobs)),
 		UniqueStates: make([]int32, len(params.Jobs)),
 	}
-	now := time.Now().UTC()
 
 	for i := range len(params.Jobs) {
 		params := params.Jobs[i]
-
-		createdAt := now
-		if params.CreatedAt != nil {
-			createdAt = *params.CreatedAt
-		}
-
-		scheduledAt := now
-		if params.ScheduledAt != nil {
-			scheduledAt = *params.ScheduledAt
-		}
 
 		tags := params.Tags
 		if tags == nil {
@@ -554,13 +532,13 @@ func (e *Executor) JobInsertFastManyNoReturning(ctx context.Context, params *riv
 		}
 
 		insertJobsParams.Args[i] = cmp.Or(string(params.EncodedArgs), "{}")
-		insertJobsParams.CreatedAt[i] = createdAt
+		insertJobsParams.CreatedAt[i] = ptrutil.ValOrDefault(params.CreatedAt, time.Time{}) // zero for the database's `now()`
 		insertJobsParams.Kind[i] = params.Kind
 		insertJobsParams.MaxAttempts[i] = int16(min(params.MaxAttempts, math.MaxInt16)) //nolint:gosec
 		insertJobsParams.Metadata[i] = cmp.Or(string(params.Metadata), "{}")
 		insertJobsParams.Priority[i] = int16(min(params.Priority, math.MaxInt16)) //nolint:gosec
 		insertJobsParams.Queue[i] = params.Queue
-		insertJobsParams.ScheduledAt[i] = scheduledAt
+		insertJobsParams.ScheduledAt[i] = ptrutil.ValOrDefault(params.ScheduledAt, time.Time{}) // zero for the database's `now()`
 		insertJobsParams.State[i] = dbsqlc.RiverJobState(params.State)
 		insertJobsParams.Tags[i] = strings.Join(tags, ",")
 		insertJobsParams.UniqueKey[i] = params.UniqueKey

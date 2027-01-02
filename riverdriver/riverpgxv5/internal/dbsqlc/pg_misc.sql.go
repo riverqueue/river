@@ -7,6 +7,7 @@ package dbsqlc
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -18,6 +19,17 @@ SELECT pg_advisory_xact_lock($1)
 func (q *Queries) PGAdvisoryXactLock(ctx context.Context, db DBTX, key int64) error {
 	_, err := db.Exec(ctx, pGAdvisoryXactLock, key)
 	return err
+}
+
+const pGGetNow = `-- name: PGGetNow :one
+SELECT now()::timestamptz
+`
+
+func (q *Queries) PGGetNow(ctx context.Context, db DBTX) (time.Time, error) {
+	row := db.QueryRow(ctx, pGGetNow)
+	var column_1 time.Time
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const pGGetProductAndVersion = `-- name: PGGetProductAndVersion :one

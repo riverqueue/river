@@ -7,7 +7,7 @@ use sqlx::SqliteConnection;
 use super::{AttemptIdentity, Backend};
 use crate::__private::DatabaseConnection;
 use crate::database::sqlite;
-use crate::{Error, JobListParams, JobRow, JobState, Queue};
+use crate::{Error, InsertContext, InsertedJob, JobListParams, JobRow, JobState, Queue};
 
 /// SQLite storage bound to one connection.
 pub(super) struct SqliteBackend<'c> {
@@ -198,6 +198,15 @@ impl Backend for SqliteBackend<'_> {
 
     async fn job_get(&mut self, id: i64) -> Result<Option<JobRow>, Error> {
         sqlite::get(self.connection, id)
+            .await
+            .map_err(database_error)
+    }
+
+    async fn job_insert_many(
+        &mut self,
+        jobs: Vec<InsertContext>,
+    ) -> Result<Vec<InsertedJob>, Error> {
+        sqlite::insert_many(self.connection, jobs)
             .await
             .map_err(database_error)
     }

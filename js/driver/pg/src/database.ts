@@ -49,8 +49,6 @@ export type PgQueryable = Pick<PgClient, "query">;
 export class PgDatabase {
   /** The caller-owned pool, or null for a single client. */
   readonly pool: Pool | null;
-  /** The sequence backing `river_job.id`, schema-qualified when configured. */
-  readonly qualifiedJobSequence: string;
   /** The configured schema, or null to use the connection's `search_path`. */
   readonly schemaName: string | null;
   /** A quoted `schema.` prefix, or the empty string without a schema. */
@@ -75,7 +73,6 @@ export class PgDatabase {
     this.pool = isPool(client) ? client : null;
     this.schemaName = schema;
     this.schemaPrefix = schema === null ? "" : `${quoteIdentifier(schema)}.`;
-    this.qualifiedJobSequence = `${this.schemaPrefix}${quoteIdentifier("river_job_id_seq")}`;
   }
 
   /**

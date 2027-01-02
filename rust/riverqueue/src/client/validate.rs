@@ -27,7 +27,13 @@ pub(super) fn validate_insert_parts(
         ));
     }
     validate_queue(&opts.queue)?;
-    for tag in &opts.tags {
+    validate_tags(&opts.tags)?;
+    opts.unique.validate().map_err(Error::invalid_job)
+}
+
+/// Rejects tags that River for Go would, which includes any with a comma.
+pub(super) fn validate_tags(tags: &[String]) -> Result<(), Error> {
+    for tag in tags {
         if tag.len() > 255 || tag.len() < 3 {
             return Err(Error::invalid_job(
                 "tags must contain between 3 and 255 bytes".to_owned(),
@@ -43,7 +49,7 @@ pub(super) fn validate_insert_parts(
             return Err(Error::invalid_job(format!("invalid tag {tag:?}")));
         }
     }
-    opts.unique.validate().map_err(Error::invalid_job)
+    Ok(())
 }
 
 pub(super) fn valid_kind_character(character: char) -> bool {

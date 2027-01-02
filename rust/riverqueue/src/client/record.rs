@@ -131,7 +131,7 @@ pub(crate) struct JobRecord {
     state: String,
     tags: Result<Vec<String>, sqlx::Error>,
     unique_key: Option<Vec<u8>>,
-    pub(super) unique_skipped_as_duplicate: bool,
+    pub(crate) unique_skipped_as_duplicate: bool,
     unique_states: Option<String>,
 }
 
