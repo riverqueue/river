@@ -77,6 +77,7 @@ public final class RunHandle implements AutoCloseable {
   private final Map<String, QueueProducer> producers = new ConcurrentHashMap<>();
   private final PeriodicJobBundle periodic;
   private final AtomicBoolean periodicChanged = new AtomicBoolean();
+  private List<PilotService> pilotServices = List.of();
   private final java.util.Set<String> pausedQueues = ConcurrentHashMap.newKeySet();
   private final Semaphore leadershipWake = new Semaphore(0);
   private final Client river;
@@ -159,6 +160,11 @@ public final class RunHandle implements AutoCloseable {
   }
 
   void launch() {
+    if (config.leadership)
+      pilotServices =
+          river.pilot().maintenanceServices(river).stream()
+              .map(service -> new PilotService(service, new AtomicBoolean()))
+              .toList();
     // Validate all registrations before any queue can claim work.
     config.queues.forEach(
         (name, workers) -> {
@@ -1188,6 +1194,9 @@ public final class RunHandle implements AutoCloseable {
       }
       if (!running.get()) return;
       if (!elected.equals(initializedTerm)) {
+        // The pilot's services can share state with each other and with its other maintenance, so
+        // all of the last term's must return before anything starts in this one.
+        if (pilotServices.stream().anyMatch(service -> service.busy().get())) return;
         river.pilot().leadershipStarted();
         for (var hook : river.hooks())
           if (hook instanceof HookPeriodicJobsStart periodicHook) periodicHook.start();
@@ -1229,6 +1238,53 @@ public final class RunHandle implements AutoCloseable {
           // The periodic jobs may have changed after this run read them.
           if (periodicChanged.get()) leadershipWake.release();
         });
+    for (var service : pilotServices)
+      background(service.busy(), () -> runPilotService(service.service(), new PilotTerm(term)));
+  }
+
+  private record PilotService(Pilot.MaintenanceService service, AtomicBoolean busy) {}
+
+  private void runPilotService(Pilot.MaintenanceService service, Pilot.Term term) {
+    if (!term.active()) return;
+    Throwable failure = null;
+    try {
+      service.run(term);
+    } catch (Throwable error) {
+      failure = error;
+    }
+    // Ending a term interrupts a service's work, so a failure after that is expected.
+    if (term.active())
+      report(
+          new IllegalStateException(
+              "Maintenance service " + service.name() + " stopped before its term ended", failure));
+  }
+
+  private final class PilotTerm implements Pilot.Term {
+    private static final long CHECK_INTERVAL = TimeUnit.MILLISECONDS.toNanos(50);
+    private final Instant electedAt;
+    // A renewal that commits late can briefly make an expired term look active again.
+    private volatile boolean ended;
+
+    PilotTerm(Instant electedAt) {
+      this.electedAt = electedAt;
+    }
+
+    @Override
+    public boolean active() {
+      if (!ownsTerm(electedAt)) ended = true;
+      return !ended;
+    }
+
+    @Override
+    public boolean sleep(Duration duration) throws InterruptedException {
+      long until = System.nanoTime() + duration.toNanos();
+      while (active()) {
+        long remaining = until - System.nanoTime();
+        if (remaining <= 0) return true;
+        TimeUnit.NANOSECONDS.sleep(Math.min(remaining, CHECK_INTERVAL));
+      }
+      return false;
+    }
   }
 
   private interface Service {
