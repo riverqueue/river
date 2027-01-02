@@ -141,6 +141,41 @@ func TestPeriodicJobBundle(t *testing.T) {
 		_, err := periodicJobBundle.AddManySafely([]*PeriodicJob{periodicJob})
 		require.EqualError(t, err, "periodic job with ID already registered: periodic_job_id")
 	})
+
+	t.Run("AddManyErrorLeavesBundleUnchanged", func(t *testing.T) {
+		t.Parallel()
+
+		periodicJobBundle, _ := setup(t)
+
+		existingJob := NewPeriodicJob(
+			PeriodicInterval(15*time.Minute),
+			func() (JobArgs, *InsertOpts) { return nil, nil },
+			&PeriodicJobOpts{ID: "existing_id"},
+		)
+		newJob := NewPeriodicJob(
+			PeriodicInterval(15*time.Minute),
+			func() (JobArgs, *InsertOpts) { return nil, nil },
+			&PeriodicJobOpts{ID: "new_id"},
+		)
+
+		periodicJobBundle.Add(existingJob)
+
+		require.PanicsWithError(t, "periodic job with ID already registered: existing_id", func() {
+			periodicJobBundle.AddMany([]*PeriodicJob{newJob, existingJob})
+		})
+		require.False(t, periodicJobBundle.RemoveByID("new_id"))
+
+		_, err := periodicJobBundle.AddManySafely([]*PeriodicJob{newJob, existingJob})
+		require.EqualError(t, err, "periodic job with ID already registered: existing_id")
+		require.False(t, periodicJobBundle.RemoveByID("new_id"))
+
+		_, err = periodicJobBundle.AddManySafely([]*PeriodicJob{newJob, newJob})
+		require.EqualError(t, err, "periodic job with ID already registered: new_id")
+		require.False(t, periodicJobBundle.RemoveByID("new_id"))
+
+		_, err = periodicJobBundle.AddSafely(newJob)
+		require.NoError(t, err)
+	})
 }
 
 func mustUnmarshalJSON[T any](t *testing.T, data []byte) *T {

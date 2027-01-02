@@ -26,6 +26,7 @@ import (
 	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivershared/startstop"
 	"github.com/riverqueue/river/rivershared/startstoptest"
+	"github.com/riverqueue/river/rivershared/testsignal"
 	"github.com/riverqueue/river/rivershared/util/randutil"
 	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivertype"
@@ -1423,6 +1424,159 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 		})
 
 		require.EqualError(t, svc.Start(ctx), "hook start error")
+	})
+}
+
+func TestPeriodicJobEnqueuerAddManySafely(t *testing.T) {
+	t.Parallel()
+
+	type testBundle struct {
+		svc *PeriodicJobEnqueuer
+	}
+
+	newValidJob := func(id string) *PeriodicJob {
+		return &PeriodicJob{
+			ConstructorFunc: func() (*rivertype.JobInsertParams, error) { return nil, ErrNoJobToInsert },
+			ID:              id,
+			ScheduleFunc:    func(now time.Time) time.Time { return now.Add(time.Hour) },
+		}
+	}
+
+	setup := func(t *testing.T) *testBundle {
+		t.Helper()
+
+		svc, err := NewPeriodicJobEnqueuer(riversharedtest.BaseServiceArchetype(t), &PeriodicJobEnqueuerConfig{}, nil)
+		require.NoError(t, err)
+
+		return &testBundle{svc: svc}
+	}
+
+	t.Run("DuplicateExistingIDLeavesRegistryUnchanged", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t)
+
+		existingHandle, err := bundle.svc.AddSafely(newValidJob("existing"))
+		require.NoError(t, err)
+		<-bundle.svc.recalculateNextRun
+
+		handles, err := bundle.svc.AddManySafely([]*PeriodicJob{
+			newValidJob(""),
+			newValidJob("new"),
+			newValidJob("existing"),
+		})
+		require.EqualError(t, err, "periodic job with ID already registered: existing")
+		require.Nil(t, handles)
+
+		require.Len(t, bundle.svc.periodicJobs, 1)
+		require.Contains(t, bundle.svc.periodicJobs, existingHandle)
+		require.Equal(t, map[string]rivertype.PeriodicJobHandle{"existing": existingHandle}, bundle.svc.periodicJobIDs)
+		require.Equal(t, existingHandle+1, bundle.svc.nextHandle)
+		require.Empty(t, bundle.svc.recalculateNextRun)
+
+		newHandle, err := bundle.svc.AddSafely(newValidJob("new"))
+		require.NoError(t, err)
+		require.Equal(t, existingHandle+1, newHandle)
+	})
+
+	t.Run("DuplicateIDWithinBatchLeavesRegistryUnchanged", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t)
+
+		handles, err := bundle.svc.AddManySafely([]*PeriodicJob{
+			newValidJob("dup"),
+			newValidJob("dup"),
+		})
+		require.EqualError(t, err, "periodic job with ID already registered: dup")
+		require.Nil(t, handles)
+
+		require.Empty(t, bundle.svc.periodicJobs)
+		require.Empty(t, bundle.svc.periodicJobIDs)
+		require.Zero(t, bundle.svc.nextHandle)
+		require.Empty(t, bundle.svc.recalculateNextRun)
+
+		handle, err := bundle.svc.AddSafely(newValidJob("dup"))
+		require.NoError(t, err)
+		require.Zero(t, handle)
+	})
+
+	t.Run("InvalidJobLeavesRegistryUnchanged", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t)
+
+		validNamed := newValidJob("named")
+		validNamed.keepAlive = true
+		invalidJob := &PeriodicJob{
+			ConstructorFunc: func() (*rivertype.JobInsertParams, error) { return nil, ErrNoJobToInsert },
+		}
+
+		handles, err := bundle.svc.AddManySafely([]*PeriodicJob{
+			newValidJob(""),
+			validNamed,
+			invalidJob,
+		})
+		require.EqualError(t, err, "PeriodicJob.ScheduleFunc must be set")
+		require.Nil(t, handles)
+
+		require.Empty(t, bundle.svc.periodicJobs)
+		require.Empty(t, bundle.svc.periodicJobIDs)
+		require.Zero(t, bundle.svc.nextHandle)
+		require.True(t, validNamed.keepAlive)
+		require.Empty(t, bundle.svc.recalculateNextRun)
+	})
+
+	t.Run("RunningEnqueuerDoesNotScheduleRejectedBatch", func(t *testing.T) {
+		t.Parallel()
+
+		var insertedKind testsignal.TestSignal[string]
+		insertedKind.Init(t)
+
+		svc, err := NewPeriodicJobEnqueuer(riversharedtest.BaseServiceArchetype(t), &PeriodicJobEnqueuerConfig{
+			Insert: func(_ context.Context, _ riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error) {
+				for _, params := range insertParams {
+					insertedKind.Signal(params.Kind)
+				}
+				return nil, nil
+			},
+			Pilot: NewPilotPeriodicJobMock(),
+		}, &periodicKeepAliveExecutor{})
+		require.NoError(t, err)
+		svc.StaggerStartupDisable(true)
+		svc.TestSignals.Init(t)
+
+		require.NoError(t, svc.Start(t.Context()))
+		t.Cleanup(svc.Stop)
+		svc.TestSignals.EnteredLoop.WaitOrTimeout()
+
+		rejectedJob := &PeriodicJob{
+			ConstructorFunc: func() (*rivertype.JobInsertParams, error) {
+				return &rivertype.JobInsertParams{Kind: "rejected_job"}, nil
+			},
+			RunOnStart:   true,
+			ScheduleFunc: func(now time.Time) time.Time { return now.Add(time.Hour) },
+		}
+		invalidJob := &PeriodicJob{
+			ConstructorFunc: func() (*rivertype.JobInsertParams, error) { return nil, ErrNoJobToInsert },
+		}
+
+		_, err = svc.AddManySafely([]*PeriodicJob{rejectedJob, invalidJob})
+		require.EqualError(t, err, "PeriodicJob.ScheduleFunc must be set")
+
+		validJob := &PeriodicJob{
+			ConstructorFunc: func() (*rivertype.JobInsertParams, error) {
+				return &rivertype.JobInsertParams{Kind: "valid_job"}, nil
+			},
+			RunOnStart:   true,
+			ScheduleFunc: func(now time.Time) time.Time { return now.Add(time.Hour) },
+		}
+		_, err = svc.AddSafely(validJob)
+		require.NoError(t, err)
+
+		svc.TestSignals.InsertedJobs.WaitOrTimeout()
+		require.Equal(t, "valid_job", insertedKind.WaitOrTimeout())
+		insertedKind.RequireEmpty()
 	})
 }
 
