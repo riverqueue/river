@@ -3892,14 +3892,17 @@ describe("PgDriver integration", () => {
       await vi.waitFor(async () => expect(await active()).toBe(true), 4_000);
 
       // PgBouncer gave the connection to this client after River's transaction.
-      database.cancelBackend(processID, {
+      void database.cancelBackend(processID, {
         backendStart,
         transactionStart: earlier,
       });
       await cancelPool.query("SELECT pg_sleep(0.05)");
       expect(await active()).toBe(true);
 
-      database.cancelBackend(processID, { backendStart, transactionStart });
+      void database.cancelBackend(processID, {
+        backendStart,
+        transactionStart,
+      });
       expect(await query).toMatchObject({ code: "57014" });
     } finally {
       client.release(true);

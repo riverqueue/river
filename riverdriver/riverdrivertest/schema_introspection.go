@@ -11,6 +11,7 @@ import (
 
 	"github.com/riverqueue/river/riverdbtest"
 	"github.com/riverqueue/river/riverdriver"
+	"github.com/riverqueue/river/rivershared/riversharedtest"
 )
 
 func exerciseSchemaIntrospection[TTx any](ctx context.Context, t *testing.T,
@@ -230,6 +231,40 @@ func exerciseSchemaIntrospection[TTx any](ctx context.Context, t *testing.T,
 		} else {
 			require.Equal(t, artifactNames, reindexArtifactNames)
 		}
+	})
+
+	t.Run("IndexReindexEndsBeforeReturningWhenCancelled", func(t *testing.T) {
+		t.Parallel()
+
+		driver, schema := driverWithSchema(ctx, t, &riverdbtest.TestSchemaOpts{DisableReuse: true})
+		if driver.DatabaseName() == riverdriver.DatabaseNameSQLite {
+			t.Skip("SQLite rebuilds an index in place, and leaves nothing behind")
+		}
+		exec := driver.GetExecutor()
+
+		// The rebuild creates its new index, and then waits for this transaction.
+		tx, err := exec.Begin(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback(ctx)
+		require.NoError(t, tx.Exec(ctx, fmt.Sprintf("LOCK TABLE %s.river_job IN ROW EXCLUSIVE MODE", schema)))
+
+		reindexCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		reindexErr := make(chan error, 1)
+		go func() {
+			reindexErr <- exec.IndexReindex(reindexCtx, &riverdriver.IndexReindexParams{Index: "river_job_kind", Schema: schema})
+		}()
+		require.Eventually(t, func() bool {
+			artifactNames, err := exec.IndexReindexArtifacts(ctx, &riverdriver.IndexReindexArtifactsParams{Index: "river_job_kind", Schema: schema})
+			return err == nil && len(artifactNames) > 0
+		}, riversharedtest.WaitTimeout(), 10*time.Millisecond)
+
+		cancel()
+		require.Error(t, riversharedtest.WaitOrTimeout(t, reindexErr))
+
+		var running bool
+		require.NoError(t, exec.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE state = 'active' AND query LIKE $1)", "REINDEX%"+schema+"%").Scan(&running))
+		require.False(t, running)
 	})
 
 	t.Run("IndexesExist", func(t *testing.T) {

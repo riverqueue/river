@@ -16,7 +16,7 @@ export type PgListeningClient = PoolClient & {
     event: "notification",
     listener: (message: NodePgNotification) => void
   ): PgListeningClient;
-  once(event: "end", listener: () => void): PgListeningClient;
+  once(event: "drain" | "end", listener: () => void): PgListeningClient;
 };
 
 /**

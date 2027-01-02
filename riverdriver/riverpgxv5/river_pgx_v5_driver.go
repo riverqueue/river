@@ -190,7 +190,30 @@ func (e *Executor) IndexReindex(ctx context.Context, params *riverdriver.IndexRe
 		maybeSchema = dbutil.SafeIdentifier(params.Schema) + "."
 	}
 
-	_, err := e.dbtx.Exec(ctx, "REINDEX INDEX CONCURRENTLY "+maybeSchema+dbutil.SafeIdentifier(params.Index))
+	sql := "REINDEX INDEX CONCURRENTLY " + maybeSchema + dbutil.SafeIdentifier(params.Index)
+
+	pool, ok := e.dbtx.dbtx.(*pgxpool.Pool)
+	if !ok {
+		_, err := e.dbtx.Exec(ctx, sql)
+		return interpretError(err)
+	}
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return interpretError(err)
+	}
+	defer conn.Release()
+
+	_, err = conn.Exec(ctx, sql)
+
+	// When ctx is done, pgx returns right away and cancels the statement in the
+	// background. Wait until it's done with the connection, which normally is
+	// when the server closes it after ending the statement, and takes at most 15
+	// seconds. PgBouncer can close it a little sooner.
+	if conn.Conn().IsClosed() {
+		<-conn.Conn().PgConn().CleanupDone()
+	}
+
 	return interpretError(err)
 }
 

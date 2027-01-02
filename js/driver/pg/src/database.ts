@@ -38,8 +38,8 @@ import type { PgOperationOptions } from "./types.js";
 /** Postgres's maximum identifier length (`NAMEDATALEN - 1`). */
 export const POSTGRES_IDENTIFIER_MAX_BYTES = 63;
 
-/** How long an abort waits for a pooled connection to cancel its statement. */
-const CANCEL_CONNECT_TIMEOUT_MS = 2_000;
+/** How long cancelling a statement may take, with connecting to do so. */
+const CANCEL_TIMEOUT_MS = 2_000;
 
 /** Anything River can send a query through: a pool, client, or pool client. */
 export type PgQueryable = Pick<PgClient, "query">;
@@ -126,13 +126,16 @@ export class PgDatabase {
    *
    * `processID` should come from `pg_backend_pid()` where it can be read first:
    * node-postgres's own is made up behind such a proxy.
+   *
+   * Resolves once Postgres has the request or the attempt failed, which takes
+   * at most two seconds.
    */
-  cancelBackend(
+  async cancelBackend(
     processID: unknown,
     backend:
       | { readonly backendStart: string; readonly transactionStart: string }
       | { readonly statementPrefix: string }
-  ): void {
+  ): Promise<void> {
     const pool = this.pool;
     if (
       pool === null ||
@@ -142,29 +145,29 @@ export class PgDatabase {
     ) {
       return;
     }
-    void (async () => {
-      const acquiring = pool.connect();
-      const timeout = AbortSignal.timeout(CANCEL_CONNECT_TIMEOUT_MS);
-      let canceller: PoolClient;
-      try {
-        canceller = await abortablePromise(acquiring, timeout);
-      } catch {
-        void acquiring.then((late) => late.release()).catch(() => undefined);
-        return;
-      }
-      const lease = new PgClientLease(canceller);
-      try {
-        await lease.race(
+    const acquiring = pool.connect();
+    const timeout = AbortSignal.timeout(CANCEL_TIMEOUT_MS);
+    let canceller: PoolClient;
+    try {
+      canceller = await abortablePromise(acquiring, timeout);
+    } catch {
+      void acquiring.then((late) => late.release()).catch(() => undefined);
+      return;
+    }
+    const lease = new PgClientLease(canceller);
+    try {
+      await lease.race(
+        abortablePromise(
           lease.client.query({
             text: `
-              SELECT pg_cancel_backend(pid)
-              FROM pg_catalog.pg_stat_activity
-              WHERE pid = $1::int
-                AND state = 'active'
-                AND ($2::text IS NULL OR left(query, length($2::text)) = $2::text)
-                AND ($3::timestamptz IS NULL OR backend_start = $3::timestamptz)
-                AND ($4::timestamptz IS NULL OR xact_start = $4::timestamptz)
-            `,
+            SELECT pg_cancel_backend(pid)
+            FROM pg_catalog.pg_stat_activity
+            WHERE pid = $1::int
+              AND state = 'active'
+              AND ($2::text IS NULL OR left(query, length($2::text)) = $2::text)
+              AND ($3::timestamptz IS NULL OR backend_start = $3::timestamptz)
+              AND ($4::timestamptz IS NULL OR xact_start = $4::timestamptz)
+          `,
             types: PG_EXACT_TYPES,
             values: [
               processID,
@@ -172,13 +175,14 @@ export class PgDatabase {
               "backendStart" in backend ? backend.backendStart : null,
               "transactionStart" in backend ? backend.transactionStart : null,
             ],
-          })
-        );
-        lease.release();
-      } catch {
-        lease.destroy();
-      }
-    })();
+          }),
+          timeout
+        )
+      );
+      lease.release();
+    } catch {
+      lease.destroy();
+    }
   }
 
   /** Schema-qualify and quote a River SQL function name. */
@@ -319,7 +323,7 @@ export class PgDatabase {
       // running and could still commit.
       if (cancelPrefix !== undefined) {
         const { processID } = client as { readonly processID?: unknown };
-        this.cancelBackend(processID, { statementPrefix: cancelPrefix });
+        void this.cancelBackend(processID, { statementPrefix: cancelPrefix });
       }
       lease.destroy();
     };

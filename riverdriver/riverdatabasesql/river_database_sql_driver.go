@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/lib/pq"
 
@@ -222,7 +223,33 @@ func (e *Executor) IndexReindex(ctx context.Context, params *riverdriver.IndexRe
 		maybeSchema = dbutil.SafeIdentifier(params.Schema) + "."
 	}
 
-	_, err := e.dbtx.ExecContext(ctx, "REINDEX INDEX CONCURRENTLY "+maybeSchema+dbutil.SafeIdentifier(params.Index))
+	sql := "REINDEX INDEX CONCURRENTLY " + maybeSchema + dbutil.SafeIdentifier(params.Index) //nolint:gosec // identifiers are quoted
+
+	if e.dbPool == nil {
+		_, err := e.dbtx.ExecContext(ctx, sql)
+		return interpretError(err)
+	}
+
+	conn, err := e.dbPool.Conn(ctx)
+	if err != nil {
+		return interpretError(err)
+	}
+	defer conn.Close()
+
+	_, err = conn.ExecContext(ctx, sql)
+
+	// When ctx is done, pgx returns right away and cancels the statement in the
+	// background. Wait until it's done with the connection, which normally is
+	// when the server closes it after ending the statement, and takes at most 15
+	// seconds. PgBouncer can close it a little sooner. lib/pq only returns once
+	// the statement has ended, so it needs no wait.
+	_ = conn.Raw(func(driverConn any) error {
+		if stdlibConn, ok := driverConn.(interface{ Conn() *pgx.Conn }); ok && stdlibConn.Conn().IsClosed() {
+			<-stdlibConn.Conn().PgConn().CleanupDone()
+		}
+		return nil
+	})
+
 	return interpretError(err)
 }
 
