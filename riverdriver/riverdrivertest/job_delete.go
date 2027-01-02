@@ -506,6 +506,38 @@ func exerciseJobDelete[TTx any](ctx context.Context, t *testing.T,
 			require.NoError(t, err)
 		})
 
+		for _, tt := range []struct {
+			name string
+			arg  func(horizon time.Time) any
+		}{
+			{"ComparesTimes", func(horizon time.Time) any { return horizon }},
+			{"ComparesTimesPointer", func(horizon time.Time) any { return &horizon }},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				exec, _ := setup(ctx, t)
+
+				// Compared as an instant, and not as text, so the zone doesn't matter.
+				horizon := time.Now().Add(-24 * time.Hour).In(time.FixedZone("UTC+10", 10*60*60))
+
+				_ = testfactory.Job(ctx, t, exec, &testfactory.JobOpts{FinalizedAt: new(horizon.Add(time.Hour)), State: new(rivertype.JobStateCompleted)})
+				olderJob := testfactory.Job(ctx, t, exec, &testfactory.JobOpts{FinalizedAt: new(horizon.Add(-time.Hour)), State: new(rivertype.JobStateCompleted)})
+
+				namedArgs := map[string]any{"horizon": tt.arg(horizon)}
+				deletedJobs, err := exec.JobDeleteMany(ctx, &riverdriver.JobDeleteManyParams{
+					Max:           100,
+					NamedArgs:     namedArgs,
+					OrderByClause: "id",
+					WhereClause:   "finalized_at < @horizon",
+				})
+				require.NoError(t, err)
+				require.Len(t, deletedJobs, 1)
+				require.Equal(t, olderJob.ID, deletedJobs[0].ID)
+				require.Equal(t, map[string]any{"horizon": tt.arg(horizon)}, namedArgs) // the caller's arguments are unchanged
+			})
+		}
+
 		t.Run("IgnoresRunningJobs", func(t *testing.T) {
 			t.Parallel()
 

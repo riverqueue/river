@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 import javax.sql.DataSource;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
@@ -111,6 +112,28 @@ final class TestDatabase implements AfterEachCallback {
                       });
                 });
     return new Database(source, database.dialect()).withSchema(database.schema());
+  }
+
+  /**
+   * Changes a job with SQL such as {@code state = 'running'}. The transaction is left open, which
+   * keeps the job locked until the caller commits it.
+   */
+  static Connection changeJob(Client client, long id, String assignments) throws SQLException {
+    var connection = client.database().connection();
+    connection.setAutoCommit(false);
+    try (var statement = connection.createStatement()) {
+      String table = client.database().prefix() + "river_job";
+      String sql = "UPDATE " + table + " SET " + assignments + " WHERE id = " + id;
+      Assertions.assertEquals(1, statement.executeUpdate(sql));
+    }
+    return connection;
+  }
+
+  /** Changes a job with SQL and commits it. */
+  static void updateJob(Client client, long id, String assignments) throws SQLException {
+    try (var connection = changeJob(client, id, assignments)) {
+      connection.commit();
+    }
   }
 
   /** Prepares a query that claims jobs as another client would. */

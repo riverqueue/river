@@ -2,14 +2,14 @@
 
 use jiff::Timestamp;
 use serde_json::{Map, Value};
-use sqlx::{AssertSqlSafe, FromRow, PgConnection, Postgres, types::Json};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, Postgres, QueryBuilder, Row, types::Json};
 
 use super::{AttemptIdentity, Backend};
 use crate::__private::DatabaseConnection;
 use crate::client::{JobRecord, go_time_json, job_projection};
 use crate::database::UniqueNonce;
 use crate::database::postgres_capabilities::{CapabilitiesCache, UniqueInsertMode};
-use crate::query::{JobListSqlPart, JobListTimeField};
+use crate::query::{JobListKeyset, JobListSqlPart, JobListTimeField};
 use crate::{
     Error, InsertContext, InsertedJob, JobListParams, JobRow, JobState, Queue, SchemaName,
 };
@@ -39,10 +39,12 @@ impl Backend for PostgresBackend<'_> {
         DatabaseConnection::Postgres(self.connection)
     }
 
-    // The fallback arm of `job_cancel` and `job_retry` returns the row when the
-    // update matched nothing, as when a concurrent cancel or retry won. Like
-    // River Go, it locks the row so it reads the winner's committed version
-    // rather than this statement's older snapshot.
+    // The queries for cancelling, deleting, and retrying a job all lock its row
+    // first, and decide from that locked version, which is the latest one. The
+    // statement's own snapshot can be older if it waited for another
+    // transaction that changed the job.
+    //
+    // They return the row as it is if nothing was changed.
     async fn job_cancel(&mut self, id: i64) -> Result<Option<JobRow>, Error> {
         let notify = self.supports_listen_notify().await?;
         let table = self.schema.qualify("river_job");
@@ -59,11 +61,11 @@ impl Backend for PostgresBackend<'_> {
                     metadata = jsonb_set(metadata, '{{cancel_attempted_at}}'::text[], to_jsonb($4::text), true) \
                 FROM notified WHERE job.id = notified.id RETURNING job.*\
              ) \
-             SELECT {}, false AS unique_skipped_as_duplicate FROM updated AS job \
-             UNION ALL \
              SELECT {}, false AS unique_skipped_as_duplicate \
              FROM (SELECT * FROM {table} WHERE id = $1 FOR UPDATE) AS job \
-             WHERE NOT EXISTS (SELECT 1 FROM updated) LIMIT 1",
+             WHERE job.id NOT IN (SELECT id FROM updated) \
+             UNION \
+             SELECT {}, false AS unique_skipped_as_duplicate FROM updated AS job",
             job_projection("job"),
             job_projection("job")
         );
@@ -147,47 +149,56 @@ impl Backend for PostgresBackend<'_> {
 
     async fn job_delete(&mut self, id: i64) -> Result<JobRow, Error> {
         let table = self.schema.qualify("river_job");
-        let state: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT state::text FROM {table} WHERE id = $1 FOR UPDATE"
-        )))
-        .bind(id)
-        .fetch_optional(&mut *self.connection)
-        .await?;
-        match state.as_deref() {
-            None => return Err(Error::NotFound(crate::Record::Job(id))),
-            Some("running") => return Err(Error::JobRunning),
-            Some(_) => {}
-        }
         let sql = format!(
-            "DELETE FROM {table} AS job WHERE id = $1 RETURNING {}, false AS unique_skipped_as_duplicate",
-            job_projection("job")
+            "WITH job_to_delete AS (\
+                SELECT * FROM {table} WHERE id = $1 FOR UPDATE\
+             ), deleted_job AS (\
+                DELETE FROM {table} USING job_to_delete \
+                WHERE river_job.id = job_to_delete.id AND job_to_delete.state != 'running' \
+                RETURNING river_job.*\
+             ) \
+             SELECT {}, false AS unique_skipped_as_duplicate FROM job_to_delete \
+             WHERE id NOT IN (SELECT id FROM deleted_job) \
+             UNION \
+             SELECT {}, false AS unique_skipped_as_duplicate FROM deleted_job",
+            job_projection("job_to_delete"),
+            job_projection("deleted_job")
         );
-        sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql))
+        let row = sqlx::query(AssertSqlSafe(sql))
             .bind(id)
-            .fetch_one(&mut *self.connection)
+            .fetch_optional(&mut *self.connection)
             .await?
-            .into_job_row()
+            .ok_or(Error::NotFound(crate::Record::Job(id)))?;
+        // Checked first, as the rest of a running job's row might not decode.
+        if row.try_get::<&str, _>("state")? == JobState::Running.as_str() {
+            return Err(Error::JobRunning);
+        }
+        JobRecord::from_row(&row)?.into_job_row()
     }
 
     async fn job_delete_many(&mut self, filter: &JobListParams) -> Result<Vec<JobRow>, Error> {
         let table = self.schema.qualify("river_job");
-        let parts = job_list_sql_parts(self.schema, filter, false);
         // Mirrors Go's `JobDeleteMany`: running jobs are excluded before the
         // limit applies, candidates already locked by another transaction are
         // skipped rather than waited on, and rows come back in the list order.
-        let sql = format!(
-            "WITH jobs_to_delete AS (\
-                SELECT id FROM {table} AS job WHERE {where_sql} AND state != 'running' \
-                ORDER BY {order_sql} LIMIT $11 FOR UPDATE SKIP LOCKED\
-             ), deleted AS (\
+        let keyset = filter.keyset();
+        let order = keyset.order_sql();
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "WITH jobs_to_delete AS (SELECT id FROM {table} WHERE true"
+        ));
+        push_list_conditions(&mut query, self.schema, filter, &keyset);
+        query.push(format!(" AND state != 'running' ORDER BY {order} LIMIT "));
+        query.push_bind(i64::from(filter.limit));
+        query.push(format!(
+            " FOR UPDATE SKIP LOCKED\
+             ), deleted_jobs AS (\
                 DELETE FROM {table} WHERE id IN (SELECT id FROM jobs_to_delete) RETURNING *\
              ) \
-             SELECT {}, false AS unique_skipped_as_duplicate FROM deleted AS job ORDER BY {order_sql}",
-            job_projection("job"),
-            where_sql = parts.where_sql,
-            order_sql = parts.order_sql,
-        );
-        let records = bind_job_list(sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql)), filter)
+             SELECT {}, false AS unique_skipped_as_duplicate FROM deleted_jobs ORDER BY {order}",
+            job_projection("deleted_jobs"),
+        ));
+        let records = query
+            .build_query_as::<JobRecord>()
             .fetch_all(&mut *self.connection)
             .await?;
         records.into_iter().map(JobRecord::into_job_row).collect()
@@ -261,15 +272,16 @@ impl Backend for PostgresBackend<'_> {
 
     async fn job_list(&mut self, params: &JobListParams) -> Result<Vec<JobRow>, Error> {
         let table = self.schema.qualify("river_job");
-        let parts = job_list_sql_parts(self.schema, params, true);
-        let sql = format!(
-            "SELECT {}, false AS unique_skipped_as_duplicate FROM {table} AS job \
-             WHERE {} ORDER BY {} LIMIT $11",
-            job_projection("job"),
-            parts.where_sql,
-            parts.order_sql,
-        );
-        let records = bind_job_list(sqlx::query_as::<_, JobRecord>(AssertSqlSafe(sql)), params)
+        let keyset = params.keyset();
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {}, false AS unique_skipped_as_duplicate FROM {table} WHERE true",
+            job_projection("river_job")
+        ));
+        push_list_conditions(&mut query, self.schema, params, &keyset);
+        query.push(format!(" ORDER BY {} LIMIT ", keyset.order_sql()));
+        query.push_bind(i64::from(params.limit));
+        let records = query
+            .build_query_as::<JobRecord>()
             .fetch_all(&mut *self.connection)
             .await?;
         records.into_iter().map(JobRecord::into_job_row).collect()
@@ -305,19 +317,27 @@ impl Backend for PostgresBackend<'_> {
     async fn job_retry(&mut self, id: i64) -> Result<Option<JobRow>, Error> {
         let table = self.schema.qualify("river_job");
         let sql = format!(
-            "WITH locked AS (SELECT id FROM {table} WHERE id = $1 FOR UPDATE), \
-             updated AS (UPDATE {table} AS job SET state = 'available', \
-                 max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END, \
-                 finalized_at = NULL, metadata = metadata - 'cancel_attempted_at', \
-                 scheduled_at = now() \
-                 FROM locked WHERE job.id = locked.id AND job.state != 'running' \
-                   AND NOT (job.state = 'available' AND job.scheduled_at < now()) RETURNING job.*) \
-             SELECT {}, false AS unique_skipped_as_duplicate FROM updated AS job \
-             UNION ALL SELECT {}, false AS unique_skipped_as_duplicate \
-                 FROM (SELECT * FROM {table} WHERE id = $1 FOR UPDATE) AS job \
-                 WHERE NOT EXISTS (SELECT 1 FROM updated) LIMIT 1",
-            job_projection("job"),
-            job_projection("job")
+            "WITH job_to_update AS (\
+                SELECT * FROM {table} WHERE id = $1 FOR UPDATE\
+             ), updated_job AS (\
+                UPDATE {table} SET \
+                    state = 'available', \
+                    max_attempts = CASE WHEN river_job.attempt = river_job.max_attempts THEN river_job.max_attempts + 1 ELSE river_job.max_attempts END, \
+                    finalized_at = NULL, \
+                    metadata = river_job.metadata - 'cancel_attempted_at', \
+                    scheduled_at = now() \
+                FROM job_to_update \
+                WHERE river_job.id = job_to_update.id \
+                    AND job_to_update.state != 'running' \
+                    AND NOT (job_to_update.state = 'available' AND job_to_update.scheduled_at < now()) \
+                RETURNING river_job.*\
+             ) \
+             SELECT {}, false AS unique_skipped_as_duplicate FROM job_to_update \
+             WHERE id NOT IN (SELECT id FROM updated_job) \
+             UNION \
+             SELECT {}, false AS unique_skipped_as_duplicate FROM updated_job",
+            job_projection("job_to_update"),
+            job_projection("updated_job")
         );
         // Like Go's `JobRetry`, a retry sends no insert notification;
         // producers find the job on their next poll.
@@ -562,97 +582,141 @@ fn insert_many_sql(schema: &SchemaName, mode: UniqueInsertMode) -> String {
     )
 }
 
-/// SQL fragments shared by job listing and bulk deletion. Both bind the same
-/// eleven positional parameters through [`bind_job_list`].
-struct JobListSqlParts {
-    order_sql: String,
-    where_sql: String,
-}
-
-fn job_list_sql_parts(
+/// Pushes the conditions of a job list's filters and cursor, each preceded by
+/// `AND`.
+///
+/// Filters that aren't used are left out. Once Postgres uses the same plan for
+/// any parameters of a prepared statement, a condition like `cardinality($1) =
+/// 0 OR id = any($1)` keeps it from looking up jobs with an index.
+fn push_list_conditions(
+    query: &mut QueryBuilder<Postgres>,
     schema: &SchemaName,
     params: &JobListParams,
-    optimize_single_state: bool,
-) -> JobListSqlParts {
-    let keyset = params.keyset();
-    let cursor_predicate = keyset.after_sql().map_or_else(
-        || "true".to_owned(),
-        |parts| {
-            parts
-                .into_iter()
-                .map(|part| match part {
-                    JobListSqlPart::AfterId => "$10".to_owned(),
-                    JobListSqlPart::AfterTime => "$9".to_owned(),
-                    JobListSqlPart::Sql(sql) => sql,
-                })
-                .collect::<String>()
-        },
-    );
+    keyset: &JobListKeyset,
+) {
     let state_type = schema.qualify("river_job_state");
-    // Like Go (upstream 35c4eab8), a single-state list without metadata
-    // predicates compares state with equality so Postgres can use the
-    // `(state, <time>)` index ordering, and a single finalized state ordered by
-    // `finalized_at` states the non-null invariant that the partial
-    // finalized-time index requires. Bulk deletion keeps the generic form.
-    let state_predicate =
-        if optimize_single_state && params.states.len() == 1 && params.metadata.is_none() {
-            let finalized = keyset.time_field == Some(JobListTimeField::Finalized)
-                && matches!(
-                    params.states[0],
-                    JobState::Cancelled | JobState::Completed | JobState::Discarded
-                );
-            format!(
-                "state = ($4::text[])[1]::{state_type}{}",
-                if finalized {
-                    " AND finalized_at IS NOT NULL"
-                } else {
-                    ""
+    if !params.ids.is_empty() {
+        query
+            .push(" AND id = any(")
+            .push_bind(&params.ids)
+            .push(")");
+    }
+    if !params.kinds.is_empty() {
+        query
+            .push(" AND kind = any(")
+            .push_bind(&params.kinds)
+            .push(")");
+    }
+    if !params.priorities.is_empty() {
+        query
+            .push(" AND priority = any(")
+            .push_bind(&params.priorities)
+            .push(")");
+    }
+    if !params.queues.is_empty() {
+        query
+            .push(" AND queue = any(")
+            .push_bind(&params.queues)
+            .push(")");
+    }
+    match params.states.as_slice() {
+        [] => {}
+        // Like Go, equality lets Postgres use the time ordering of an index on
+        // `(state, finalized_at)`, which is partial. `any` doesn't establish
+        // that the state is fixed.
+        [state] => {
+            query
+                .push(" AND state = ")
+                .push_bind(state.as_str())
+                .push(format!("::{state_type}"));
+            if keyset.time_field == Some(JobListTimeField::Finalized) {
+                query.push(" AND finalized_at IS NOT NULL");
+            }
+        }
+        states => {
+            query
+                .push(" AND state = any(")
+                .push_bind(
+                    states
+                        .iter()
+                        .map(|state| state.as_str())
+                        .collect::<Vec<_>>(),
+                )
+                .push(format!("::{state_type}[])"));
+        }
+    }
+    if !params.tags_all.is_empty() {
+        query
+            .push(" AND tags @> ")
+            .push_bind(&params.tags_all)
+            .push("::varchar[]");
+    }
+    if !params.tags_any.is_empty() {
+        query
+            .push(" AND tags && ")
+            .push_bind(&params.tags_any)
+            .push("::varchar[]");
+    }
+    if let Some(metadata) = &params.metadata {
+        query.push(" AND metadata @> ").push_bind(Json(metadata));
+    }
+    if let Some(after) = keyset.after_sql() {
+        query.push(" AND ");
+        for part in after {
+            match part {
+                JobListSqlPart::AfterId => {
+                    query.push_bind(keyset.after_id());
                 }
-            )
-        } else {
-            format!("(cardinality($4::text[]) = 0 OR state = ANY($4::text[]::{state_type}[]))")
-        };
-    let where_sql = format!(
-        "(cardinality($1::bigint[]) = 0 OR id = ANY($1)) \
-         AND (cardinality($2::text[]) = 0 OR kind = ANY($2)) \
-         AND (cardinality($3::text[]) = 0 OR queue = ANY($3)) \
-         AND {state_predicate} \
-         AND (cardinality($5::smallint[]) = 0 OR priority = ANY($5)) \
-         AND (cardinality($6::varchar[]) = 0 OR tags @> $6::varchar[]) \
-         AND (cardinality($7::varchar[]) = 0 OR tags && $7::varchar[]) \
-         AND ($8::jsonb IS NULL OR metadata @> $8) \
-         AND {cursor_predicate}"
-    );
-    JobListSqlParts {
-        order_sql: keyset.order_sql(),
-        where_sql,
+                JobListSqlPart::AfterTime => {
+                    query.push_bind(keyset.after_time().map(jiff_sqlx::Timestamp::from));
+                }
+                JobListSqlPart::Sql(sql) => {
+                    query.push(sql);
+                }
+            }
+        }
     }
 }
 
-fn bind_job_list<'query>(
-    query: sqlx::query::QueryAs<'query, Postgres, JobRecord, sqlx::postgres::PgArguments>,
-    params: &'query JobListParams,
-) -> sqlx::query::QueryAs<'query, Postgres, JobRecord, sqlx::postgres::PgArguments> {
-    let states = params
-        .states
-        .iter()
-        .map(|state| state.as_str().to_owned())
-        .collect::<Vec<_>>();
-    let metadata = params
-        .metadata
-        .as_ref()
-        .map(|metadata| Json(Value::Object(metadata.clone())));
-    let keyset = params.keyset();
-    query
-        .bind(&params.ids)
-        .bind(&params.kinds)
-        .bind(&params.queues)
-        .bind(states)
-        .bind(&params.priorities)
-        .bind(&params.tags_all)
-        .bind(&params.tags_any)
-        .bind(metadata)
-        .bind(keyset.after_time().map(jiff_sqlx::Timestamp::from))
-        .bind(keyset.after_id())
-        .bind(i64::from(params.limit))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JobListOrderBy;
+
+    /// The conditions for `params`, without their leading `AND`.
+    fn conditions(params: &JobListParams) -> String {
+        let schema = SchemaName::new("river").unwrap();
+        let mut query = QueryBuilder::<Postgres>::new("");
+        push_list_conditions(&mut query, &schema, params, &params.keyset());
+        query.sql().as_str().trim_start_matches(" AND ").to_owned()
+    }
+
+    /// Conditions for filters that aren't used would keep Postgres from using
+    /// an index for the others in a generic plan.
+    #[test]
+    fn list_conditions_have_only_the_filters_in_use() {
+        let params = JobListParams::default;
+        assert_eq!(conditions(&params()), "");
+        assert_eq!(conditions(&params().ids([1, 2])), "id = any($1)");
+        assert_eq!(
+            conditions(&params().kinds(["one"]).queues(["two"]).after_id(3)),
+            "kind = any($1) AND queue = any($2) AND id > $3"
+        );
+        assert_eq!(
+            conditions(&params().states([JobState::Running])),
+            r#"state = $1::"river"."river_job_state""#
+        );
+        assert_eq!(
+            conditions(&params().states([JobState::Available, JobState::Running])),
+            r#"state = any($1::"river"."river_job_state"[])"#
+        );
+        assert_eq!(
+            conditions(
+                &params()
+                    .states([JobState::Completed])
+                    .order_by(JobListOrderBy::FinalizedAt)
+            ),
+            r#"state = $1::"river"."river_job_state" AND finalized_at IS NOT NULL"#
+        );
+    }
 }

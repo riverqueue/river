@@ -128,28 +128,73 @@ DELETE FROM {schema}river_migration WHERE version=?
 SELECT version FROM {schema}river_migration WHERE line='main' ORDER BY version
 -- name: migration_versions_legacy
 SELECT version FROM {schema}river_migration ORDER BY version
--- name: list
-SELECT {columns} FROM {schema}river_job WHERE {where} ORDER BY {order} LIMIT ?
--- name: list_deletable
-SELECT {columns} FROM {schema}river_job WHERE {where} AND state != 'running' ORDER BY {order} LIMIT ?
+-- name: JobList
+SELECT {columns}
+FROM {schema}river_job
+WHERE {where}
+ORDER BY {order}
+LIMIT @max
+
 -- name: cursor_id
-(id {comparison} ?)
+(id {comparison} @after_id)
+
 -- name: cursor_null_asc
-({field} IS NULL AND id > ?)
+("{field}" IS NULL AND "id" > @after_id)
+
 -- name: cursor_null_desc
-({field} IS NOT NULL OR id < ?)
+("{field}" IS NOT NULL OR "id" < @after_id)
+
 -- name: cursor_time
-({field} {comparison} ? OR ({field} = ? AND id {comparison} ?))
+("{field}" {comparison} @cursor_time OR ("{field}" = @cursor_time AND "id" {comparison} @after_id))
+
 -- name: cursor_time_nullable
-({field} > ? OR ({field} = ? AND id > ?) OR {field} IS NULL)
--- name: delete
-DELETE FROM {schema}river_job WHERE id=? AND state != 'running' RETURNING {columns}
--- name: delete_filtered
-DELETE FROM {schema}river_job WHERE {where} AND id=? AND state != 'running' RETURNING {columns}
--- name: retry
-UPDATE {schema}river_job SET state='available', finalized_at=NULL, metadata=jsonb_remove(metadata,'$.cancel_attempted_at'),
-max_attempts=CASE WHEN attempt=max_attempts THEN max_attempts+1 ELSE max_attempts END, scheduled_at=?
-WHERE id=? AND state != 'running' AND NOT (state='available' AND scheduled_at < ?) RETURNING {columns}
+("{field}" > @cursor_time OR ("{field}" = @cursor_time AND "id" > @after_id) OR "{field}" IS NULL)
+
+-- Notes on JobDelete:
+--
+-- Running jobs are left alone.
+-- name: JobDelete
+DELETE
+FROM {schema}river_job
+WHERE id = @id
+    AND river_job.state != 'running'
+RETURNING {columns}
+
+-- name: JobDeleteMany
+DELETE FROM {schema}river_job
+WHERE id IN (
+    SELECT id
+    FROM {schema}river_job
+    WHERE {where}
+        AND state != 'running'
+    ORDER BY {order}
+    LIMIT @max
+)
+RETURNING {columns}
+
+-- Notes on JobRetry:
+--
+-- `cancel_attempted_at` is removed because a cancellation requested during an
+-- earlier attempt must not cancel the next one.
+--
+-- Running jobs are left alone, as are jobs that are already available with a prior
+-- `scheduled_at`.
+-- name: JobRetry
+UPDATE {schema}river_job
+SET
+    state = 'available',
+    max_attempts = CASE WHEN attempt = max_attempts THEN max_attempts + 1 ELSE max_attempts END,
+    finalized_at = NULL,
+    metadata = jsonb_remove(metadata, '$.cancel_attempted_at'),
+    scheduled_at = coalesce(cast(@now AS text), datetime('now', 'subsec'))
+WHERE id = @id
+    AND state != 'running'
+    AND (
+        state <> 'available'
+        OR scheduled_at > coalesce(cast(@now AS text), datetime('now', 'subsec'))
+    )
+RETURNING {columns}
+
 -- name: reset_jobs
 DELETE FROM {schema}river_job
 -- name: reset_queues
@@ -163,58 +208,92 @@ DELETE FROM {schema}river_notification
 SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='river_migration')
 -- name: migration_has_line
 SELECT EXISTS(SELECT 1 FROM pragma_table_info('river_migration') WHERE name='line')
--- name: lock_get
-SELECT {columns} FROM river_job WHERE id=?
 -- name: writer_lock
 UPDATE river_job SET id=id WHERE false
--- name: cancel
-UPDATE river_job SET state=CASE WHEN state='running' THEN state ELSE 'cancelled' END,
-finalized_at=CASE WHEN state='running' THEN finalized_at ELSE ? END,
-metadata=jsonb_set(metadata,'$.cancel_attempted_at',jsonb(?))
-WHERE id=? AND state NOT IN ('cancelled','completed','discarded') AND finalized_at IS NULL RETURNING {columns}
--- Notes on update:
+-- Notes on JobCancel:
 --
--- Whole top-level values are replaced, which preserves nulls and exact numeric
--- tokens.
--- name: update
-WITH updates(doc) AS (SELECT jsonb(?))
-UPDATE river_job SET metadata=CASE WHEN json_type(metadata)='object' THEN (
-  SELECT jsonb_group_object(key,jsonb(doc->fullkey)) FROM (
-    SELECT key,fullkey,metadata AS doc FROM json_each(metadata)
-      WHERE key NOT IN (SELECT key FROM updates,json_each(doc))
-    UNION ALL SELECT key,fullkey,doc FROM updates,json_each(doc)
-  )
-) ELSE metadata END
-WHERE id=? RETURNING {columns}
+-- If the job is actively running, we want to let its current client and producer
+-- handle the cancellation. Otherwise, immediately cancel it.
+--
+-- `cancel_attempted_at` marks the job as cancelled by query so that the rescuer
+-- knows not to rescue it, even if it gets stuck in the running state.
+-- name: JobCancel
+UPDATE {schema}river_job
+SET
+    state = CASE WHEN state = 'running' THEN state ELSE 'cancelled' END,
+    finalized_at = CASE WHEN state = 'running' THEN finalized_at ELSE coalesce(cast(@now AS text), datetime('now', 'subsec')) END,
+    metadata = jsonb_set(metadata, '$.cancel_attempted_at', cast(@cancel_attempted_at AS text))
+WHERE id = @id
+    AND state NOT IN ('cancelled', 'completed', 'discarded')
+    AND finalized_at IS NULL
+RETURNING {columns}
+
+-- name: NotificationInsertJobCancel
+INSERT INTO {schema}river_notification (payload, topic)
+VALUES (
+    json_object('action', 'cancel', 'job_id', cast(@job_id AS integer), 'queue', cast(@queue AS text)),
+    @topic
+)
+
+-- Notes on JobUpdate:
+--
+-- `expected_attempt` and `expected_attempted_at` optionally identify the attempt
+-- that a job must still be on to be updated.
+-- name: JobUpdate
+UPDATE {schema}river_job
+SET
+    metadata = CASE WHEN cast(@metadata_do_merge AS boolean) THEN {metadata_merge} ELSE metadata END
+WHERE id = @id
+    AND (NOT cast(@expected_attempt_do_check AS boolean) OR attempt = @expected_attempt)
+    AND (NOT cast(@expected_attempted_at_do_check AS boolean) OR attempted_at = cast(@expected_attempted_at AS text))
+RETURNING {columns}
+
+-- name: filter_state
+state = @state
+
 -- name: filter_metadata_container
 ({type}='{kind}' AND {children})
 -- name: filter_metadata_element
 EXISTS(SELECT 1 FROM json_each(CASE WHEN {type}='{kind}' THEN {value} END) AS {alias} WHERE {predicate})
 -- name: filter_metadata_member
-EXISTS(SELECT 1 FROM json_each(CASE WHEN {type}='{kind}' THEN {value} END) AS {alias} WHERE {alias}.key=? AND {predicate})
+EXISTS(SELECT 1 FROM json_each(CASE WHEN {type}='{kind}' THEN {value} END) AS {alias} WHERE {alias}.key=@{param} AND {predicate})
 -- name: filter_metadata_scalar
-EXISTS(SELECT 1 FROM json_tree(?) AS wanted WHERE wanted.parent IS NULL
+EXISTS(SELECT 1 FROM json_tree(@{param}) AS wanted WHERE wanted.parent IS NULL
 AND ({type}=wanted.type OR ({type} IN ('integer','real') AND wanted.type IN ('integer','real')))
 AND {value} IS wanted.value)
 -- name: filter_tags_all
-NOT EXISTS(SELECT 1 FROM json_each(?) wanted WHERE wanted.value NOT IN (SELECT value FROM json_each(tags)))
+NOT EXISTS (
+    SELECT 1
+    FROM json_each(cast(@tags_all AS blob)) AS filter_value
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM json_each(tags) AS column_value
+        WHERE column_value.value = filter_value.value
+    )
+)
+
 -- name: filter_tags_any
-EXISTS(SELECT 1 FROM json_each(?) wanted WHERE wanted.value IN (SELECT value FROM json_each(tags)))
+EXISTS (
+    SELECT 1
+    FROM json_each(tags) AS column_value
+    INNER JOIN json_each(cast(@tags_any AS blob)) AS filter_value
+        ON column_value.value = filter_value.value
+)
 
 -- name: filter_ids
-id IN (SELECT value FROM json_each(?))
+id IN (SELECT value FROM json_each(cast(@id AS blob)))
 
 -- name: filter_kinds
-kind IN (SELECT value FROM json_each(?))
+kind IN (SELECT value FROM json_each(cast(@kind AS blob)))
 
 -- name: filter_priorities
-priority IN (SELECT value FROM json_each(?))
+priority IN (SELECT value FROM json_each(cast(@priority AS blob)))
 
 -- name: filter_queues
-queue IN (SELECT value FROM json_each(?))
+queue IN (SELECT value FROM json_each(cast(@queue AS blob)))
 
 -- name: filter_states
-state IN (SELECT value FROM json_each(?))
+state IN (SELECT value FROM json_each(cast(@state AS blob)))
 
 -- name: QueuePause
 UPDATE {schema}river_queue

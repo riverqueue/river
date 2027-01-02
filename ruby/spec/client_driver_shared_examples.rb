@@ -12,182 +12,149 @@ require_relative "superseded_attempt_shared_examples"
 require_relative "transactional_completion_shared_examples"
 
 RSpec.shared_examples "Postgres state update races" do
-  it "does not clean a job that's being retried" do
-    client = River::Client.new(@driver)
-    job = client.insert(River::JobArgsHash.new(:race, {})).job
-    client.job_update(job.id, state: :completed, finalized_at: Time.now.utc - 120)
-    locked, release = Queue.new, Queue.new
-    retrier = Thread.new do
+  let(:client) { River::Client.new(@driver) }
+
+  def race_job = client.insert(River::JobArgsHash.new(:race, {})).job
+
+  def claimed_job = race_job.tap { |job| claim(job) }
+
+  def claim(job) = @driver.job_claim(id: job.id, attempted_by: "test")
+
+  def complete(job) = @driver.job_complete(id: job.id, finalized_at: Time.now.utc)
+
+  # Runs the block while another transaction has made the change, but not committed
+  # it. It commits once the block returns.
+  def during(change)
+    changed, release = Queue.new, Queue.new
+    changer = Thread.new do
       @driver.transaction do
-        client.job_retry(job.id)
-        locked << true
+        change.call
+        changed << true
         release.pop
       end
     end
-    Timeout.timeout(5) { locked.pop }
-    expect(@driver.with_statement_limit(5) { @driver.job_delete_finalized(retention: {completed: 60}) }).to eq(0)
-    release << true
-    retrier.join
-    expect(client.job_get(job.id).state).to eq("available")
+    Timeout.timeout(5) { changed.pop }
+    yield
   ensure
-    release << true if release
-    retrier&.join
+    release&.push(true)
+    changer&.join
+  end
+
+  # Commits the change once the block waits for its lock. Returns what the block
+  # returned. Starting a thread isn't enough for that, since the block's statement
+  # has to begin before the commit.
+  def wait_behind(change)
+    waiter = during(change) do
+      pids = Queue.new
+      thread = Thread.new do
+        @driver.with_statement_limit(5) do
+          pids << @driver.send(:runtime_query_rows, "SELECT pg_backend_pid()").first.values.first
+          yield
+        end
+      end
+      blocked = "SELECT cardinality(pg_blocking_pids(#{Timeout.timeout(5) { pids.pop }})) > 0"
+      Timeout.timeout(5) { sleep(0.005) until @driver.send(:runtime_query_rows, blocked).first.values.first }
+      thread
+    end
+    waiter.value
+  end
+
+  it "does not clean a job that's being retried" do
+    job = race_job
+    client.job_update(job.id, state: :completed, finalized_at: Time.now.utc - 120)
+
+    during(-> { client.job_retry(job.id) }) do
+      expect(@driver.with_statement_limit(5) { @driver.job_delete_finalized(retention: {completed: 60}) }).to eq(0)
+    end
+    expect(client.job_get(job.id).state).to eq("available")
   end
 
   it "skips a concurrent retry when selecting jobs for bulk deletion" do
-    client = River::Client.new(@driver)
-    first, second = 2.times.map do
-      row = client.insert(River::JobArgsHash.new(:race, {})).job
-      client.job_update(row.id, finalized_at: Time.now.utc, state: "discarded")
-    end
-    locked, release = Queue.new, Queue.new
-    retrier = Thread.new do
-      @driver.transaction do
-        client.job_retry(first.id)
-        locked << true
-        release.pop
-      end
-    end
-    Timeout.timeout(5) { locked.pop }
-    deleter = Thread.new do
-      @driver.transaction do
-        @driver.send(:runtime_execute, "SET LOCAL statement_timeout = '5s'")
-        client.job_delete_many(states: ["discarded"], limit: 1).jobs
-      end
-    end
+    first, second = 2.times.map { client.job_update(race_job.id, finalized_at: Time.now.utc, state: "discarded") }
 
-    expect(Timeout.timeout(3) { deleter.value }).to contain_exactly(have_attributes(id: second.id))
-    release << true
-    retrier.value
+    during(-> { client.job_retry(first.id) }) do
+      deleted = @driver.with_statement_limit(5) { client.job_delete_many(states: ["discarded"], limit: 1).jobs }
+      expect(deleted).to contain_exactly(have_attributes(id: second.id))
+    end
     expect(client.job_get(first.id).state).to eq("available")
-  ensure
-    release << true if release
-    retrier&.join
-    deleter&.join
   end
 
   it "doesn't reject a result whose job another transaction locks for too long" do
-    row = River::Client.new(@driver).insert(River::JobArgsHash.new(:race, {})).job
-    locked, release = Queue.new, Queue.new
-    holder = Thread.new do
-      @driver.transaction do
-        @driver.send(:runtime_execute, "SELECT 1 FROM river_job WHERE id = #{row.id} FOR UPDATE")
-        locked << true
-        release.pop
-      end
-    end
-    Timeout.timeout(5) { locked.pop }
-
+    job = race_job
     update = -> do
       @driver.transaction do
         @driver.send(:runtime_execute, "SET LOCAL lock_timeout = '20ms'")
-        @driver.job_update(row.id, River::JobUpdateParams.new(metadata: {}))
+        @driver.job_update(job.id, River::JobUpdateParams.new(metadata: {}))
       end
     end
-    expect(&update).to raise_error(/lock timeout/) { |error| expect(@driver.rejected?(error)).to be false }
-  ensure
-    release&.push(true)
-    holder&.join
+
+    during(-> { @driver.send(:runtime_execute, "SELECT 1 FROM river_job WHERE id = #{job.id} FOR UPDATE") }) do
+      expect(&update).to raise_error(/lock timeout/) { |error| expect(@driver.rejected?(error)).to be false }
+    end
   end
 
-  {job_complete: "completed", job_delete_if_running: "running", job_discard: "discarded", job_retry: "cancelled"}.each do |operation, state|
-    it "leaves a job #{state} whose cancellation is committed while #{operation} waits for the row lock" do
-      client = River::Client.new(@driver)
-      row = client.insert(River::JobArgsHash.new(:race, {})).job
-      @driver.job_claim(id: row.id, attempted_by: "test")
-      locked, release, started = Queue.new, Queue.new, Queue.new
-      canceller = Thread.new do
-        @driver.transaction do
-          client.job_cancel(row.id)
-          locked << true
-          release.pop
-        end
-      end
-      Timeout.timeout(5) { locked.pop }
-      completer = Thread.new do
-        @driver.transaction do
-          @driver.send(:runtime_execute, "SET LOCAL statement_timeout = '5s'")
-          pid = @driver.send(:runtime_query_rows, "SELECT pg_backend_pid() AS pid").first.values.first
-          started << pid
-          case operation
-          when :job_complete
-            @driver.job_complete(id: row.id, finalized_at: Time.now.utc)
-          when :job_delete_if_running
-            @driver.job_delete_if_running(row.id)
-          else
-            outcome = (operation == :job_discard) ? {finalized_at: Time.now.utc, state: "discarded"} : {scheduled_at: Time.now.utc, state: "retryable"}
-            @driver.job_set_state_if_running(id: row.id, **outcome)
-          end
-        end
-      end
-      pid = Timeout.timeout(5) { started.pop }
-      Timeout.timeout(5) do
-        loop do
-          blockers = @driver.send(:runtime_query_rows, "SELECT cardinality(pg_blocking_pids(#{Integer(pid)})) AS count").first.values.first
-          break if blockers.positive?
+  it "completes a job whose cancellation it waits for" do
+    job = claimed_job
+    result = wait_behind(-> { client.job_cancel(job.id) }) { complete(job) }
+    expect(result).to have_attributes(finalized_at: be_a(Time), metadata: include("cancel_attempted_at"), state: "completed")
+  end
 
-          Thread.pass
-        end
-      end
-      release << true
-
-      result = Timeout.timeout(5) { completer.value }
-      if state == "running"
-        expect(result).to eq(:cancelled)
-      else
-        expect(result).to have_attributes(state: state, finalized_at: be_a(Time))
-      end
-      expect(client.job_get(row.id)).to have_attributes(state: state, metadata: include("cancel_attempted_at"))
-    ensure
-      release << true if release
-      canceller&.join
-      completer&.join
+  it "discards a job whose cancellation it waits for" do
+    job = claimed_job
+    result = wait_behind(-> { client.job_cancel(job.id) }) do
+      @driver.job_set_state_if_running(id: job.id, finalized_at: Time.now.utc, state: "discarded")
     end
+    expect(result).to have_attributes(finalized_at: be_a(Time), metadata: include("cancel_attempted_at"), state: "discarded")
+  end
+
+  it "cancels a failed job instead of retrying it if it waits for its cancellation" do
+    job = claimed_job
+    result = wait_behind(-> { client.job_cancel(job.id) }) do
+      @driver.job_set_state_if_running(id: job.id, scheduled_at: Time.now.utc, state: "retryable")
+    end
+    expect(result).to have_attributes(finalized_at: be_a(Time), metadata: include("cancel_attempted_at"), state: "cancelled")
+  end
+
+  it "keeps a job that a worker would delete if it waits for its cancellation" do
+    job = claimed_job
+    expect(wait_behind(-> { client.job_cancel(job.id) }) { @driver.job_delete_if_running(job.id) }).to eq(:cancelled)
+    expect(client.job_get(job.id)).to have_attributes(metadata: include("cancel_attempted_at"), state: "running")
+  end
+
+  it "cancels a job whose retry it waits for" do
+    job = claimed_job
+    complete(job)
+    cancelled = wait_behind(-> { client.job_retry(job.id) }) { client.job_cancel(job.id) }
+    expect([cancelled, client.job_get(job.id)]).to all(have_attributes(state: "cancelled"))
+  end
+
+  it "keeps a job whose claim its deletion waits for" do
+    job = race_job
+    kept = wait_behind(-> { claim(job) }) { @driver.job_delete(job.id) }
+    expect([kept, client.job_get(job.id)]).to all(have_attributes(state: "running"))
+  end
+
+  it "deletes a job whose completion it waits for" do
+    job = claimed_job
+    expect(wait_behind(-> { complete(job) }) { @driver.job_delete(job.id) }.state).to eq("completed")
+    expect(@driver.job_get_by_id(job.id)).to be_nil
+  end
+
+  it "retries a job whose completion it waits for" do
+    job = claimed_job
+    retried = wait_behind(-> { complete(job) }) { client.job_retry(job.id) }
+    expect([retried, client.job_get(job.id)]).to all(have_attributes(state: "available"))
   end
 
   [:job_cancel, :job_retry].each do |operation|
     it "returns the committed row when #{operation} waits behind the same operation" do
-      client = River::Client.new(@driver)
-      row = client.insert(River::JobArgsHash.new(:race, {})).job
-      client.job_cancel(row.id) if operation == :job_retry
-      locked, release, started = Queue.new, Queue.new, Queue.new
-      winner = Thread.new do
-        @driver.transaction do
-          updated = client.public_send(operation, row.id)
-          locked << updated
-          release.pop
-          updated
-        end
-      end
-      committed = Timeout.timeout(5) { locked.pop }
-      loser = Thread.new do
-        @driver.transaction do
-          @driver.send(:runtime_execute, "SET LOCAL statement_timeout = '5s'")
-          pid = @driver.send(:runtime_query_rows, "SELECT pg_backend_pid() AS pid").first.values.first
-          started << pid
-          client.public_send(operation, row.id)
-        end
-      end
-      pid = Timeout.timeout(5) { started.pop }
-      # Observe the actual lock wait; merely starting a thread doesn't establish
-      # that its statement snapshot predates the winning transaction's commit.
-      Timeout.timeout(5) do
-        loop do
-          blockers = @driver.send(:runtime_query_rows, "SELECT cardinality(pg_blocking_pids(#{Integer(pid)})) AS count").first.values.first
-          break if blockers.positive?
+      job = race_job
+      client.job_cancel(job.id) if operation == :job_retry
+      committed = nil
+      actual = wait_behind(-> { committed = client.public_send(operation, job.id) }) { client.public_send(operation, job.id) }
 
-          Thread.pass
-        end
-      end
-      release << true
-      actual = Timeout.timeout(5) { loser.value }
-      expect(actual).to have_attributes(id: row.id, state: committed.state,
+      expect(actual).to have_attributes(id: job.id, state: committed.state,
         finalized_at: committed.finalized_at, scheduled_at: committed.scheduled_at)
-      expect(winner.value.state).to eq(committed.state)
-    ensure
-      release << true if release
-      winner&.join
-      loser&.join
     end
   end
 end

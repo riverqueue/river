@@ -14,47 +14,6 @@ pub(super) struct SqliteBackend<'c> {
     pub(super) connection: &'c mut SqliteConnection,
 }
 
-impl SqliteBackend<'_> {
-    /// Lists jobs, optionally excluding running jobs before the limit
-    /// applies as bulk deletion does.
-    async fn list(
-        &mut self,
-        params: &JobListParams,
-        exclude_running: bool,
-    ) -> Result<Vec<JobRow>, Error> {
-        let kinds = params.kinds.iter().map(String::as_str).collect::<Vec<_>>();
-        let queues = params.queues.iter().map(String::as_str).collect::<Vec<_>>();
-        let tags_all = params
-            .tags_all
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let tags_any = params
-            .tags_any
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        sqlite::list(
-            self.connection,
-            &sqlite::ListJobs {
-                exclude_running,
-                ids: &params.ids,
-                keyset: params.keyset(),
-                kinds: &kinds,
-                limit: i32::try_from(params.limit).unwrap_or(i32::MAX),
-                metadata: params.metadata.as_ref(),
-                priorities: &params.priorities,
-                queues: &queues,
-                states: &params.states,
-                tags_all: &tags_all,
-                tags_any: &tags_any,
-            },
-        )
-        .await
-        .map_err(database_error)
-    }
-}
-
 impl Backend for SqliteBackend<'_> {
     fn connection(&mut self) -> DatabaseConnection<'_> {
         DatabaseConnection::Sqlite(self.connection)
@@ -144,30 +103,21 @@ impl Backend for SqliteBackend<'_> {
         {
             return Ok(row);
         }
-        match sqlite::get(self.connection, id)
-            .await
-            .map_err(database_error)?
-        {
-            Some(job) if job.state == JobState::Running => Err(Error::JobRunning),
-            None | Some(_) => Err(Error::NotFound(crate::Record::Job(id))),
+        // Only the state, as the rest of a running job's row might not decode.
+        let state: Option<String> = sqlx::query_scalar("SELECT state FROM river_job WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *self.connection)
+            .await?;
+        if state.is_some_and(|state| state == JobState::Running.as_str()) {
+            return Err(Error::JobRunning);
         }
+        Err(Error::NotFound(crate::Record::Job(id)))
     }
 
     async fn job_delete_many(&mut self, filter: &JobListParams) -> Result<Vec<JobRow>, Error> {
-        // Running jobs are excluded before the limit applies, like Go.
-        // SQLite's single writer makes the enclosing write transaction the
-        // lock.
-        let jobs = self.list(filter, true).await?;
-        let mut deleted = Vec::with_capacity(jobs.len());
-        for job in jobs {
-            if let Some(row) = sqlite::delete(self.connection, job.id)
-                .await
-                .map_err(database_error)?
-            {
-                deleted.push(row);
-            }
-        }
-        Ok(deleted)
+        sqlite::delete_many(self.connection, filter)
+            .await
+            .map_err(database_error)
     }
 
     async fn job_claim(
@@ -212,7 +162,9 @@ impl Backend for SqliteBackend<'_> {
     }
 
     async fn job_list(&mut self, params: &JobListParams) -> Result<Vec<JobRow>, Error> {
-        self.list(params, false).await
+        sqlite::list(self.connection, params)
+            .await
+            .map_err(database_error)
     }
 
     async fn job_retry(&mut self, id: i64) -> Result<Option<JobRow>, Error> {

@@ -1037,6 +1037,40 @@ describe("SqliteDriver", () => {
     ).rejects.toThrow("requires a filter");
   });
 
+  test("deletes a batch with one statement, like Go", async () => {
+    const { database, driver } = await setup();
+    const jobs = await driver.jobInsertMany(
+      (["completed", "discarded", "discarded", "discarded"] as const).map(
+        (state) => ({
+          args: {},
+          finalizedAt: Temporal.Now.instant(),
+          kind: "delete_batch",
+          state,
+        })
+      )
+    );
+
+    database.exec("BEGIN IMMEDIATE");
+    const deleted = await driver.jobDeleteMany(
+      {
+        all: false,
+        ids: [],
+        kinds: [],
+        limit: 2,
+        priorities: [],
+        queues: [],
+        states: ["discarded", "running"],
+      },
+      { tx: database }
+    );
+
+    expect(deleted.map(({ id }) => id)).toEqual([
+      jobs[1]!.job.id,
+      jobs[2]!.job.id,
+    ]);
+    expect(rowsChangedLast(database)).toBe(2);
+  });
+
   test("claims due jobs atomically in priority order and honors queue pause", async () => {
     const { database, driver } = await setup();
     const now = Temporal.Now.instant().subtract({ seconds: 1 });
@@ -2546,6 +2580,11 @@ class ManualClock {
   now(): number {
     return this.#now;
   }
+}
+
+/** Count the rows changed by this connection's last statement that changed any. */
+function rowsChangedLast(database: DatabaseSync): unknown {
+  return database.prepare("SELECT changes() AS count").get()?.count;
 }
 
 async function setup(options: SqliteDriverOptions = {}): Promise<{

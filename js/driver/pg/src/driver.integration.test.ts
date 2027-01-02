@@ -716,6 +716,50 @@ describe("PgDriver integration", () => {
     }
   });
 
+  it("doesn't delete a job that's claimed while the delete waits for it", async () => {
+    const { job } = await driver.jobInsert(
+      insertParams(`${filePrefix}_change`)
+    );
+
+    const result = await changeWhileWaiting(
+      pool,
+      `UPDATE river_job SET state = 'running' WHERE id = ${job.id}`,
+      () => driver.jobDelete(job.id)
+    );
+
+    expect(result.status).toBe("running");
+    expect(await driver.jobGet(job.id)).not.toBeNull();
+  });
+
+  it("deletes a job that finishes while the delete waits for it", async () => {
+    const { job } = await driver.jobInsert(
+      insertParams(`${filePrefix}_change`, { state: "running" })
+    );
+
+    const result = await changeWhileWaiting(
+      pool,
+      `UPDATE river_job SET state = 'completed', finalized_at = now() WHERE id = ${job.id}`,
+      () => driver.jobDelete(job.id)
+    );
+
+    expect(result.status).toBe("deleted");
+    expect(await driver.jobGet(job.id)).toBeNull();
+  });
+
+  it("retries a job that finishes while the retry waits for it", async () => {
+    const { job } = await driver.jobInsert(
+      insertParams(`${filePrefix}_change`, { state: "running" })
+    );
+
+    const retried = await changeWhileWaiting(
+      pool,
+      `UPDATE river_job SET state = 'completed', finalized_at = now() WHERE id = ${job.id}`,
+      () => driver.jobRetry(job.id)
+    );
+
+    expect(retried).toMatchObject({ finalizedAt: null, state: "available" });
+  });
+
   it("protects running jobs from deletion", async () => {
     const deletable = await driver.jobInsert(
       insertParams(`${filePrefix}_delete`)
@@ -4484,6 +4528,30 @@ async function waitFor(
   while (!(await predicate())) {
     if (Date.now() > deadline) throw new Error("condition was not reached");
     await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** Run `operation` and commit `change` only once it waits for a changed row. */
+async function changeWhileWaiting<T>(
+  pool: pg.Pool,
+  change: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const tx = await pool.connect();
+  try {
+    await tx.query(`BEGIN; ${change}`);
+    const result = operation();
+    await waitFor(async () => {
+      const waiting = await tx.query(
+        "SELECT 1 FROM pg_locks WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+      );
+      return waiting.rowCount !== 0;
+    });
+    await tx.query("COMMIT");
+    return await result;
+  } finally {
+    await tx.query("ROLLBACK");
+    tx.release();
   }
 }
 
